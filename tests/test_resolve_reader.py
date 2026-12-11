@@ -97,6 +97,47 @@ def _marker_fixture() -> tuple[str, bytes]:
 
 
 class ResolveReaderTests(unittest.TestCase):
+    def test_retains_folder_hierarchy_and_media_sequence_membership(self) -> None:
+        project = (_PROJECT.replace(
+            b"<Name>Interview</Name>", b"<Name>Interview</Name><MpFolder>child</MpFolder>"
+        ).replace(
+            b"</Root>",
+            b'<Sm2MpFolder DbId="root"><Name>Master</Name></Sm2MpFolder>'
+            b'<Sm2MpFolder DbId="child"><Name>Cameras</Name><MpFolder>root</MpFolder></Sm2MpFolder>'
+            b'<Sm2MpVideoClip DbId="media"><Name>camera.mov</Name>'
+            b'<MpFolder>child</MpFolder></Sm2MpVideoClip></Root>',
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "project.drp"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("project.xml", project)
+                archive.writestr("SeqContainer/timeline.xml", _TIMELINE)
+            result = read_resolve_project(path)
+        root, child = result.project.bins
+        self.assertEqual(root.bin_ids, ("child",))
+        self.assertEqual(child.parent_id, "root")
+        self.assertEqual(child.asset_ids, ("media",))
+        self.assertEqual(child.sequence_ids, ("sequence",))
+        self.assertTrue(validate_project(result.project).is_valid)
+        self.assertTrue(any("folder membership is experimental" in w for w in result.warnings))
+
+    def test_invalid_folder_parents_are_reported_and_do_not_create_cycles(self) -> None:
+        from premieresolve.readers.resolve import _read_bins
+
+        folders = {
+            "a": ET.fromstring('<Sm2MpFolder><MpFolder>b</MpFolder></Sm2MpFolder>'),
+            "b": ET.fromstring('<Sm2MpFolder><MpFolder>a</MpFolder></Sm2MpFolder>'),
+            "c": ET.fromstring('<Sm2MpFolder><MpFolder>missing</MpFolder></Sm2MpFolder>'),
+        }
+        warnings: list[str] = []
+        bins = _read_bins(folders, {}, [], {}, {}, warnings)
+        parents = {item.id: item.parent_id for item in bins}
+        self.assertIsNone(parents["a"])
+        self.assertIsNone(parents["c"])
+        self.assertEqual(parents["b"], "a")
+        self.assertTrue(any("cyclic parent" in warning for warning in warnings))
+        self.assertTrue(any("unknown parent" in warning for warning in warnings))
+
     def test_audio_pool_path_recovers_source_and_supplies_missing_timeline_path(self) -> None:
         audio = _audio_path_fixture("/shared/sound", "boom.wav")
         project = _PROJECT.replace(
@@ -651,6 +692,16 @@ class ResolveReaderTests(unittest.TestCase):
         self.assertEqual(clip.kind.value, "nested_sequence")
         self.assertEqual(clip.nested_sequence_id, "nested")
         self.assertEqual(result.project.sequences[1].name, "Nested")
+
+    def test_finds_zstd_bundled_with_frozen_app(self) -> None:
+        from premieresolve.readers import resolve_markers
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundled = Path(directory) / "libzstd.1.dylib"
+            bundled.write_bytes(b"")
+            with patch.object(resolve_markers.ctypes.util, "find_library", return_value=None), \
+                    patch.object(resolve_markers.sys, "_MEIPASS", directory, create=True):
+                self.assertEqual(resolve_markers._zstd_library_candidates(), [str(bundled)])
 
 
 if __name__ == "__main__":

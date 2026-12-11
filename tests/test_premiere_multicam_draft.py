@@ -7,7 +7,8 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from premieresolve.model import (
-    Clip, ClipKind, MediaAsset, MulticamAngle, MulticamSource, Project, Sequence, Time, Track,
+    Clip, ClipKind, MediaAsset, MulticamAngle, MulticamSource, Project, ProjectBin,
+    Sequence, Time, Track,
 )
 from premieresolve.writers.premiere import write_premiere_project
 
@@ -132,6 +133,48 @@ class PremiereMulticamDraftTests(unittest.TestCase):
         self.assertTrue(report.succeeded)
         self.assertEqual(sum(issue.code == "omitted-clip-detail" for issue in report.issues), 20)
         self.assertIn("omitted-clip-details-limited", {issue.code for issue in report.issues})
+
+    def test_reports_unwritten_media_bins_and_inferred_clip_location(self) -> None:
+        project = _project()
+        source = project.sequences[1]
+        track = source.tracks[0]
+        clip = replace(track.clips[0], source_in=None, source_out=None)
+        project = replace(
+            project,
+            assets=project.assets + (MediaAsset("unused", "microphone.wav", "/shared/microphone.wav"),),
+            bins=(ProjectBin("bin", "Sources", asset_ids=("media", "unused")),),
+            sequences=(project.sequences[0], replace(
+                source, tracks=(replace(track, clips=(clip,)),)
+            )),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = write_premiere_project(project, Path(directory) / "draft.prproj",
+                                            allow_lossy=True)
+        self.assertTrue(report.succeeded, report.issues)
+        codes = {issue.code for issue in report.issues}
+        self.assertIn("media-pool-items-not-exported", codes)
+        self.assertIn("project-bin-hierarchy-not-exported", codes)
+        detail = next(issue for issue in report.issues if issue.code == "source-range-inferred-detail")
+        self.assertEqual(detail.location, "source/v/camera")
+
+    def test_inferred_source_range_details_are_bounded(self) -> None:
+        project = _project()
+        source = project.sequences[1]
+        track = source.tracks[0]
+        camera = track.clips[0]
+        clips = tuple(replace(
+            camera, id=f"camera-{i}", record_start=Time.at_rate(i * 24, 24),
+            record_end=Time.at_rate((i + 1) * 24, 24), source_in=None, source_out=None,
+        ) for i in range(21))
+        project = replace(project, sequences=(project.sequences[0], replace(
+            source, tracks=(replace(track, clips=clips),)
+        )))
+        with tempfile.TemporaryDirectory() as directory:
+            report = write_premiere_project(project, Path(directory) / "draft.prproj",
+                                            allow_lossy=True)
+        self.assertTrue(report.succeeded, report.issues)
+        self.assertEqual(sum(i.code == "source-range-inferred-detail" for i in report.issues), 20)
+        self.assertIn("source-range-inferred-details-limited", {i.code for i in report.issues})
 
 
 if __name__ == "__main__":

@@ -12,7 +12,8 @@ import xml.etree.ElementTree as ET
 from premieresolve.detect import detect_format
 from premieresolve.formats import ProjectFormat, UnsupportedFormatError
 from premieresolve.model import (
-    Clip, ClipKind, MediaAsset, MulticamAngle, MulticamSource, Project, Sequence, Time, Track,
+    Clip, ClipKind, MediaAsset, MulticamAngle, MulticamSource, Project, ProjectBin,
+    Sequence, Time, Track,
 )
 from premieresolve.readers.resolve_audio import (
     read_audio_pool_path, read_custom_audio_references, read_keyed_dictionary,
@@ -62,8 +63,17 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
     track_records: dict[str, list[ET.Element]] = {}
     marker_blobs: dict[str, list[str]] = {}
     multicam_track_angles: dict[str, dict[str, str]] = {}
+    folder_records: dict[str, ET.Element] = {}
+    sequence_folders: dict[str, str] = {}
     clip_markers_present = False
     for root in documents:
+        for folder in root.iter("Sm2MpFolder"):
+            folder_id = folder.get("DbId")
+            if folder_id:
+                if folder_id in folder_records:
+                    warnings.append(f"Resolve folder {folder_id!r} is duplicated; first retained.")
+                else:
+                    folder_records[folder_id] = folder
         for marker_blob in root.iter("Sm2SequenceLockableBlob"):
             owner = marker_blob.findtext("BlobOwner")
             fields = marker_blob.findtext("FieldsBlob")
@@ -87,6 +97,8 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             handle = timeline.find("TimelineSharedHandle/Sm2Timeline")
             if handle is not None and handle.get("DbId"):
                 names[handle.get("DbId", "")] = timeline.findtext("Name") or "Timeline"
+                if timeline.findtext("MpFolder"):
+                    sequence_folders[handle.get("DbId", "")] = timeline.findtext("MpFolder", "")
         for compound in root.iter("Sm2MpCompoundClip"):
             sequence = compound.find("Sequence/Sm2Sequence")
             compound_id = compound.get("DbId")
@@ -94,6 +106,8 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             if compound_id and sequence_id:
                 nested_sequences[compound_id] = sequence_id
                 names[compound_id] = compound.findtext("Name") or "Compound clip"
+                if compound.findtext("MpFolder"):
+                    sequence_folders[compound_id] = compound.findtext("MpFolder", "")
         for multicam in root.iter("Sm2MpMulticamClip"):
             sequence = multicam.find("Sequence/Sm2Sequence")
             source_id = multicam.get("DbId")
@@ -391,16 +405,78 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             raw_native_data=ET.tostring(multicam_records[source_id], encoding="utf-8"),
             sequence_id=sequence_id if sequence_id in sequence_ids else None,
         ))
+    bins = _read_bins(folder_records, source_records, sequences, sequence_records,
+                      sequence_folders, warnings)
     return ResolveReadResult(
         Project(
             id="resolve-project",
             name=source.stem,
             assets=tuple(assets.values()),
             sequences=tuple(sequences),
+            bins=bins,
             multicam_sources=tuple(multicams),
             native_format=kind.value,
         ),
         tuple(dict.fromkeys(warnings)),
+    )
+
+
+def _read_bins(
+    folders: dict[str, ET.Element], source_records: dict[str, ET.Element],
+    sequences: list[Sequence], sequence_records: dict[str, ET.Element],
+    sequence_folders: dict[str, str], warnings: list[str],
+) -> tuple[ProjectBin, ...]:
+    parents: dict[str, str | None] = {}
+    for folder_id, record in folders.items():
+        parent = record.findtext("MpFolder") or None
+        if parent is not None and parent not in folders:
+            warnings.append(f"Resolve folder {folder_id!r} has an unknown parent; treated as root.")
+            parent = None
+        parents[folder_id] = parent
+    processed: set[str] = set()
+    for folder_id in folders:
+        seen: set[str] = set()
+        current: str | None = folder_id
+        while current is not None and current not in processed:
+            if current in seen:
+                warnings.append(f"Resolve folder {current!r} has a cyclic parent; treated as root.")
+                parents[current] = None
+                break
+            seen.add(current)
+            current = parents[current]
+        processed.update(seen)
+    asset_ids: dict[str, list[str]] = {folder: [] for folder in folders}
+    for source_id, record in source_records.items():
+        folder = record.findtext("MpFolder")
+        if folder in asset_ids:
+            asset_ids[folder].append(source_id)
+        elif folder:
+            warnings.append(f"Media {source_id!r} references an unknown Resolve folder.")
+    sequence_ids: dict[str, list[str]] = {folder: [] for folder in folders}
+    for sequence in sequences:
+        record = sequence_records[sequence.id]
+        folder = sequence_folders.get(record.findtext("Parent") or "")
+        if folder in sequence_ids:
+            sequence_ids[folder].append(sequence.id)
+        elif folder:
+            warnings.append(f"Timeline {sequence.name!r} references an unknown Resolve folder.")
+    if folders:
+        warnings.append(
+            "Resolve media-pool folder membership is experimental; "
+            "multicam folder membership is not represented."
+        )
+    children: dict[str, list[str]] = {folder: [] for folder in folders}
+    for folder, parent in parents.items():
+        if parent is not None:
+            children[parent].append(folder)
+    return tuple(
+        ProjectBin(
+            id=folder_id, name=record.findtext("Name") or folder_id,
+            parent_id=parents[folder_id], asset_ids=tuple(asset_ids[folder_id]),
+            sequence_ids=tuple(sequence_ids[folder_id]),
+            bin_ids=tuple(children[folder_id]),
+        )
+        for folder_id, record in folders.items()
     )
 
 

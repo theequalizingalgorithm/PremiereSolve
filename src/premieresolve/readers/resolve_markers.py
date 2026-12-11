@@ -3,7 +3,9 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 from fractions import Fraction
+from pathlib import Path
 import struct
+import sys
 
 from premieresolve.model import Marker, Time
 
@@ -116,14 +118,36 @@ def _blob_data(data: bytes) -> bytes:
     return data[37:]
 
 
+def _load_first_library(candidates: list[str]) -> ctypes.CDLL:
+    errors: list[OSError] = []
+    for candidate in candidates:
+        try:
+            return ctypes.CDLL(candidate)
+        except OSError as exc:
+            errors.append(exc)
+    raise ValueError("Zstandard library could not be loaded") from errors[-1]
+
+
+def _zstd_library_candidates() -> list[str]:
+    candidates = []
+    library = ctypes.util.find_library("zstd")
+    if library:
+        candidates.append(library)
+    # PyInstaller places bundled dylibs in the frozen app's support directory.
+    bundle_dir = getattr(sys, "_MEIPASS", None)
+    if bundle_dir:
+        candidates.extend(str(path) for path in sorted(Path(bundle_dir).glob("libzstd*.dylib")))
+    return candidates
+
+
 def _decompress(data: bytes) -> bytes:
     if not data.startswith(b"\x28\xb5\x2f\xfd"):
         raise ValueError("data is not a Zstandard frame")
-    library = ctypes.util.find_library("zstd")
-    if not library:
+    candidates = _zstd_library_candidates()
+    if not candidates:
         raise ValueError("Zstandard library is unavailable")
     try:
-        zstd = ctypes.CDLL(library)
+        zstd = _load_first_library(candidates)
         decompress = zstd.ZSTD_decompress
         is_error = zstd.ZSTD_isError
     except (OSError, AttributeError) as exc:

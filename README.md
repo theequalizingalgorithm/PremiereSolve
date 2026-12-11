@@ -41,7 +41,9 @@ supported after validation in the destination application.
   Resolve project. Explicit sequence timecode labels are validated and converted
   to matching frame counts; Resolve timeline origins are not exported.
 - Experimentally read Resolve project timeline track positions, frame rate,
-  resolution, media references and compound-to-sequence links. A narrow
+  resolution, media references, media-pool folder membership and
+  compound-to-sequence links. Multicam folder membership is not represented.
+  A narrow
   compact 1x time-map cases have experimental source trims. Explicit timeline
   origins are interpreted experimentally where possible; otherwise positions
   remain unnormalized and may contain large leading gaps. Other source trims,
@@ -60,6 +62,8 @@ supported after validation in the destination application.
   is not mapped, source-track gaps are reported, and no multicam output has
   been verified in Premiere. Disabled track state is not preserved and is
   reported. Used media with relative paths must be relinked before native export.
+  Unused media-pool items and bin hierarchy are not written; the report flags
+  these omissions and identifies up to 20 clips with inferred source ranges.
 - Experimentally read the observed Resolve timeline-marker blob format,
   including names, notes, colors and durations. Marker positions are relative
   to the timeline start; alignment with clips must be verified even when a
@@ -115,6 +119,7 @@ filename matches; a matching name alone does not prove media identity.
 
 For a private handoff inventory of source names, original paths, and timeline
 usage, run `python -m premieresolve media-inventory project.drp --output media.json`.
+The inventory includes decoded folder hierarchy and media membership.
 The inventory contains private project names and paths; share it only with
 trusted collaborators.
 
@@ -153,6 +158,23 @@ install `.[desktop,build]` and run `python scripts/build_desktop.py` on macOS or
 Windows. The `Package desktop alpha` workflow produces macOS Apple-silicon,
 macOS Intel, and Windows x64 archives; these are unsigned development builds,
 not notarized releases.
+
+### Installing the macOS alpha
+
+1. Run the `Package desktop alpha` workflow from the Actions tab (or push a tag
+   matching `alpha-*`) and download `PremiereSolve-macos-arm64.zip` (Apple
+   silicon) or `PremiereSolve-macos-x64.zip` (Intel) from the run's artifacts.
+2. Unzip it and move `PremiereSolve.app` to `/Applications`.
+3. The app is unsigned, so macOS blocks the first launch. Either right-click
+   the app, choose **Open**, and confirm, or run:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/PremiereSolve.app
+   ```
+
+The app bundles its own Zstandard library for compressed Resolve markers and
+audio paths. Conversions are still experimental; check each report before
+opening the output in Premiere Pro.
 
 ## Planned conversions
 

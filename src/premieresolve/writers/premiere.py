@@ -302,6 +302,20 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                     + clip.record_end.seconds - clip.record_start.seconds
                 )
                 durations[clip.media_id] = max(durations.get(clip.media_id, 0), builder.ticks(out))
+    unused_assets = [asset for asset in project.assets if asset.id not in usage]
+    if unused_assets:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "media-pool-items-not-exported",
+            f"{len(unused_assets)} media-pool items without direct timeline usage were not "
+            "written; these can include associated microphone sources. Use the media inventory "
+            "to review retained identities and paths.",
+        ))
+    if project.bins:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "project-bin-hierarchy-not-exported",
+            f"{len(project.bins)} source bins were not recreated; written media and "
+            "sequences are placed in the root bin.",
+        ))
     for asset in project.assets:
         if asset.id not in usage:
             continue
@@ -345,6 +359,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             ))
 
     inferred = 0
+    inferred_details: list[tuple[str, str]] = []
     retimed = 0
     multicam_written = 0
     multicam_gaps = 0
@@ -409,6 +424,13 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                         continue
                     if clip.source_in is None or clip.source_out is None:
                         inferred += 1
+                        if len(inferred_details) < 20:
+                            inferred_details.append((
+                                f"Sequence {sequence.name!r}, track {track.id!r}, clip "
+                                f"{clip.id!r}, timeline seconds {clip.record_start.seconds} "
+                                f"to {clip.record_end.seconds}.",
+                                f"{sequence.id}/{track.id}/{clip.id}",
+                            ))
                     elif clip.source_out.seconds - clip.source_in.seconds != clip.record_end.seconds - clip.record_start.seconds:
                         retimed += 1
                     builder.timeline_clip(
@@ -423,6 +445,15 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             IssueSeverity.LOSS, "source-range-inferred",
             f"{inferred} clips have inferred source ranges and may select the wrong footage.",
         ))
+        for description, location in inferred_details:
+            report.issues.append(ConversionIssue(
+                IssueSeverity.LOSS, "source-range-inferred-detail", description, location,
+            ))
+        if inferred > len(inferred_details):
+            report.issues.append(ConversionIssue(
+                IssueSeverity.WARNING, "source-range-inferred-details-limited",
+                f"Only the first {len(inferred_details)} inferred source ranges have individual details.",
+            ))
     if retimed:
         report.issues.append(ConversionIssue(
             IssueSeverity.LOSS, "clip-retiming-not-mapped",

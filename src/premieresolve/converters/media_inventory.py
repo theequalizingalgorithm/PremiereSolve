@@ -10,6 +10,10 @@ def media_inventory(project: Project) -> dict[str, object]:
     """Summarize source identities and their timeline usage for a private handoff."""
     uses: dict[str, Counter[tuple[str, str, str]]] = {}
     assets_by_id = {asset.id: asset for asset in project.assets}
+    asset_bins: dict[str, list[dict[str, str]]] = {}
+    for folder in project.bins:
+        for asset_id in folder.asset_ids:
+            asset_bins.setdefault(asset_id, []).append({"id": folder.id, "name": folder.name})
     referenced_by: dict[str, list[dict[str, object]]] = {}
     for asset in project.assets:
         for reference in asset.audio_source_references:
@@ -42,6 +46,7 @@ def media_inventory(project: Project) -> dict[str, object]:
             "original_path": asset.path,
             "filename": filename,
             "duplicate_filename": bool(filename and filenames[filename.casefold()] > 1),
+            "bins": asset_bins.get(asset.id, []),
             "audio_source_references": [
                 {
                     "native_media_ref": reference.native_media_ref,
@@ -77,6 +82,11 @@ def media_inventory(project: Project) -> dict[str, object]:
         "source_format": project.native_format,
         "media_count": len(assets),
         "media": assets,
+        "bins": [
+            {"id": folder.id, "name": folder.name, "parent_id": folder.parent_id,
+             "child_ids": list(folder.bin_ids), "sequence_ids": list(folder.sequence_ids)}
+            for folder in project.bins
+        ],
         "notice": (
             "This inventory contains private project names and media paths. "
             "A matching name or path alone does not establish media identity."

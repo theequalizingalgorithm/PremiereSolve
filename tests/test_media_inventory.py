@@ -11,7 +11,9 @@ from unittest.mock import patch
 from premieresolve.cli import main
 from premieresolve.converters.media_inventory import media_inventory
 from premieresolve.formats import ProjectFormat
-from premieresolve.model import AudioSourceReference, Clip, MediaAsset, Project, Sequence, Time, Track
+from premieresolve.model import (
+    AudioSourceReference, Clip, MediaAsset, Project, ProjectBin, Sequence, Time, Track,
+)
 
 
 class MediaInventoryTests(unittest.TestCase):
@@ -28,7 +30,7 @@ class MediaInventoryTests(unittest.TestCase):
                 ),
             ),
             MediaAsset("other", "Camera B", "/media/Camera B/CLIP.MOV"),
-        ), sequences=(
+        ), bins=(ProjectBin("bin", "Cameras", asset_ids=("camera",)),), sequences=(
             Sequence("s", "Edit", rate, 1920, 1080, tracks=(
                 Track("v", "video", 0, clips=(
                     Clip("v1", "camera", Time.at_rate(0, rate), Time.at_rate(24, rate)),
@@ -47,6 +49,9 @@ class MediaInventoryTests(unittest.TestCase):
         self.assertEqual(camera["original_path"], r"Z:\Camera A\clip.mov")
         self.assertTrue(camera["duplicate_filename"])
         self.assertTrue(other["duplicate_filename"])
+        self.assertEqual(camera["bins"], [{"id": "bin", "name": "Cameras"}])
+        self.assertEqual(other["bins"], [])
+        self.assertEqual(inventory["bins"][0]["name"], "Cameras")
         self.assertEqual(camera["audio_source_references"][0]["native_sample_offset"], -25)
         self.assertEqual(camera["audio_source_references"][0]["media_name"], "Camera B")
         self.assertEqual(camera["audio_source_references"][0]["media_path"], "/media/Camera B/CLIP.MOV")
