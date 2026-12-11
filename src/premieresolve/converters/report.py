@@ -1,0 +1,59 @@
+from dataclasses import asdict, dataclass, field
+from enum import StrEnum
+
+
+class IssueSeverity(StrEnum):
+    WARNING = "warning"
+    LOSS = "loss"
+    UNSUPPORTED = "unsupported"
+    ERROR = "error"
+
+
+@dataclass(frozen=True, slots=True)
+class ConversionIssue:
+    severity: IssueSeverity
+    code: str
+    message: str
+    location: str | None = None
+
+
+@dataclass(slots=True)
+class ConversionReport:
+    source_format: str
+    target_format: str
+    output_path: str | None = None
+    issues: list[ConversionIssue] = field(default_factory=list)
+
+    @property
+    def succeeded(self) -> bool:
+        return self.output_path is not None
+
+    @property
+    def has_losses(self) -> bool:
+        return any(
+            issue.severity in {IssueSeverity.LOSS, IssueSeverity.UNSUPPORTED}
+            for issue in self.issues
+        )
+
+    def blocked(self, allow_lossy: bool) -> bool:
+        return any(
+            issue.severity is IssueSeverity.ERROR
+            or (
+                not allow_lossy
+                and issue.severity in {IssueSeverity.LOSS, IssueSeverity.UNSUPPORTED}
+            )
+            for issue in self.issues
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        data = asdict(self)
+        data["issues"] = [
+            {
+                **asdict(issue),
+                "severity": issue.severity.value,
+            }
+            for issue in self.issues
+        ]
+        data["succeeded"] = self.succeeded
+        data["has_losses"] = self.has_losses
+        return data

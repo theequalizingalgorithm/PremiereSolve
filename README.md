@@ -1,2 +1,190 @@
 # PremiereSolve
-Offline native project translator between Adobe Premiere Pro and DaVinci Resolve.
+
+PremiereSolve is an offline desktop project translator for editors moving work
+between Adobe Premiere Pro and DaVinci Resolve. The target formats are PRPROJ,
+DRP, and DRT; the planned compatibility range is Premiere Pro 26/2027 and
+DaVinci Resolve 20/21.
+
+**This is an early development foundation, not a native bidirectional converter.**
+It includes partial PRPROJ and experimental Resolve readers, a loss-gated
+FCP7 XML interchange export, and an experimental PRPROJ structural writer.
+The PRPROJ draft **may not open in Premiere** and can omit multicams, audio,
+edits, timing and other features. It must not be used for production handoffs.
+DRP and DRT writing is not implemented. Native output will only be called
+supported after validation in the destination application.
+
+## Current development slice
+
+- Detect Premiere gzip/XML projects and Resolve ZIP-based project/timeline
+  archives. When Resolve project and timeline archive structures overlap, the
+  `.drt` extension is used as a hint.
+- Inspect object/tag counts and collect warnings without extracting archive
+  members to disk.
+- Define a typed project model for bins, sequences, nested clips, multicam
+  angles, explicit audio routing, sync offsets, markers, effects, and keyframes.
+- Validate model references before a writer is allowed to consume them.
+- Keep original media out of the project; native projects retain relinkable
+  references.
+- Partially read PRPROJ bins, media references, sequence timing, basic clips,
+  multicam master/angle-source structure, media audio channel labels/sample
+  rates, sequence master-bus layouts, and sequence/source markers. Simple
+  Premiere effect values, exact sequence zero points, and keyframe times/values
+  are represented;
+  interpolation/tangent data is retained in raw parameter records but is not
+  normalized. Premiere multicam source references and selected video tracks
+  are read experimentally; independent timeline audio routing is not decoded. Premiere linked track
+  item groups are represented with relative timeline offsets; other sync
+  mechanisms are unverified.
+- Export a limited FCP7 XML interchange file from supported basic clips.
+  Supported marker fields are emitted. Unsupported and lossy mappings are
+  reported, and lossy output requires explicit opt-in. This is not a native
+  Resolve project. Explicit sequence timecode labels are validated and converted
+  to matching frame counts; Resolve timeline origins are not exported.
+- Experimentally read Resolve project timeline track positions, frame rate,
+  resolution, media references and compound-to-sequence links. A narrow
+  compact 1x time-map cases have experimental source trims. Explicit timeline
+  origins are interpreted experimentally where possible; otherwise positions
+  remain unnormalized and may contain large leading gaps. Other source trims,
+  timeline start timecode, retiming, effects, audio routing and synchronization
+  are not decoded. Ordinary compound clips are written as experimental
+  nested XML sequences, but source trims and editor acceptance are unverified.
+  Unknown content is reported and XML export requires explicit lossy opt-in. DRT files without
+  readable sequence metadata are rejected.
+- Experimentally identify Resolve multicam source sequences, preserve
+  multicam cuts and read selected camera identifiers from observed metadata.
+  Track `AngleId` values can associate an angle with one unambiguous media
+  source; this mapping remains experimental. Audio routing and source trims
+  are not validated. The experimental PRPROJ writer only attempts multicam video when
+  an explicit angle-to-media mapping and source
+  trims are known; otherwise it omits and reports the clip. Multicam audio
+  is not mapped, source-track gaps are reported, and no multicam output has
+  been verified in Premiere. Disabled track state is not preserved and is
+  reported. Used media with relative paths must be relinked before native export.
+- Experimentally read the observed Resolve timeline-marker blob format,
+  including names, notes, colors and durations. Marker positions are relative
+  to the timeline start; alignment with clips must be verified even when a
+  timeline origin has been interpreted. Marker custom data is retained in the model but is
+  not exported; clip markers are not decoded.
+  Decoding compressed timeline markers requires a locally available Zstandard
+  library; missing libraries and unsupported blobs are reported.
+- Optionally search a selected media folder for missing files by exact filename.
+  Duplicate filenames can be distinguished by a uniquely matching trailing
+  folder path. Ambiguous matches are left unresolved; all matches are reported
+  for manual verification. Relative media paths must be relinked before clips can
+  be exported; they are not resolved against the application's working folder.
+  Resolve audio media-pool paths are decoded experimentally when their native
+  metadata is readable; other names are retained even when paths or timeline
+  usage have not been decoded. Name-based matches are candidates, not proven
+  identity or synchronization. Compressed path metadata requires a locally
+  available Zstandard library. Some custom camera-audio references and native sample
+  offsets are retained experimentally in the media inventory, but their timing
+  and routing are not interpreted or exported.
+
+## Run the inspector
+
+Requires Python 3.11 or newer. The first slice uses only the Python standard
+library.
+
+```sh
+python -m premieresolve inspect path/to/project.prproj
+```
+
+The current partial interchange path is:
+
+```sh
+python -m premieresolve convert path/to/project.prproj --to fcp7-xml \
+  --output path/to/project.xml --allow-lossy
+```
+
+For an explicitly lossy native-opening experiment from Resolve, run:
+
+```sh
+python -m premieresolve convert project.drp --to prproj --output draft.prproj --allow-lossy --report report.json
+```
+
+All readable timelines are included as sequences, along with readable source
+sequences. Use `python -m premieresolve list-sequences project.drp` to find
+editorial sequence IDs, then pass `--sequence-id ID` to export one editorial
+sequence and its known nested/multicam source dependencies. Unmapped multicam
+clips and other features are still omitted; sequence inclusion does not
+mean they are faithfully converted. Repeat for each desired individual project.
+Read the report and retain the original project and media.
+
+For missing media, add `--media-folder /path/to/media` and review the reported
+filename matches; a matching name alone does not prove media identity.
+
+For a private handoff inventory of source names, original paths, and timeline
+usage, run `python -m premieresolve media-inventory project.drp --output media.json`.
+The inventory contains private project names and paths; share it only with
+trusted collaborators.
+
+`--allow-lossy` only permits the explicitly reported omissions; it does not
+make unsupported structures faithful or produce DRP/DRT files.
+
+From a source checkout, install the package in editable mode or set
+`PYTHONPATH=src`. Run tests with:
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+## Desktop alpha
+
+The Tk desktop alpha accepts dropped `.prproj`, `.drp`, and `.drt` files and
+offers FCP7 XML or an **experimental, unvalidated** Resolve-to-PRPROJ draft.
+Check the lossy-mapping option to create an experimental PRPROJ; the report
+lists known omissions. The desktop exports all readable sequences; optionally,
+it also creates a separate project for each editorial timeline and reports
+each output separately. Existing files are never overwritten. Individual
+sequence selection is also available through the CLI. Conversion reports can be
+saved locally and may contain filenames and media paths. The Media inventory
+button lists source identities, paths, names and timeline usage for a handoff;
+its report contains private project data. The Inspect button
+provides a structural inventory, not a fidelity guarantee. Install on a
+Python-enabled Mac from a source checkout with:
+
+```sh
+python3 -m pip install '.[desktop]'
+premieresolve-desktop
+```
+
+Platform-native app bundles must be built on their target OS. Maintainers can
+install `.[desktop,build]` and run `python scripts/build_desktop.py` on macOS or
+Windows. The `Package desktop alpha` workflow produces macOS Apple-silicon,
+macOS Intel, and Windows x64 archives; these are unsigned development builds,
+not notarized releases.
+
+## Planned conversions
+
+- PRPROJ → DRP and a DRT per editorial timeline.
+- DRP → a PRPROJ containing all timelines and a self-contained PRPROJ per
+  editorial timeline.
+- DRT → PRPROJ with the timeline's dependencies.
+
+Native conversion is designed to work without either editor installed. The
+official application APIs and interchange formats are references and optional
+validation/interchange paths, not conversion-time requirements.
+
+## Fidelity and validation
+
+Multicam structure, synchronized audio, independent channel routing, timing,
+effects, and keyframes are not interchangeable merely because two files
+serialize successfully. Unsupported or ambiguous mappings must be reported,
+not silently guessed, flattened, or described as equivalent. Conversion
+support will be versioned and gated by regression fixtures and destination-app
+acceptance.
+
+The supplied historical handoff includes confidential production projects and
+media paths. Do not publish those files or original media. Keep private test
+fixtures separate from distributable source.
+
+## Branding
+
+The supplied PremiereSolve artwork appears while the desktop starts. The
+verified-play icon is used for application bundles and the desktop window.
+Native icon assets can be regenerated with `python scripts/generate_app_icons.py`.
+
+## Research notes
+
+See [`docs/architecture.md`](docs/architecture.md) for the initial architecture,
+known evidence gaps, and implementation boundaries.

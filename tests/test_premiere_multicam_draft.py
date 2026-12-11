@@ -1,0 +1,138 @@
+from fractions import Fraction
+from dataclasses import replace
+import gzip
+from pathlib import Path
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+from premieresolve.model import (
+    Clip, ClipKind, MediaAsset, MulticamAngle, MulticamSource, Project, Sequence, Time, Track,
+)
+from premieresolve.writers.premiere import write_premiere_project
+
+
+def _project(*, trim: bool = True, ambiguous: bool = False, coverage: bool = True) -> Project:
+    rate = Fraction(24)
+    camera = Clip(
+        "camera", "media", Time.at_rate(0, rate), Time.at_rate(48 if coverage else 20, rate),
+        source_in=Time.at_rate(0, rate), source_out=Time.at_rate(48 if coverage else 20, rate),
+    )
+    cut = Clip(
+        "cut", None, Time.at_rate(0, rate), Time.at_rate(24, rate),
+        source_in=Time.at_rate(12, rate) if trim else None,
+        source_out=Time.at_rate(36, rate) if trim else None,
+        multicam_source_id="multi", selected_video_angle="angle",
+        kind=ClipKind.MULTICAM,
+    )
+    tracks = (Track("v", "video", 0, clips=(camera,)),)
+    if ambiguous:
+        tracks += (Track("v2", "video", 1, clips=(camera,)),)
+    return Project(
+        "p", "project",
+        assets=(MediaAsset("media", "camera", "/shared/camera.mov", video_frame_rate=rate),),
+        sequences=(
+            Sequence("edit", "Edit", rate, 1920, 1080, tracks=(
+                Track("edit-video", "video", 0, clips=(cut,)),
+            )),
+            Sequence("source", "Angles", rate, 1920, 1080, tracks=tracks, is_multicam=True),
+        ),
+        multicam_sources=(
+            MulticamSource("multi", "Cameras", (MulticamAngle("angle", "A", "media"),),
+                           sequence_id="source"),
+        ),
+    )
+
+
+class PremiereMulticamDraftTests(unittest.TestCase):
+    def test_explicit_multicam_video_writes_selected_track_and_warns(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "draft.prproj"
+            report = write_premiere_project(_project(), path, allow_lossy=True)
+            self.assertTrue(report.succeeded, report.issues)
+            with gzip.open(path, "rb") as stream:
+                root = ET.parse(stream).getroot()
+        clips = [item.find("Clip") for item in root.findall("VideoClip")]
+        multicam = [clip for clip in clips if clip is not None and clip.findtext("IsMulticam") == "true"]
+        self.assertEqual(len(multicam), 1)
+        self.assertEqual(multicam[0].findtext("SelectedTrackIndex"), "0")
+        self.assertIn("multicam-video-experimental", {issue.code for issue in report.issues})
+
+    def test_missing_trim_or_ambiguous_angle_is_omitted_and_reported(self) -> None:
+        for project in (_project(trim=False), _project(ambiguous=True)):
+            with self.subTest(project=project), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "draft.prproj"
+                report = write_premiere_project(project, path, allow_lossy=True)
+                self.assertTrue(report.succeeded, report.issues)
+                with gzip.open(path, "rb") as stream:
+                    root = ET.parse(stream).getroot()
+                self.assertFalse(any(
+                    item.findtext("Clip/IsMulticam") == "true"
+                    for item in root.findall("VideoClip")
+                ))
+                self.assertTrue(any(
+                    issue.code == "clip-kind-not-exported" and "unmapped-multicam" in issue.message
+                    for issue in report.issues
+                ))
+                detail = next(issue for issue in report.issues if issue.code == "omitted-clip-detail")
+                self.assertEqual(detail.location, "edit/edit-video/cut")
+                self.assertIn("timeline seconds 0 to 1", detail.message)
+
+    def test_source_track_gaps_are_retained_and_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "draft.prproj"
+            report = write_premiere_project(_project(coverage=False), path, allow_lossy=True)
+            self.assertTrue(report.succeeded, report.issues)
+            with gzip.open(path, "rb") as stream:
+                root = ET.parse(stream).getroot()
+            self.assertTrue(any(
+                item.findtext("Clip/IsMulticam") == "true"
+                for item in root.findall("VideoClip")
+            ))
+        self.assertIn("multicam-source-track-gaps", {issue.code for issue in report.issues})
+
+    def test_relative_media_path_requires_relinking(self) -> None:
+        project = _project()
+        project = replace(project, assets=(replace(project.assets[0], path="camera/clip.mov"),))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "draft.prproj"
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertFalse(report.succeeded)
+            self.assertFalse(path.exists())
+            self.assertTrue(any("relative path" in issue.message for issue in report.issues))
+
+    def test_disabled_track_loss_is_reported(self) -> None:
+        project = _project()
+        sequence = project.sequences[1]
+        disabled = replace(sequence.tracks[0], enabled=False)
+        project = replace(project, sequences=(project.sequences[0], replace(
+            sequence, tracks=(disabled,)
+        )))
+        with tempfile.TemporaryDirectory() as directory:
+            report = write_premiere_project(project, Path(directory) / "draft.prproj",
+                                            allow_lossy=True)
+        self.assertTrue(report.succeeded)
+        self.assertIn("disabled-tracks-not-mapped", {issue.code for issue in report.issues})
+
+    def test_omission_details_are_bounded(self) -> None:
+        project = _project(trim=False)
+        sequence = project.sequences[0]
+        track = sequence.tracks[0]
+        clip = track.clips[0]
+        clips = tuple(replace(
+            clip, id=f"cut-{i}", record_start=Time.at_rate(i * 24, 24),
+            record_end=Time.at_rate((i + 1) * 24, 24),
+        ) for i in range(21))
+        project = replace(project, sequences=(replace(
+            sequence, tracks=(replace(track, clips=clips),)
+        ), project.sequences[1]))
+        with tempfile.TemporaryDirectory() as directory:
+            report = write_premiere_project(project, Path(directory) / "draft.prproj",
+                                            allow_lossy=True)
+        self.assertTrue(report.succeeded)
+        self.assertEqual(sum(issue.code == "omitted-clip-detail" for issue in report.issues), 20)
+        self.assertIn("omitted-clip-details-limited", {issue.code for issue in report.issues})
+
+
+if __name__ == "__main__":
+    unittest.main()

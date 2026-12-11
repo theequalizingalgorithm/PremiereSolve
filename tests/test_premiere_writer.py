@@ -1,0 +1,105 @@
+from fractions import Fraction
+import gzip
+from pathlib import Path
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+from premieresolve.model import Clip, ClipKind, MediaAsset, Project, Sequence, Time, Track
+from premieresolve.readers.premiere import read_premiere_project
+from premieresolve.writers.premiere import write_premiere_project
+
+
+class PremiereWriterTests(unittest.TestCase):
+    def test_loss_gate_and_structural_round_trip(self) -> None:
+        rate = Fraction(25)
+        project = Project(
+            "p", "project",
+            assets=(MediaAsset("a", "Camera A", "/shared/Camera A/clip.mov",
+                               video_frame_rate=rate, width=1920, height=1080),),
+            sequences=(Sequence(
+                "s", "Edit", rate, 1920, 1080,
+                tracks=(
+                    Track("v", "video", 0, clips=(Clip(
+                        "video", "a", Time.at_rate(25, rate), Time.at_rate(75, rate),
+                        source_in=Time.at_rate(50, rate), source_out=Time.at_rate(100, rate),
+                    ),)),
+                    Track("a", "audio", 0, clips=(Clip(
+                        "audio", "a", Time.at_rate(25, rate), Time.at_rate(75, rate),
+                        source_in=Time.at_rate(50, rate), source_out=Time.at_rate(100, rate),
+                    ),)),
+                ),
+            ),),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "output.prproj"
+            blocked = write_premiere_project(project, path)
+            self.assertFalse(blocked.succeeded)
+            self.assertFalse(path.exists())
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertTrue(report.succeeded)
+            self.assertIn("experimental-premiere-writer", {issue.code for issue in report.issues})
+            with gzip.open(path, "rb") as stream:
+                root = ET.parse(stream).getroot()
+            ids = {e.get("ObjectID") for e in root if e.get("ObjectID")}
+            uids = {e.get("ObjectUID") for e in root if e.get("ObjectUID")}
+            for element in root.iter():
+                if element.get("ObjectRef"):
+                    self.assertIn(element.get("ObjectRef"), ids)
+                if element.get("ObjectURef"):
+                    self.assertIn(element.get("ObjectURef"), uids)
+            parsed = read_premiere_project(path).project
+        self.assertEqual(len(parsed.sequences), 1)
+        self.assertEqual(len(parsed.assets), 1)
+        self.assertEqual(parsed.assets[0].path, "/shared/Camera A/clip.mov")
+        self.assertEqual(parsed.assets[0].name, "Camera A")
+        self.assertEqual([track.kind for track in parsed.sequences[0].tracks], ["video", "audio"])
+        clip = parsed.sequences[0].tracks[0].clips[0]
+        self.assertEqual(clip.record_start.in_rate(rate), 25)
+        self.assertEqual(clip.record_end.in_rate(rate), 75)
+        self.assertEqual(clip.source_in.in_rate(rate), 50)
+        self.assertEqual(clip.source_out.in_rate(rate), 100)
+
+    def test_nested_sequence_reference_round_trips(self) -> None:
+        rate = Fraction(24)
+        project = Project("p", "project", sequences=(
+            Sequence("outer", "Edit", rate, 1920, 1080, tracks=(
+                Track("v", "video", 0, clips=(Clip(
+                    "nested", None, Time.at_rate(0, rate), Time.at_rate(24, rate),
+                    nested_sequence_id="inner", kind=ClipKind.NESTED_SEQUENCE,
+                ),)),
+            )),
+            Sequence("inner", "Nested", rate, 1920, 1080),
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "output.prproj"
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertTrue(report.succeeded)
+            parsed = read_premiere_project(path).project
+        clip = parsed.sequences[0].tracks[0].clips[0]
+        self.assertEqual(clip.kind, ClipKind.NESTED_SEQUENCE)
+        self.assertEqual(clip.nested_sequence_id, parsed.sequences[1].id)
+        self.assertIn("source-range-inferred", {issue.code for issue in report.issues})
+
+    def test_never_overwrites_or_writes_media_without_path(self) -> None:
+        rate = Fraction(24)
+        project = Project("p", "project", assets=(MediaAsset("a", "camera"),), sequences=(
+            Sequence("s", "Edit", rate, 1920, 1080, tracks=(
+                Track("v", "video", 0, clips=(Clip(
+                    "c", "a", Time.at_rate(0, rate), Time.at_rate(24, rate),
+                ),)),
+            )),
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "output.prproj"
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertFalse(report.succeeded)
+            self.assertFalse(path.exists())
+            path.write_bytes(b"keep")
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertFalse(report.succeeded)
+            self.assertEqual(path.read_bytes(), b"keep")
+
+
+if __name__ == "__main__":
+    unittest.main()

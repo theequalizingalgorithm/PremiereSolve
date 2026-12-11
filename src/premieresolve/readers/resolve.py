@@ -1,0 +1,721 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from fractions import Fraction
+import math
+import re
+import struct
+from pathlib import Path
+import zipfile
+import xml.etree.ElementTree as ET
+
+from premieresolve.detect import detect_format
+from premieresolve.formats import ProjectFormat, UnsupportedFormatError
+from premieresolve.model import (
+    Clip, ClipKind, MediaAsset, MulticamAngle, MulticamSource, Project, Sequence, Time, Track,
+)
+from premieresolve.readers.resolve_audio import (
+    read_audio_pool_path, read_custom_audio_references, read_keyed_dictionary,
+)
+from premieresolve.readers.resolve_markers import _decompress, _fields, read_timeline_markers
+
+_MAX_XML_BYTES = 128 * 1024 * 1024
+_NAMESPACE = re.compile(rb"(<\/?[\w.-]+)::")
+
+
+@dataclass(frozen=True, slots=True)
+class ResolveReadResult:
+    project: Project
+    warnings: tuple[str, ...]
+
+
+def read_resolve_project(path: str | Path) -> ResolveReadResult:
+    source = Path(path)
+    kind = detect_format(source)
+    if kind not in {ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE}:
+        raise UnsupportedFormatError("Input is not a Resolve project or timeline")
+    warnings = [
+        "Resolve native format support is experimental; source trims, retiming, "
+        "effects, transitions, multicams, sync, and audio routing are not fully decoded.",
+        "Resolve timeline timecode labels are not decoded.",
+    ]
+    documents: list[ET.Element] = []
+    with zipfile.ZipFile(source) as archive:
+        for member in archive.infolist():
+            if not member.filename.lower().endswith(".xml"):
+                continue
+            if member.file_size > _MAX_XML_BYTES:
+                raise ValueError(f"Resolve XML member exceeds size limit: {member.filename}")
+            try:
+                payload = archive.read(member)
+                documents.append(ET.fromstring(_NAMESPACE.sub(rb"\1__", payload)))
+            except (ET.ParseError, OSError, zipfile.BadZipFile, RuntimeError) as exc:
+                raise ValueError(f"Cannot read Resolve XML member {member.filename}: {exc}") from exc
+
+    sequence_records: dict[str, ET.Element] = {}
+    names: dict[str, str] = {}
+    source_names: dict[str, str] = {}
+    source_records: dict[str, ET.Element] = {}
+    nested_sequences: dict[str, str] = {}
+    multicam_sequences: dict[str, str] = {}
+    multicam_records: dict[str, ET.Element] = {}
+    track_records: dict[str, list[ET.Element]] = {}
+    marker_blobs: dict[str, list[str]] = {}
+    multicam_track_angles: dict[str, dict[str, str]] = {}
+    clip_markers_present = False
+    for root in documents:
+        for marker_blob in root.iter("Sm2SequenceLockableBlob"):
+            owner = marker_blob.findtext("BlobOwner")
+            fields = marker_blob.findtext("FieldsBlob")
+            if owner and fields:
+                marker_blobs.setdefault(owner, []).append(fields)
+            else:
+                warnings.append("Resolve timeline marker blob has no owner or data.")
+        if any((item.text or "").strip() for item in root.iter("MarkersBA")):
+            clip_markers_present = True
+        for tag in ("Sm2MpVideoClip", "Sm2MpAudioClip"):
+            for pool_item in root.iter(tag):
+                source_id, source_name = pool_item.get("DbId"), pool_item.findtext("Name")
+                if source_id and source_name:
+                    previous = source_names.setdefault(source_id, source_name)
+                    source_records.setdefault(source_id, pool_item)
+                    if previous != source_name:
+                        warnings.append(
+                            f"Media {source_id!r} has conflicting media-pool names; first retained."
+                        )
+        for timeline in root.iter("Sm2MpTimelineClip"):
+            handle = timeline.find("TimelineSharedHandle/Sm2Timeline")
+            if handle is not None and handle.get("DbId"):
+                names[handle.get("DbId", "")] = timeline.findtext("Name") or "Timeline"
+        for compound in root.iter("Sm2MpCompoundClip"):
+            sequence = compound.find("Sequence/Sm2Sequence")
+            compound_id = compound.get("DbId")
+            sequence_id = None if sequence is None else sequence.get("DbId")
+            if compound_id and sequence_id:
+                nested_sequences[compound_id] = sequence_id
+                names[compound_id] = compound.findtext("Name") or "Compound clip"
+        for multicam in root.iter("Sm2MpMulticamClip"):
+            sequence = multicam.find("Sequence/Sm2Sequence")
+            source_id = multicam.get("DbId")
+            sequence_id = None if sequence is None else sequence.get("DbId")
+            if source_id and sequence_id:
+                multicam_sequences[source_id] = sequence_id
+                multicam_records[source_id] = multicam
+                names[source_id] = multicam.findtext("Name") or "Multicam"
+        for record in root.iter("Sm2Sequence"):
+            if record.get("DbId"):
+                sequence_records[record.get("DbId", "")] = record
+        for track in root.iter("Sm2TiTrack"):
+            sequence_id = track.findtext("Sequence")
+            if sequence_id:
+                track_records.setdefault(sequence_id, []).append(track)
+
+    assets: dict[str, MediaAsset] = {
+        source_id: MediaAsset(
+            id=source_id,
+            name=name,
+            raw_metadata=ET.tostring(source_records[source_id], encoding="utf-8"),
+        )
+        for source_id, name in source_names.items()
+    }
+    pool_audio_paths = 0
+    for source_id, record in source_records.items():
+        if record.tag != "Sm2MpAudioClip":
+            continue
+        paths: set[str] = set()
+        invalid = False
+        for info in record.iter("BtAudioInfo"):
+            text = info.findtext("Clip")
+            if not text:
+                continue
+            try:
+                paths.add(read_audio_pool_path(text))
+            except ValueError as exc:
+                warnings.append(
+                    f"Media {source_names[source_id]!r}: audio-pool path not decoded: {exc}."
+                )
+                invalid = True
+        if len(paths) > 1:
+            warnings.append(
+                f"Media {source_names[source_id]!r}: conflicting audio-pool paths; none retained."
+            )
+        elif paths and not invalid:
+            assets[source_id] = replace(assets[source_id], path=next(iter(paths)))
+            pool_audio_paths += 1
+    if pool_audio_paths:
+        warnings.append(
+            f"{pool_audio_paths} audio-pool paths were interpreted experimentally; "
+            "verify media identity and relinking."
+        )
+    audio_info_assets: dict[str, str] = {}
+    ambiguous_audio_info: set[str] = set()
+    for source_id, record in source_records.items():
+        for info in record.iter("BtAudioInfo"):
+            info_id = info.get("DbId")
+            if not info_id:
+                continue
+            previous = audio_info_assets.get(info_id)
+            if previous is not None and previous != source_id:
+                ambiguous_audio_info.add(info_id)
+            else:
+                audio_info_assets[info_id] = source_id
+    for info_id in ambiguous_audio_info:
+        audio_info_assets.pop(info_id, None)
+    if ambiguous_audio_info:
+        warnings.append("Some Resolve audio-info identifiers have conflicting media owners.")
+    for source_id, record in source_records.items():
+        if record.tag != "Sm2MpVideoClip" or record.findtext("AudioSource") != "AUDIO_SOURCE_CUSTOM":
+            continue
+        try:
+            references = read_custom_audio_references(
+                record.findtext("FieldsBlob") or "", audio_info_assets
+            )
+        except ValueError as exc:
+            warnings.append(
+                f"Media {source_names[source_id]!r}: custom audio references not decoded: {exc}."
+            )
+            continue
+        assets[source_id] = replace(assets[source_id], audio_source_references=references)
+        if not references or any(reference.media_id is None for reference in references):
+            warnings.append(
+                f"Media {source_names[source_id]!r}: some custom audio references "
+                "could not be associated with media-pool items."
+            )
+        warnings.append(
+            "Resolve custom audio references and native sample offsets are experimental; "
+            "channel routing and synchronization are not verified or exported."
+        )
+    sequences: list[Sequence] = []
+    if clip_markers_present:
+        warnings.append("Resolve clip markers are not decoded.")
+    for sequence_id, record in sequence_records.items():
+        if sequence_id not in track_records:
+            warnings.append(f"Timeline {sequence_id}: no matching timeline tracks found.")
+            continue
+        rate = _decode_rate(record.findtext("FrameRate"))
+        width, height = _decode_resolution(record.findtext("Resolution"))
+        name = names.get(record.findtext("Parent") or "", f"Timeline {sequence_id}")
+        origin = _sequence_origin(record.findtext("MediaExtents"), rate)
+        if origin is None:
+            warnings.append(
+                f"Timeline {name!r}: position origin is unknown; exported positions "
+                "may contain a large leading gap."
+            )
+        else:
+            warnings.append(
+                f"Timeline {name!r}: position origin was interpreted experimentally "
+                "from sequence media extents; verify timeline and marker alignment."
+            )
+        markers = ()
+        blobs = marker_blobs.pop(sequence_id, [])
+        if len(blobs) > 1:
+            warnings.append(f"Timeline {name!r}: conflicting marker blobs were not decoded.")
+        elif blobs:
+            try:
+                markers, marker_warnings = read_timeline_markers(blobs[0], rate)
+            except ValueError as exc:
+                warnings.append(f"Timeline {name!r}: markers could not be decoded: {exc}.")
+            else:
+                warnings.extend(f"Timeline {name!r}: {warning}" for warning in marker_warnings)
+                if markers:
+                    if origin is None:
+                        warnings.append(
+                            f"Timeline {name!r}: Resolve markers use timeline-relative positions; "
+                            "their alignment with clips is unverified because timeline origin is unknown."
+                        )
+                    else:
+                        warnings.append(
+                            f"Timeline {name!r}: marker alignment with the interpreted "
+                            "timeline origin is unverified."
+                        )
+        tracks: list[Track] = []
+        track_counts = {"video": 0, "audio": 0}
+        for track in track_records[sequence_id]:
+            track_type = track.findtext("Type")
+            if track_type not in {"0", "1"}:
+                warnings.append(f"Timeline {name!r}: unsupported track type {track_type!r}.")
+                continue
+            track_kind = "video" if track_type == "0" else "audio"
+            index = track_counts[track_kind]
+            track_counts[track_kind] += 1
+            clips: list[Clip] = []
+            for entry in track.findall("Items/Element"):
+                for item in entry:
+                    if item.tag not in {"Sm2TiVideoClip", "Sm2TiAudioClip"}:
+                        warnings.append(
+                            f"Timeline {name!r} {track_kind} track {index + 1}: "
+                            f"unsupported item {item.tag}."
+                        )
+                        continue
+                    clip = _read_clip(
+                        item, rate, assets, warnings, name, nested_sequences, source_names,
+                        multicam_sequences,
+                    )
+                    if clip is not None:
+                        if origin is not None:
+                            clip = replace(
+                                clip,
+                                record_start=Time.at_rate(clip.record_start.frames - origin, rate),
+                                record_end=Time.at_rate(clip.record_end.frames - origin, rate),
+                            )
+                            if clip.record_start.frames < 0:
+                                warnings.append(
+                                    f"Timeline {name!r}: a clip starts before the interpreted "
+                                    "timeline origin; verify the source project."
+                                )
+                        clips.append(clip)
+            flags = _parse_int(track.findtext("Flags"), 0)
+            tracks.append(
+                Track(
+                    id=track.get("DbId") or f"{sequence_id}:{track_kind}:{index}",
+                    kind=track_kind,
+                    index=index,
+                    name=track.findtext("UserDefinedName") or None,
+                    enabled=not bool(flags & 2),
+                    clips=tuple(clips),
+                )
+            )
+            if sequence_id in multicam_sequences.values() and track_kind == "video":
+                track_id = track.get("DbId") or f"{sequence_id}:{track_kind}:{index}"
+                raw = track.findtext("FieldsBlob")
+                if raw:
+                    try:
+                        if len(raw) > _MAX_XML_BYTES * 2:
+                            raise ValueError("track metadata exceeds size limit")
+                        angle = read_keyed_dictionary(bytes.fromhex(raw)).get("AngleId")
+                        if not isinstance(angle, str) or not angle.strip():
+                            raise ValueError("angle identifier is missing")
+                        multicam_track_angles.setdefault(sequence_id, {})[track_id] = angle
+                    except ValueError as exc:
+                        warnings.append(
+                            f"Multicam {name!r} video track {index + 1}: "
+                            f"angle identifier could not be decoded: {exc}."
+                        )
+        sequences.append(
+            Sequence(
+                id=sequence_id,
+                name=name,
+                frame_rate=rate,
+                width=width,
+                height=height,
+                tracks=tuple(tracks),
+                markers=markers,
+                is_multicam=sequence_id in multicam_sequences.values(),
+                record_origin=None if origin is None else Time.at_rate(origin, rate),
+            )
+        )
+    if marker_blobs:
+        warnings.append(
+            "Resolve timeline markers belonging to unreadable sequences were not decoded."
+        )
+    if not sequences:
+        raise ValueError(
+            "No supported Resolve timeline with frame rate, resolution and tracks was found."
+        )
+    sequences_by_id = {sequence.id: sequence for sequence in sequences}
+    for sequence_index, sequence in enumerate(sequences):
+        updated_tracks: list[Track] = []
+        for track in sequence.tracks:
+            updated_clips: list[Clip] = []
+            for clip in track.clips:
+                if clip.multicam_source_id and clip.raw_native_data:
+                    source_id = multicam_sequences.get(clip.multicam_source_id)
+                    source_sequence = sequences_by_id.get(source_id or "")
+                    if source_sequence is not None and source_sequence.record_origin is not None:
+                        item = ET.fromstring(clip.raw_native_data)
+                        duration = clip.record_end.frames - clip.record_start.frames
+                        source_range = _multicam_source_range(
+                            item, sequence.frame_rate, duration, source_sequence.record_origin
+                        )
+                        if source_range is not None:
+                            clip = replace(clip, source_in=source_range[0], source_out=source_range[1])
+                            warnings.append(
+                                f"Timeline {sequence.name!r}: some multicam source trims "
+                                "were interpreted from compact maps and a matching source clock; "
+                                "verify them in Premiere."
+                            )
+                updated_clips.append(clip)
+            updated_tracks.append(replace(track, clips=tuple(updated_clips)))
+        sequences[sequence_index] = replace(sequence, tracks=tuple(updated_tracks))
+    missing_pool_paths = sum(
+        not assets[source_id].path for source_id in source_names
+    )
+    if missing_pool_paths:
+        warnings.append(
+            f"{missing_pool_paths} media-pool items have no decoded source path; "
+            "relink candidates by name require verification, and their usage may be unknown."
+        )
+    sequence_ids = {sequence.id for sequence in sequences}
+    angle_names: dict[str, set[str]] = {}
+    for sequence in sequences:
+        for track in sequence.tracks:
+            for clip in track.clips:
+                if clip.multicam_source_id and clip.selected_video_angle:
+                    angle_names.setdefault(clip.multicam_source_id, set()).add(clip.selected_video_angle)
+    multicams = []
+    for source_id, sequence_id in multicam_sequences.items():
+        if sequence_id not in sequence_ids:
+            warnings.append(f"Multicam {names[source_id]!r}: source sequence was not decoded.")
+        source_sequence = next((s for s in sequences if s.id == sequence_id), None)
+        angle_assets: dict[str, set[str]] = {}
+        angle_tracks: dict[str, int] = {}
+        if source_sequence is not None:
+            for track in source_sequence.tracks:
+                angle = multicam_track_angles.get(sequence_id, {}).get(track.id)
+                if angle is None:
+                    continue
+                angle_tracks[angle] = angle_tracks.get(angle, 0) + 1
+                angle_assets.setdefault(angle, set()).update(
+                    clip.media_id for clip in track.clips if clip.media_id is not None
+                )
+        all_angles = angle_names.get(source_id, set()) | set(angle_tracks)
+        if any(
+            angle_tracks.get(angle) != 1 or len(angle_assets.get(angle, set())) != 1
+            for angle in all_angles
+        ):
+            warnings.append(
+                f"Multicam {names[source_id]!r}: some angle-to-media links are missing or ambiguous."
+            )
+        multicams.append(MulticamSource(
+            id=source_id,
+            name=names[source_id],
+            angles=tuple(
+                MulticamAngle(
+                    id=angle, name=angle,
+                    video_asset_id=next(iter(angle_assets[angle]))
+                    if angle_tracks.get(angle) == 1 and len(angle_assets.get(angle, set())) == 1
+                    else None,
+                )
+                for angle in sorted(all_angles)
+            ),
+            raw_native_data=ET.tostring(multicam_records[source_id], encoding="utf-8"),
+            sequence_id=sequence_id if sequence_id in sequence_ids else None,
+        ))
+    return ResolveReadResult(
+        Project(
+            id="resolve-project",
+            name=source.stem,
+            assets=tuple(assets.values()),
+            sequences=tuple(sequences),
+            multicam_sources=tuple(multicams),
+            native_format=kind.value,
+        ),
+        tuple(dict.fromkeys(warnings)),
+    )
+
+
+def _read_multicam_angle(text: str | None) -> str:
+    if not text or len(text) > 32 * 1024 * 1024:
+        raise ValueError("angle metadata is missing or exceeds the size limit")
+    try:
+        data = bytes.fromhex(text)
+    except ValueError as exc:
+        raise ValueError("angle metadata is not hexadecimal") from exc
+    if len(data) < 9:
+        raise ValueError("angle metadata is truncated")
+    version, length = struct.unpack_from(">II", data)
+    if version != 2 or length != len(data) - 8:
+        raise ValueError("unsupported angle metadata envelope")
+    if data[8] == 0x80:
+        payload = data[9:]
+    elif data[8] == 0x81:
+        payload = _decompress(data[9:])
+    else:
+        raise ValueError("unsupported angle metadata compression")
+    outer = [value for number, wire, value in _fields(payload) if (number, wire) == (1, 2)]
+    if len(outer) != 1 or not isinstance(outer[0], bytes):
+        raise ValueError("unsupported angle metadata structure")
+    names = [value for number, wire, value in _fields(outer[0]) if (number, wire) == (3, 2)]
+    if len(names) != 1 or not isinstance(names[0], bytes):
+        raise ValueError("selected angle name is missing or ambiguous")
+    try:
+        name = names[0].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("selected angle name is not UTF-8") from exc
+    if not name.strip():
+        raise ValueError("selected angle name is empty")
+    return name
+
+
+def _read_clip(
+    item: ET.Element,
+    rate: Fraction,
+    assets: dict[str, MediaAsset],
+    warnings: list[str],
+    sequence_name: str,
+    nested_sequences: dict[str, str],
+    source_names: dict[str, str],
+    multicam_sequences: dict[str, str],
+) -> Clip | None:
+    clip_id = item.get("DbId") or ""
+    media_id = item.findtext("MediaRef") or ""
+    existing = assets.get(media_id)
+    media_path = item.findtext("MediaFilePath") or (existing.path if existing else "") or ""
+    start_text = item.findtext("Start")
+    if start_text is None or not start_text.strip():
+        warnings.append(
+            f"Timeline {sequence_name!r}: skipped clip "
+            f"{item.findtext('Name') or clip_id!r} with a missing start position."
+        )
+        return None
+    duration_text = item.findtext("Duration")
+    try:
+        start = _parse_frame_position(start_text)
+        duration = _parse_frame_position(duration_text)
+    except ValueError as exc:
+        warnings.append(
+            f"Timeline {sequence_name!r}: skipped clip "
+            f"{item.findtext('Name') or clip_id!r} with invalid start or duration: {exc}."
+        )
+        return None
+    if not clip_id or not media_id or duration <= 0:
+        warnings.append(f"Timeline {sequence_name!r}: skipped a clip with incomplete source or timing.")
+        return None
+    trim_value = item.findtext("In")
+    if media_id in multicam_sequences:
+        angle = None
+        if item.tag == "Sm2TiVideoClip":
+            try:
+                angle = _read_multicam_angle(item.findtext("FieldsBlob"))
+            except ValueError as exc:
+                warnings.append(
+                    f"Timeline {sequence_name!r}, multicam clip "
+                    f"{item.findtext('Name') or clip_id!r}: angle not decoded: {exc}."
+                )
+        warnings.append(
+            f"Timeline {sequence_name!r}: multicam clips retain their source and cuts, "
+            "but source trims, angle-to-media mapping and audio routing are not verified."
+        )
+        return Clip(
+            id=clip_id,
+            media_id=None,
+            record_start=Time.at_rate(start, rate),
+            record_end=Time.at_rate(start + duration, rate),
+            selected_video_angle=angle,
+            multicam_source_id=media_id,
+            kind=ClipKind.MULTICAM,
+            raw_native_data=ET.tostring(item, encoding="utf-8"),
+        )
+    if media_id in nested_sequences:
+        if trim_value and trim_value.strip() not in {"", "0"}:
+            warnings.append(
+                f"Timeline {sequence_name!r}, clip {item.findtext('Name') or clip_id!r}: "
+                f"source In={trim_value!r} cannot be decoded safely; XML export "
+                "will infer a zero source in-point."
+            )
+        warnings.append(
+            f"Timeline {sequence_name!r}: compound clip {item.findtext('Name') or clip_id!r} "
+            "is identified as a nested sequence, but its source trim is not decoded."
+        )
+        return Clip(
+            id=clip_id,
+            media_id=None,
+            record_start=Time.at_rate(start, rate),
+            record_end=Time.at_rate(start + duration, rate),
+            nested_sequence_id=nested_sequences[media_id],
+            kind=ClipKind.NESTED_SEQUENCE,
+        )
+    if not media_path and existing is None:
+        warnings.append(
+            f"Timeline {sequence_name!r}: skipped clip {item.findtext('Name') or clip_id!r} "
+            "with an unsupported source or missing media path."
+        )
+        return None
+    if not media_path:
+        warnings.append(
+            f"Timeline {sequence_name!r}: clip {item.findtext('Name') or clip_id!r} "
+            "retains its media-pool identity but requires relinking."
+        )
+    elif not (Path(media_path).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", media_path)):
+        warnings.append(
+            f"Timeline {sequence_name!r}: media path {media_path!r} is relative and requires relinking."
+        )
+    video_rate = None
+    rate_field = item.findtext("MediaFrameRate")
+    if item.tag == "Sm2TiVideoClip" and rate_field:
+        try:
+            video_rate = _decode_rate(rate_field)
+        except ValueError:
+            warnings.append(f"Media {media_id!r}: source frame rate is not decoded.")
+    asset = MediaAsset(
+        id=media_id,
+        name=source_names.get(media_id) or item.findtext("Name") or media_id,
+        path=media_path or None,
+        video_frame_rate=video_rate,
+    )
+    if existing is not None and existing.path and asset.path and existing.path != asset.path:
+        warnings.append(f"Media {media_id!r} has conflicting paths; first path retained.")
+    if existing is None:
+        assets[media_id] = asset
+    else:
+        if video_rate is not None and existing.video_frame_rate not in (None, video_rate):
+            warnings.append(f"Media {media_id!r} has conflicting source frame rates; first retained.")
+        assets[media_id] = replace(
+            existing,
+            path=existing.path or asset.path,
+            video_frame_rate=existing.video_frame_rate or video_rate,
+        )
+    source_range = _identity_source_range(item, rate, duration)
+    if source_range is not None:
+        warnings.append(
+            f"Timeline {sequence_name!r}: some source trims were interpreted from "
+            "compact 1x time maps; verify them in the destination editor."
+        )
+    elif trim_value and trim_value.strip() not in {"", "0"}:
+        warnings.append(
+            f"Timeline {sequence_name!r}, clip {item.findtext('Name') or clip_id!r}: "
+            f"source In={trim_value!r} cannot be decoded safely; XML export "
+            "will infer a zero source in-point."
+        )
+    return Clip(
+        id=clip_id,
+        media_id=media_id,
+        record_start=Time.at_rate(start, rate),
+        record_end=Time.at_rate(start + duration, rate),
+        source_in=None if source_range is None else source_range[0],
+        source_out=None if source_range is None else source_range[1],
+    )
+
+
+def _decode_rate(value: str | None) -> Fraction:
+    try:
+        raw = bytes.fromhex(value or "")
+        number = struct.unpack("<d", raw[:8])[0]
+        if not 1 <= number <= 240:
+            raise ValueError("frame rate out of range")
+        for nominal in (24, 30, 60, 120):
+            fractional = Fraction(nominal * 1000, 1001)
+            if abs(number - float(fractional)) < 0.0001:
+                return fractional
+        return Fraction(str(number)).limit_denominator(100_000)
+    except (ValueError, struct.error, OverflowError) as exc:
+        raise ValueError("Resolve timeline frame rate is not supported") from exc
+
+
+def _sequence_origin(value: str | None, rate: Fraction) -> int | None:
+    if not value:
+        return None
+    try:
+        start, duration = struct.unpack("<dd", bytes.fromhex(value))
+        if not math.isfinite(start) or not math.isfinite(duration) or start < 0 or duration < 0:
+            return None
+        frames = Fraction.from_float(start) * rate
+        nearest = round(frames)
+        if abs(frames - nearest) > Fraction(1, 10_000):
+            return None
+        return nearest
+    except (ValueError, struct.error, OverflowError):
+        return None
+
+
+def _decode_resolution(value: str | None) -> tuple[int, int]:
+    try:
+        raw = bytes.fromhex(value or "")
+        width, height = struct.unpack(">QQ", raw)
+        if not (0 < width <= 65536 and 0 < height <= 65536):
+            raise ValueError("resolution out of range")
+        return width, height
+    except (ValueError, struct.error) as exc:
+        raise ValueError("Resolve timeline resolution is not supported") from exc
+
+
+def _parse_int(value: str | None, default: int) -> int:
+    try:
+        return int(value) if value else default
+    except ValueError as exc:
+        raise ValueError(f"Invalid Resolve integer value: {value!r}") from exc
+
+
+def _parse_frame_position(value: str | None) -> Fraction:
+    if value is None or not value.strip():
+        raise ValueError("missing frame position")
+    parts = value.strip().split("|")
+    if len(parts) == 1:
+        try:
+            return Fraction(int(parts[0]))
+        except ValueError as exc:
+            raise ValueError("invalid integer frame position") from exc
+    if len(parts) != 2:
+        raise ValueError("invalid fractional frame position")
+    try:
+        whole = int(parts[0])
+        payload = bytes.fromhex(parts[1])
+        if len(payload) != 8:
+            raise ValueError("invalid fraction length")
+        fractional = struct.unpack("<d", payload)[0]
+        if not math.isfinite(fractional) or not 0 <= fractional < 1:
+            raise ValueError("fraction outside [0, 1)")
+        return Fraction(whole) + Fraction.from_float(fractional)
+    except (ValueError, struct.error) as exc:
+        raise ValueError("invalid fractional frame position") from exc
+
+
+def _identity_source_range(
+    item: ET.Element, timeline_rate: Fraction, duration: Fraction
+) -> tuple[Time, Time] | None:
+    start_clock = item.findtext("MediaStartTime")
+    in_element = item.find("In")
+    encoded_map = item.findtext("MediaTimemapBA")
+    if start_clock is None or start_clock.strip() != "0" or in_element is None or not encoded_map:
+        return None
+    try:
+        payload = bytes.fromhex(encoded_map)
+        if not payload or payload[0] != 2 or len(payload) not in {9, 41}:
+            return None
+        values = struct.unpack(">" + "d" * ((len(payload) - 1) // 8), payload[1:])
+        if not all(math.isfinite(value) for value in values) or values[0] < 0:
+            return None
+        if len(values) == 5 and not all(
+            math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-9)
+            for value, expected in zip(values, (values[0], 0, values[0], 0, values[0]))
+        ):
+            return None
+        source_rate = _decode_rate(item.findtext("MediaFrameRate"))
+        raw_in = (in_element.text or "").strip()
+        start = _parse_frame_position(raw_in) if raw_in else Fraction(0)
+        if start < 0 or duration <= 0:
+            return None
+        end = start + duration
+        max_end = Fraction.from_float(values[0]) + Fraction(1, source_rate) + Fraction(1, 1_000_000)
+        if end / timeline_rate > max_end:
+            return None
+        return Time.at_rate(start, timeline_rate), Time.at_rate(end, timeline_rate)
+    except (ValueError, struct.error, OverflowError):
+        return None
+
+
+def _multicam_source_range(
+    item: ET.Element, timeline_rate: Fraction, duration: Fraction, source_origin: Time,
+) -> tuple[Time, Time] | None:
+    clock = item.findtext("MediaStartTime")
+    in_element = item.find("In")
+    encoded = item.findtext("MediaTimemapBA")
+    if clock is None or in_element is None or not encoded:
+        return None
+    try:
+        clock_seconds = Fraction(clock)
+        if abs(clock_seconds - source_origin.seconds) > Fraction(1, 1_000_000):
+            return None
+        data = bytes.fromhex(encoded)
+        if len(data) != 41 or data[0] != 2:
+            return None
+        maximum, first_offset, secondary, second_offset, last = struct.unpack(">5d", data[1:])
+        if not all(math.isfinite(value) for value in (maximum, first_offset, secondary, second_offset, last)):
+            return None
+        source_rate = _decode_rate(item.findtext("MediaFrameRate"))
+        if (
+            maximum <= 0 or first_offset != 0 or second_offset != 0
+            or maximum != last or secondary < 0 or secondary > maximum
+            or maximum - secondary > float(Fraction(1, 2) / source_rate)
+        ):
+            return None
+        raw_in = (in_element.text or "").strip()
+        start = _parse_frame_position(raw_in) if raw_in else Fraction(0)
+        if start < 0 or duration <= 0:
+            return None
+        end = start + duration
+        if end / timeline_rate > Fraction.from_float(maximum) + 1 / source_rate:
+            return None
+        return Time.at_rate(start, timeline_rate), Time.at_rate(end, timeline_rate)
+    except (ValueError, ZeroDivisionError, struct.error, OverflowError):
+        return None

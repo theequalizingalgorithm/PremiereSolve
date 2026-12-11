@@ -1,0 +1,575 @@
+"""Experimental, loss-gated Premiere project serialization.
+
+The generated object graph has not yet been accepted by Premiere. It is an
+independent structural draft, not a template-based or production-ready writer.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from fractions import Fraction
+import gzip
+import json
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import uuid
+import xml.etree.ElementTree as ET
+
+from premieresolve.converters.report import ConversionIssue, ConversionReport, IssueSeverity
+from premieresolve.model import Clip, ClipKind, Marker, MediaAsset, Project, Sequence, Time
+from premieresolve.readers.premiere import TICKS_PER_SECOND
+from premieresolve.validation import validate_project
+
+
+_CLASSES = {
+    "Project": ("62ad66dd-0dcd-42da-a660-6d8fbde94876", "45", False),
+    "RootProjectItem": ("1c307a89-9318-47d7-a583-bf2553736543", "1", True),
+    "ClipProjectItem": ("cb4e0ed7-aca1-4171-8525-e3658dec06dd", "1", True),
+    "Sequence": ("6a15d903-8739-11d5-af2d-9b7855ad8974", "12", True),
+    "VideoTrackGroup": ("9e9abf7a-0918-49c2-91ae-991b5dde77bb", "13", False),
+    "AudioTrackGroup": ("9b9238b9-53a8-4cc3-b03f-b36246d052e6", "6", False),
+    "VideoClipTrack": ("f68dcd81-8805-11d5-af2d-9bfa89d4ddd4", "1", True),
+    "AudioClipTrack": ("097f6203-99ae-11d5-84f2-8cf14bde7040", "7", True),
+    "VideoClipTrackItem": ("368b0406-29e3-4923-9fcd-094fbf9a1089", "8", False),
+    "AudioClipTrackItem": ("064ec682-9ba6-11d5-af2d-9ca32c7d6164", "11", False),
+    "SubClip": ("e0c58dc9-dbdd-4166-aef7-5db7e3f22e84", "6", False),
+    "VideoClip": ("9308dbef-2440-4acb-9ab2-953b9a4e82ec", "11", False),
+    "AudioClip": ("b8830d03-de02-41ee-84ec-fe566dc70cd9", "8", False),
+    "VideoMediaSource": ("e64ddf74-8fac-4682-8aa8-0e0ca2248949", "2", False),
+    "AudioMediaSource": ("f588da05-fc2a-4fbc-9383-74d653b379e3", "2", False),
+    "VideoSequenceSource": ("4752dfa9-7a7e-4a3b-a25b-cafde1a8d036", "3", False),
+    "AudioSequenceSource": ("e8d4cc83-38cb-491f-9d94-e5f7e3b205ee", "7", False),
+    "Media": ("7a5c103e-f3ac-4391-b6b4-7cc3d2f9a7ff", "30", True),
+    "MasterClip": ("fb11c33a-b0a9-4465-aa94-b6d5db2628cf", "12", True),
+    "VideoStream": ("a36e4719-3ec6-4a0c-ab11-8b4aab377aa5", "23", False),
+    "AudioStream": ("0b5cf52f-2b85-4863-890b-8844b64ecfe9", "8", False),
+    "VideoComponentChain": ("0970e08a-f58f-4108-b29a-1a717b8e12e2", "3", False),
+    "AudioComponentChain": ("3cb131d1-d3c0-47ae-a19a-bdf75ea11674", "4", False),
+    "Markers": ("bee50706-b524-416c-9f03-b596ce5f6866", "4", False),
+    "Marker": ("a45508e0-3ff7-4d04-90a7-2e0dfff4c910", "3", False),
+}
+_VIDEO = "228cda18-3625-4d2d-951e-348879e4ed93"
+_AUDIO = "80b8e3d5-6dca-4195-aefb-cb5f407ab009"
+
+
+def _node(parent: ET.Element, tag: str, text: object | None = None, **attrs: str) -> ET.Element:
+    child = ET.SubElement(parent, tag, attrs)
+    if text is not None:
+        child.text = str(text)
+    return child
+
+
+def _versioned(parent: ET.Element, tag: str, version: int = 1) -> ET.Element:
+    return _node(parent, tag, Version=str(version))
+
+
+class _Builder:
+    def __init__(self) -> None:
+        self.root = ET.Element("PremiereData", Version="3")
+        self.next_id = 1
+        self.quantized = 0
+
+    def object(self, kind: str) -> ET.Element:
+        class_id, version, uid = _CLASSES[kind]
+        identity = str(uuid.uuid4()) if uid else str(self.next_id)
+        if not uid:
+            self.next_id += 1
+        return ET.SubElement(
+            self.root, kind, {"ObjectUID" if uid else "ObjectID": identity,
+                              "ClassID": class_id, "Version": version}
+        )
+
+    def ref(self, parent: ET.Element, tag: str, target: ET.Element, **attrs: str) -> ET.Element:
+        uid = target.get("ObjectUID")
+        identifier = uid or target.get("ObjectID")
+        if identifier is None:
+            raise ValueError(f"{target.tag} lacks an object identifier")
+        attrs["ObjectURef" if uid else "ObjectRef"] = identifier
+        return _node(parent, tag, **attrs)
+
+    def ticks(self, time: Time) -> int:
+        ticks = time.seconds * TICKS_PER_SECOND
+        if ticks.denominator == 1:
+            return ticks.numerator
+        self.quantized += 1
+        value = abs(ticks.numerator)
+        rounded = (2 * value + ticks.denominator) // (2 * ticks.denominator)
+        return rounded if ticks >= 0 else -rounded
+
+    def item(self, name: str, master: ET.Element) -> ET.Element:
+        item = self.object("ClipProjectItem")
+        properties = _versioned(item, "ProjectItem")
+        _node(properties, "Name", name)
+        self.ref(item, "MasterClip", master)
+        return item
+
+    def chain(self, kind: str) -> ET.Element:
+        chain = self.object(f"{kind}ComponentChain")
+        component = _versioned(chain, "ComponentChain", 3)
+        _versioned(component, "Components")
+        return chain
+
+    def sequence_markers(self, sequence: ET.Element, markers: tuple[Marker, ...]) -> None:
+        collection = self.object("Markers")
+        self.ref(_versioned(sequence, "MarkerOwner"), "Markers", collection)
+        entries = _versioned(collection, "Markers")
+        records = sorted(((str(uuid.uuid4()), marker) for marker in markers), key=lambda x: x[0])
+        for index, (marker_id, marker) in enumerate(records):
+            entry = _versioned(entries, "Marker")
+            entry.set("Index", str(index))
+            _node(entry, "First", marker_id)
+            record = self.object("Marker")
+            self.ref(entry, "Second", record)
+            data: dict[str, object] = {
+                "mMarkerID": marker_id,
+                "mName": marker.name,
+                "mStartTime": {"ticks": self.ticks(marker.time)},
+                "mType": marker.native_type or "Comment",
+            }
+            if marker.duration is not None:
+                data["mDuration"] = {"ticks": self.ticks(marker.duration)}
+            if marker.comment is not None:
+                data["mComment"] = marker.comment
+            if marker.location is not None:
+                data["mLocation"] = marker.location
+            if marker.target is not None:
+                data["mTarget"] = marker.target
+            _node(record, "DVAMarker", json.dumps({"DVAMarker": data}, ensure_ascii=False))
+        _node(collection, "ByGUID", "byGUID")
+        _node(collection, "LastMetadataState", "00000000-0000-0000-0000-000000000000")
+        _node(collection, "LastContentState", "00000000-0000-0000-0000-000000000000")
+
+    def source(self, kind: str, target: ET.Element, duration: int) -> ET.Element:
+        sequence = target.tag == "Sequence"
+        source = self.object(f"{kind}{'Sequence' if sequence else 'Media'}Source")
+        core = _versioned(source, "SequenceSource" if sequence else "MediaSource", 4)
+        _versioned(core, "Content", 10)
+        self.ref(core, "Sequence" if sequence else "Media", target)
+        _node(source, "OriginalDuration", duration)
+        return source
+
+    def source_clip(
+        self, kind: str, source: ET.Element, start: int | None = None, end: int | None = None
+    ) -> ET.Element:
+        clip = self.object(f"{kind}Clip")
+        core = _versioned(clip, "Clip", 18)
+        self.ref(core, "Source", source)
+        _node(core, "ClipID", str(uuid.uuid4()))
+        _node(core, "InUse", "true")
+        if start is not None and end is not None:
+            _node(core, "InPoint", start)
+            _node(core, "OutPoint", end)
+        return clip
+
+    def master(
+        self, name: str, target: ET.Element, kinds: set[str], duration: int
+    ) -> tuple[ET.Element, dict[str, ET.Element]]:
+        master = self.object("MasterClip")
+        clips = _versioned(master, "Clips")
+        sources = {}
+        for kind in ("Video", "Audio"):
+            if kind not in kinds:
+                continue
+            source = self.source(kind, target, duration)
+            sources[kind] = source
+            clip = self.source_clip(kind, source)
+            self.ref(clips, "Clip", clip, Index=str(len(clips)))
+        _node(master, "Name", name)
+        return master, sources
+
+    def timeline_clip(
+        self, parent: ET.Element, clip: Clip, kind: str, name: str,
+        master: ET.Element, source: ET.Element, index: int,
+        selected_track_index: int | None = None,
+    ) -> None:
+        start, end = self.ticks(clip.record_start), self.ticks(clip.record_end)
+        source_in = clip.source_in or Time(Fraction(0))
+        source_out = clip.source_out or Time(
+            source_in.seconds + clip.record_end.seconds - clip.record_start.seconds
+        )
+        source_start, source_end = self.ticks(source_in), self.ticks(source_out)
+        if end <= start or source_end <= source_start:
+            raise ValueError(f"Clip {clip.id!r} has an invalid or quantized-empty range")
+        clip_source = self.source_clip(kind, source, source_start, source_end)
+        if selected_track_index is not None:
+            core = clip_source.find("Clip")
+            assert core is not None
+            _node(core, "SelectedTrackIndex", selected_track_index)
+            _node(core, "IsMulticam", "true")
+        subclip = self.object("SubClip")
+        self.ref(subclip, "Clip", clip_source)
+        self.ref(subclip, "MasterClip", master)
+        _node(subclip, "Name", name)
+        item = self.object(f"{kind}ClipTrackItem")
+        item_core = _versioned(item, "ClipTrackItem", 8)
+        owner = _versioned(item_core, "ComponentOwner")
+        self.ref(owner, "Components", self.chain(kind))
+        timeline = _versioned(item_core, "TrackItem", 4)
+        _node(timeline, "Start", start)
+        _node(timeline, "End", end)
+        self.ref(item_core, "SubClip", subclip)
+        self.ref(parent, "TrackItem", item, Index=str(index))
+
+
+def write_premiere_project(
+    project: Project,
+    output_path: str | Path,
+    *,
+    source_warnings: tuple[str, ...] = (),
+    allow_lossy: bool = False,
+) -> ConversionReport:
+    """Write an unvalidated PRPROJ structural draft; requires explicit opt-in."""
+    destination = Path(output_path)
+    report = ConversionReport(project.native_format or "shared-model", "prproj")
+    report.issues.append(ConversionIssue(
+        IssueSeverity.UNSUPPORTED, "experimental-premiere-writer",
+        "This native project is a structural draft. It has not been opened in Premiere "
+        "and may fail to open or omit required native settings.",
+    ))
+    report.issues.extend(
+        ConversionIssue(IssueSeverity.UNSUPPORTED, "source-data-not-decoded", warning)
+        for warning in source_warnings
+    )
+    if any(asset.audio_source_references for asset in project.assets):
+        report.issues.append(ConversionIssue(
+            IssueSeverity.UNSUPPORTED,
+            "custom-audio-references-not-exported",
+            "Custom camera-audio source references and native sample offsets are not written.",
+        ))
+    report.issues.extend(
+        ConversionIssue(IssueSeverity.ERROR, issue.code, issue.message, issue.path)
+        for issue in validate_project(project).errors
+    )
+    if destination.exists():
+        report.issues.append(ConversionIssue(
+            IssueSeverity.ERROR, "output-exists", f"Refusing to overwrite: {destination}"
+        ))
+    if not project.sequences:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.ERROR, "no-sequences", "No readable sequences were found"
+        ))
+    if report.blocked(allow_lossy):
+        return report
+
+    try:
+        _build_project(project, destination, report)
+    except (OSError, ValueError) as exc:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.ERROR, "premiere-write-failed", str(exc)
+        ))
+        return report
+    report.output_path = str(destination)
+    return report
+
+
+def _build_project(project: Project, destination: Path, report: ConversionReport) -> None:
+    builder = _Builder()
+    project_object = builder.object("Project")
+    builder.root.insert(0, ET.Element("Project", ObjectRef=project_object.get("ObjectID", "")))
+    root_bin = builder.object("RootProjectItem")
+    builder.ref(project_object, "RootProjectItem", root_bin)
+    _node(_versioned(root_bin, "ProjectItem"), "Name", project.name)
+    items = _versioned(_versioned(root_bin, "ProjectItemContainer"), "Items")
+
+    sequences: dict[str, ET.Element] = {}
+    masters: dict[tuple[str, str], tuple[ET.Element, dict[str, ET.Element], str]] = {}
+    for sequence in project.sequences:
+        record = builder.object("Sequence")
+        _node(record, "Name", sequence.name)
+        _versioned(record, "TrackGroups")
+        if sequence.markers:
+            builder.sequence_markers(record, sequence.markers)
+        sequences[sequence.id] = record
+
+    for sequence in project.sequences:
+        duration = max(
+            (builder.ticks(clip.record_end) for track in sequence.tracks for clip in track.clips),
+            default=0,
+        )
+        master, sources = builder.master(sequence.name, sequences[sequence.id], {"Video", "Audio"}, duration)
+        masters[("sequence", sequence.id)] = (master, sources, sequence.name)
+        builder.ref(items, "Item", builder.item(sequence.name, master), Index=str(len(items)))
+
+    usage: dict[str, set[str]] = {}
+    durations: dict[str, int] = {}
+    for sequence in project.sequences:
+        for track in sequence.tracks:
+            for clip in track.clips:
+                if clip.media_id is None or track.kind.casefold() not in {"video", "audio"}:
+                    continue
+                usage.setdefault(clip.media_id, set()).add(track.kind.title())
+                out = clip.source_out or Time(
+                    (clip.source_in.seconds if clip.source_in else 0)
+                    + clip.record_end.seconds - clip.record_start.seconds
+                )
+                durations[clip.media_id] = max(durations.get(clip.media_id, 0), builder.ticks(out))
+    for asset in project.assets:
+        if asset.id not in usage:
+            continue
+        if not asset.path:
+            raise ValueError(f"Media {asset.name!r} has no path for relinking")
+        if not (PurePosixPath(asset.path).is_absolute() or PureWindowsPath(asset.path).is_absolute()):
+            raise ValueError(f"Media {asset.name!r} has a relative path; relink it before export")
+        media = builder.object("Media")
+        duration = durations[asset.id]
+        for kind in ("Video", "Audio"):
+            if kind not in usage[asset.id]:
+                continue
+            stream = builder.object(f"{kind}Stream")
+            _node(stream, "Duration", duration)
+            rate = asset.video_frame_rate if kind == "Video" else (
+                Fraction(asset.audio_sample_rate) if asset.audio_sample_rate else None
+            )
+            if rate:
+                _node(stream, "FrameRate", builder.ticks(Time(Fraction(1), rate)))
+            if kind == "Video" and asset.width and asset.height:
+                _node(stream, "FrameRect", f"0,0,{asset.width},{asset.height}")
+            builder.ref(media, f"{kind}Stream", stream)
+        _node(media, "FilePath", asset.path)
+        _node(media, "ActualMediaFilePath", asset.path)
+        _node(media, "Title", asset.name)
+        master, sources = builder.master(asset.name, media, usage[asset.id], duration)
+        masters[("media", asset.id)] = (master, sources, asset.name)
+        builder.ref(items, "Item", builder.item(asset.name, master), Index=str(len(items)))
+
+    omitted: Counter[str] = Counter()
+    omission_details: list[tuple[str, str, str]] = []
+
+    def omit(reason: str, sequence: Sequence, track_id: str, clip: Clip) -> None:
+        omitted[reason] += 1
+        if len(omission_details) < 20:
+            omission_details.append((
+                reason,
+                f"Sequence {sequence.name!r}, track {track_id!r}, clip {clip.id!r}, "
+                f"timeline seconds {clip.record_start.seconds} to {clip.record_end.seconds}.",
+                f"{sequence.id}/{track_id}/{clip.id}",
+            ))
+
+    inferred = 0
+    retimed = 0
+    multicam_written = 0
+    multicam_gaps = 0
+    for sequence in project.sequences:
+        groups = sequences[sequence.id].find("TrackGroups")
+        assert groups is not None
+        for kind, media_type in (("Video", _VIDEO), ("Audio", _AUDIO)):
+            tracks = [track for track in sequence.tracks if track.kind.casefold() == kind.casefold()]
+            if not tracks and kind == "Audio":
+                continue
+            group = builder.object(f"{kind}TrackGroup")
+            group_core = _versioned(group, "TrackGroup")
+            group_tracks = _versioned(group_core, "Tracks")
+            _node(group_core, "NextTrackID", len(tracks) + 1)
+            rate = sequence.frame_rate if kind == "Video" else Fraction(48_000)
+            _node(group_core, "FrameRate", builder.ticks(Time(Fraction(1), rate)))
+            if kind == "Video":
+                _node(group, "FrameRect", f"0,0,{sequence.width},{sequence.height}")
+            group_ref = _versioned(groups, "TrackGroup")
+            group_ref.set("Index", str(len(groups) - 1))
+            _node(group_ref, "First", media_type)
+            builder.ref(group_ref, "Second", group)
+            for track_index, track in enumerate(tracks):
+                record = builder.object(f"{kind}ClipTrack")
+                builder.ref(group_tracks, "Track", record, Index=str(track_index))
+                clip_track = _versioned(record, "ClipTrack", 2)
+                track_core = _versioned(clip_track, "Track", 4)
+                _node(track_core, "ID", track_index + 1)
+                _node(track_core, "MediaType", media_type)
+                _node(track_core, "Index", track_index)
+                clip_items = _versioned(clip_track, "ClipItems", 3)
+                track_items = _versioned(clip_items, "TrackItems")
+                _node(clip_items, "MediaType", media_type)
+                _node(clip_items, "Index", track_index)
+                for clip in track.clips:
+                    selected_track_index = None
+                    if clip.kind is ClipKind.MULTICAM:
+                        mapping = _multicam_video_source(project, clip) if kind == "Video" else None
+                        if mapping is None:
+                            omit("unmapped-multicam", sequence, track.id, clip)
+                            continue
+                        source_key = ("sequence", mapping[0])
+                        selected_track_index = mapping[1]
+                        if mapping[2]:
+                            multicam_gaps += 1
+                    else:
+                        source_id = (
+                            clip.media_id if clip.kind is ClipKind.MEDIA else clip.nested_sequence_id
+                        )
+                        source_key = (
+                            ("media" if clip.kind is ClipKind.MEDIA else "sequence", source_id)
+                            if source_id is not None else None
+                        )
+                    if clip.kind not in {ClipKind.MEDIA, ClipKind.NESTED_SEQUENCE, ClipKind.MULTICAM} or source_key not in masters:
+                        omit(clip.kind.value, sequence, track.id, clip)
+                        continue
+                    assert source_key is not None
+                    master, sources, name = masters[source_key]
+                    source = sources.get(kind)
+                    if source is None:
+                        omit("missing-source-kind", sequence, track.id, clip)
+                        continue
+                    if clip.source_in is None or clip.source_out is None:
+                        inferred += 1
+                    elif clip.source_out.seconds - clip.source_in.seconds != clip.record_end.seconds - clip.record_start.seconds:
+                        retimed += 1
+                    builder.timeline_clip(
+                        track_items, clip, kind, name, master, source, len(track_items),
+                        selected_track_index,
+                    )
+                    if selected_track_index is not None:
+                        multicam_written += 1
+
+    if inferred:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "source-range-inferred",
+            f"{inferred} clips have inferred source ranges and may select the wrong footage.",
+        ))
+    if retimed:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "clip-retiming-not-mapped",
+            f"{retimed} clips have source and timeline durations that require retiming.",
+        ))
+    disabled_tracks = sum(
+        not track.enabled for sequence in project.sequences for track in sequence.tracks
+    )
+    if disabled_tracks:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "disabled-tracks-not-mapped",
+            f"{disabled_tracks} disabled tracks were written without their disabled state; "
+            "they may play in Premiere.",
+        ))
+    if multicam_written:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.UNSUPPORTED, "multicam-video-experimental",
+            f"{multicam_written} multicam video clips use experimental selected-track mapping; "
+            "Premiere playback, audio and synchronization are not verified.",
+        ))
+    if multicam_gaps:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.WARNING, "multicam-source-track-gaps",
+            f"{multicam_gaps} multicam cuts select a source track with gaps; "
+            "gap playback in Premiere requires verification.",
+        ))
+    for kind, count in omitted.items():
+        explanation = (
+            " Source sequence, selected angle-to-media mapping and source in/out "
+            "must all be known; multicam audio is not mapped."
+            if kind == "unmapped-multicam" else ""
+        )
+        report.issues.append(ConversionIssue(
+            IssueSeverity.UNSUPPORTED, "clip-kind-not-exported",
+            f"{count} {kind} clips were not written.{explanation}",
+        ))
+    for reason, description, location in omission_details:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.UNSUPPORTED, "omitted-clip-detail",
+            f"{reason}: {description}", location,
+        ))
+    if sum(omitted.values()) > len(omission_details):
+        report.issues.append(ConversionIssue(
+            IssueSeverity.WARNING, "omitted-clip-details-limited",
+            f"Only the first {len(omission_details)} omitted clips have individual details.",
+        ))
+    if builder.quantized:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "time-quantized",
+            f"{builder.quantized} time values were rounded to Premiere ticks.",
+        ))
+    marker_colors = sum(
+        marker.color is not None for sequence in project.sequences for marker in sequence.markers
+    )
+    marker_custom_data = sum(
+        marker.custom_data is not None
+        for sequence in project.sequences for marker in sequence.markers
+    )
+    clip_markers = sum(
+        len(clip.markers) for sequence in project.sequences
+        for track in sequence.tracks for clip in track.clips
+    )
+    if marker_colors:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "sequence-marker-color-not-mapped",
+            f"Colors for {marker_colors} sequence markers were not mapped to Premiere.",
+        ))
+    if marker_custom_data:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "sequence-marker-custom-data-not-mapped",
+            f"Custom data for {marker_custom_data} sequence markers was not written.",
+        ))
+    if project.markers or clip_markers:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "non-sequence-markers-not-mapped",
+            f"{len(project.markers)} project and {clip_markers} clip markers were not written.",
+        ))
+    if any(sequence.markers for sequence in project.sequences):
+        report.issues.append(ConversionIssue(
+            IssueSeverity.UNSUPPORTED, "native-sequence-markers-experimental",
+            "Sequence marker objects are experimental and have not been verified in Premiere.",
+        ))
+    origins = sum(
+        sequence.record_origin is not None and sequence.record_origin.seconds != 0
+        for sequence in project.sequences
+    )
+    if origins:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "sequence-record-origin-not-exported",
+            f"Original timeline timecode origins for {origins} sequences are not written.",
+        ))
+    report.issues.append(ConversionIssue(
+        IssueSeverity.UNSUPPORTED, "native-settings-and-routing-not-mapped",
+        "Project settings, media metadata, audio routing, effects, transitions, "
+        "markers and synchronization are not fully written.",
+    ))
+    payload = ET.tostring(builder.root, encoding="utf-8", xml_declaration=True)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("xb") as stream:
+        try:
+            with gzip.GzipFile(fileobj=stream, mode="wb", mtime=0) as compressed:
+                compressed.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except OSError:
+            stream.close()
+            destination.unlink(missing_ok=True)
+            raise
+
+
+def _multicam_video_source(project: Project, clip: Clip) -> tuple[str, int, bool] | None:
+    if not clip.multicam_source_id or not clip.selected_video_angle:
+        return None
+    if clip.source_in is None or clip.source_out is None:
+        return None
+    source = next(
+        (item for item in project.multicam_sources if item.id == clip.multicam_source_id), None
+    )
+    if source is None or source.sequence_id is None:
+        return None
+    angle = next((item for item in source.angles if item.id == clip.selected_video_angle), None)
+    if angle is None or angle.video_asset_id is None:
+        return None
+    sequence = next((item for item in project.sequences if item.id == source.sequence_id), None)
+    if sequence is None:
+        return None
+    video_tracks = [track for track in sequence.tracks if track.kind.casefold() == "video"]
+    matches = [
+        index for index, track in enumerate(video_tracks)
+        if any(item.media_id == angle.video_asset_id for item in track.clips)
+    ]
+    if len(matches) != 1:
+        return None
+    track = video_tracks[matches[0]]
+    start, end = clip.source_in.seconds, clip.source_out.seconds
+    cursor = start
+    gaps = False
+    for item in sorted(track.clips, key=lambda value: value.record_start.seconds):
+        item_start, item_end = item.record_start.seconds, item.record_end.seconds
+        if item_end <= start or item_start >= end:
+            continue
+        if (
+            item.kind is not ClipKind.MEDIA or item.media_id != angle.video_asset_id
+            or (item_start < cursor and cursor != start)
+        ):
+            return None
+        if item_start > cursor:
+            gaps = True
+        cursor = item_end
+    return sequence.id, matches[0], gaps or cursor < end

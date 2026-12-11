@@ -1,0 +1,413 @@
+import gzip
+from fractions import Fraction
+from pathlib import Path
+import tempfile
+import unittest
+
+from premieresolve.readers.premiere import read_premiere_project
+from premieresolve.validation import validate_project
+
+
+def _minimal_project_xml() -> bytes:
+    ticks_per_frame = 8_475_667_200
+    duration = ticks_per_frame * 150
+    return f"""<PremiereData Version="3">
+      <Project ObjectRef="1"/>
+      <Project ObjectID="1" ObjectUID="project-uid">
+        <RootProjectItem ObjectURef="root-bin"/>
+      </Project>
+      <RootProjectItem ObjectUID="root-bin">
+        <ProjectItem><Name>Root Bin</Name></ProjectItem>
+        <ProjectItemContainer><Items><Item ObjectURef="asset-item"/></Items></ProjectItemContainer>
+      </RootProjectItem>
+      <ClipProjectItem ObjectUID="asset-item">
+        <ProjectItem><Name>Camera A.mov</Name></ProjectItem>
+        <MasterClip ObjectURef="master-clip"/>
+      </ClipProjectItem>
+      <MasterClip ObjectUID="master-clip">
+        <Clips><Clip ObjectRef="source-clip"/></Clips>
+      </MasterClip>
+      <VideoClip ObjectID="source-clip">
+        <Clip>
+          <Source ObjectRef="video-source"/>
+          <InPoint>0</InPoint><OutPoint>{duration}</OutPoint>
+        </Clip>
+      </VideoClip>
+      <VideoMediaSource ObjectID="video-source">
+        <MediaSource><Media ObjectURef="media-uid"/></MediaSource>
+      </VideoMediaSource>
+      <Media ObjectUID="media-uid">
+        <FilePath>C:\\Media\\Camera A.mov</FilePath>
+        <VideoStream ObjectRef="video-stream"/>
+        <AudioStream ObjectRef="audio-stream"/>
+      </Media>
+      <VideoStream ObjectID="video-stream">
+        <FrameRate>{ticks_per_frame}</FrameRate>
+      </VideoStream>
+      <AudioStream ObjectID="audio-stream">
+        <FrameRate>5292000</FrameRate>
+        <AudioChannelLayout>[{{"channellabel":0}},{{"channellabel":1}}]</AudioChannelLayout>
+      </AudioStream>
+      <Sequence ObjectUID="sequence-uid">
+        <Name>Interview</Name>
+        <MarkerOwner><Markers ObjectRef="sequence-markers"/></MarkerOwner>
+        <TrackGroups><TrackGroup>
+          <Second ObjectRef="video-group"/>
+        </TrackGroup></TrackGroups>
+      </Sequence>
+      <VideoTrackGroup ObjectID="video-group">
+        <TrackGroup>
+          <Tracks><Track Index="0" ObjectURef="video-track"/></Tracks>
+          <FrameRate>{ticks_per_frame}</FrameRate>
+        </TrackGroup>
+        <FrameRect>0,0,1920,1080</FrameRect>
+      </VideoTrackGroup>
+      <VideoClipTrack ObjectUID="video-track">
+        <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="timeline-item"/></TrackItems></ClipItems></ClipTrack>
+      </VideoClipTrack>
+      <VideoClipTrackItem ObjectID="timeline-item">
+        <ClipTrackItem>
+          <TrackItem><Start>0</Start><End>{duration}</End></TrackItem>
+          <SubClip ObjectRef="subclip"/>
+        </ClipTrackItem>
+      </VideoClipTrackItem>
+      <SubClip ObjectID="subclip">
+        <Clip ObjectRef="source-clip"/>
+        <Name>Camera A.mov</Name>
+      </SubClip>
+      <Markers ObjectID="sequence-markers">
+        <Markers><Marker><Second ObjectRef="sequence-marker"/></Marker></Markers>
+      </Markers>
+      <Marker ObjectID="sequence-marker">
+        <DVAMarker>{{"DVAMarker":{{"mName":"Scene","mStartTime":{{"ticks":{ticks_per_frame}}},"mDuration":{{"ticks":{ticks_per_frame}}},"mComment":"Slate","mType":"Comment","mLocation":"https://example.com","mTarget":"frame"}}}}</DVAMarker>
+      </Marker>
+    </PremiereData>""".encode()
+
+
+def _multicam_project_xml() -> bytes:
+    xml = _minimal_project_xml().decode()
+    xml = xml.replace(
+        '<MasterClip ObjectUID="master-clip">',
+        '<MasterClip ObjectUID="master-clip">'
+        '<Node><Properties><Source.Monitor.Multicam.Enabled>true'
+        '</Source.Monitor.Multicam.Enabled></Properties></Node>',
+    )
+    xml = xml.replace(
+        '<Clips><Clip ObjectRef="source-clip"/></Clips>',
+        '<Clips><Clip ObjectRef="multicam-master-video"/></Clips>',
+    )
+    xml = xml.replace(
+        '<SubClip ObjectID="subclip">',
+        '<SubClip ObjectID="subclip"><MasterClip ObjectURef="master-clip"/>',
+    )
+    ticks_per_frame = 8_475_667_200
+    duration = ticks_per_frame * 150
+    xml = xml.replace(
+        "</PremiereData>",
+        f"""
+      <VideoClip ObjectID="multicam-master-video">
+        <Clip><Source ObjectRef="multicam-sequence-source"/></Clip>
+      </VideoClip>
+      <VideoSequenceSource ObjectID="multicam-sequence-source">
+        <SequenceSource><Sequence ObjectURef="angle-sequence"/></SequenceSource>
+      </VideoSequenceSource>
+      <Sequence ObjectUID="angle-sequence">
+        <Name>Camera angles</Name>
+        <TrackGroups><TrackGroup><Second ObjectRef="angle-video-group"/></TrackGroup></TrackGroups>
+      </Sequence>
+      <VideoTrackGroup ObjectID="angle-video-group">
+        <TrackGroup>
+          <Tracks><Track Index="0" ObjectURef="angle-track"/></Tracks>
+          <FrameRate>{ticks_per_frame}</FrameRate>
+        </TrackGroup>
+        <FrameRect>0,0,1920,1080</FrameRect>
+      </VideoTrackGroup>
+      <VideoClipTrack ObjectUID="angle-track">
+        <ClipTrack><ClipItems><TrackItems><TrackItem ObjectRef="angle-item"/></TrackItems></ClipItems></ClipTrack>
+      </VideoClipTrack>
+      <VideoClipTrackItem ObjectID="angle-item">
+        <ClipTrackItem>
+          <TrackItem><End>{duration}</End></TrackItem>
+          <SubClip ObjectRef="angle-subclip"/>
+        </ClipTrackItem>
+      </VideoClipTrackItem>
+      <SubClip ObjectID="angle-subclip"><Clip ObjectRef="source-clip"/></SubClip>
+      </PremiereData>""",
+    )
+    return xml.encode()
+
+
+def _keyframed_project_xml() -> bytes:
+    xml = _minimal_project_xml().decode()
+    xml = xml.replace(
+        '<SubClip ObjectRef="subclip"/>',
+        '<SubClip ObjectRef="subclip"/>'
+        '<ComponentOwner><Components ObjectRef="effect-chain"/></ComponentOwner>',
+    )
+    xml = xml.replace(
+        "</PremiereData>",
+        """
+      <ComponentChain ObjectID="effect-chain">
+        <ComponentChain><Components><Component ObjectRef="motion-component"/></Components></ComponentChain>
+      </ComponentChain>
+      <VideoFilterComponent ObjectID="motion-component">
+        <Component>
+          <DisplayName>Motion</DisplayName>
+          <Params><Param ObjectRef="scale-param"/></Params>
+        </Component>
+        <MatchName>AE.ADBE Motion</MatchName>
+      </VideoFilterComponent>
+      <VideoComponentParam ObjectID="scale-param">
+        <Name>Scale</Name><IsTimeVarying>true</IsTimeVarying>
+        <StartKeyframe>-91445760000000000,100.,0,0,0,0,0,0</StartKeyframe>
+        <Keyframes>8475667200,75.,4,0,50,0.16666666666666666,0,0.33333333333333331;</Keyframes>
+      </VideoComponentParam>
+      </PremiereData>""",
+    )
+    return xml.encode()
+
+
+def _linked_project_xml() -> bytes:
+    xml = _minimal_project_xml().decode()
+    xml = xml.replace(
+        "<Name>Interview</Name>",
+        "<Name>Interview</Name>"
+        '<PersistentGroupContainer><LinkContainer><Links>'
+        '<Link ObjectRef="sync-link"/>'
+        "</Links></LinkContainer></PersistentGroupContainer>",
+    )
+    xml = xml.replace(
+        '<TrackItem ObjectRef="timeline-item"/>',
+        '<TrackItem ObjectRef="timeline-item"/>'
+        '<TrackItem ObjectRef="linked-item"/>',
+    )
+    ticks_per_frame = 8_475_667_200
+    duration = ticks_per_frame * 150
+    xml = xml.replace(
+        "</PremiereData>",
+        f"""
+      <VideoClipTrackItem ObjectID="linked-item">
+        <ClipTrackItem>
+          <TrackItem><Start>{ticks_per_frame}</Start><End>{duration + ticks_per_frame}</End></TrackItem>
+          <SubClip ObjectRef="subclip"/>
+        </ClipTrackItem>
+      </VideoClipTrackItem>
+      <Link ObjectID="sync-link">
+        <TrackItemGroup><TrackItems>
+          <TrackItem ObjectRef="timeline-item"/>
+          <TrackItem ObjectRef="linked-item"/>
+        </TrackItems></TrackItemGroup>
+      </Link>
+      </PremiereData>""",
+    )
+    return xml.encode()
+
+
+def _audio_bus_project_xml() -> bytes:
+    xml = _minimal_project_xml().decode()
+    xml = xml.replace(
+        '<Second ObjectRef="video-group"/>',
+        '<Second ObjectRef="video-group"/></TrackGroup>'
+        '<TrackGroup><Second ObjectRef="audio-group"/>',
+    )
+    xml = xml.replace(
+        "</PremiereData>",
+        """
+      <AudioTrackGroup ObjectID="audio-group">
+        <TrackGroup>
+          <Tracks><Track Index="0" ObjectURef="audio-track"/></Tracks>
+          <FrameRate>5292000</FrameRate>
+        </TrackGroup>
+        <MasterTrack ObjectRef="audio-master"/>
+      </AudioTrackGroup>
+      <AudioClipTrack ObjectUID="audio-track">
+        <ClipTrack><ClipItems><TrackItems/></ClipItems></ClipTrack>
+        <AudioTrack><Panner ObjectRef="master-panner"/></AudioTrack>
+      </AudioClipTrack>
+      <AudioMixTrack ObjectID="audio-master">
+        <AudioTrack><Panner ObjectRef="master-panner"/></AudioTrack>
+      </AudioMixTrack>
+      <StereoToStereoPanProcessor ObjectID="master-panner">
+        <PanProcessor><AudioComponent>
+          <AudioChannelLayout>[{"channellabel":100},{"channellabel":101}]</AudioChannelLayout>
+        </AudioComponent></PanProcessor>
+      </StereoToStereoPanProcessor>
+      </PremiereData>""",
+    )
+    return xml.encode()
+
+
+class PremiereReaderTests(unittest.TestCase):
+    def test_reads_media_bins_sequence_and_clip_timing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.prproj"
+            with gzip.open(path, "wb") as stream:
+                stream.write(_minimal_project_xml())
+
+            result = read_premiere_project(path)
+
+        project = result.project
+        sequence = project.sequences[0]
+        clip = sequence.tracks[0].clips[0]
+        self.assertEqual(project.id, "project-uid")
+        self.assertEqual(sequence.name, "Interview")
+        self.assertEqual(sequence.frame_rate.numerator, 30_000)
+        self.assertEqual(sequence.frame_rate.denominator, 1_001)
+        self.assertIsNone(sequence.zero_point)
+        self.assertEqual((sequence.width, sequence.height), (1920, 1080))
+        self.assertEqual(clip.record_end.seconds, Fraction(1001, 200))
+        self.assertEqual(clip.source_out.seconds, Fraction(1001, 200))
+        self.assertEqual(project.assets[0].video_frame_rate, sequence.frame_rate)
+        self.assertEqual(project.assets[0].path, r"C:\Media\Camera A.mov")
+        self.assertEqual(project.assets[0].audio_sample_rate, 48_000)
+        self.assertEqual(
+            [channel.name for channel in project.assets[0].audio_channels],
+            ["0", "1"],
+        )
+        self.assertEqual(sequence.markers[0].name, "Scene")
+        self.assertEqual(sequence.markers[0].comment, "Slate")
+        self.assertEqual(sequence.markers[0].native_type, "Comment")
+        self.assertEqual(sequence.markers[0].location, "https://example.com")
+        self.assertEqual(project.bins[0].asset_ids, ("media-uid",))
+        self.assertTrue(validate_project(project).is_valid)
+        self.assertEqual(result.warnings, ())
+
+    def test_reads_exact_sequence_timecode_zero_point(self) -> None:
+        xml = _minimal_project_xml().replace(
+            b"<Name>Interview</Name>",
+            b"<Name>Interview</Name><Node><Properties>"
+            b"<MZ.ZeroPoint>8475667200</MZ.ZeroPoint>"
+            b"</Properties></Node>",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "timecode.prproj"
+            with gzip.open(path, "wb") as stream:
+                stream.write(xml)
+
+            result = read_premiere_project(path)
+
+        zero_point = result.project.sequences[0].zero_point
+        self.assertIsNotNone(zero_point)
+        assert zero_point is not None
+        self.assertEqual(zero_point.seconds, Fraction(1001, 30_000))
+
+    def test_identifies_multicam_master_and_angle_sequence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "multicam.prproj"
+            with gzip.open(path, "wb") as stream:
+                stream.write(_multicam_project_xml())
+
+            result = read_premiere_project(path)
+
+        project = result.project
+        main_clip = project.sequences[0].tracks[0].clips[0]
+        self.assertEqual(main_clip.kind.value, "multicam")
+        self.assertEqual(main_clip.multicam_source_id, "master-clip")
+        angle_sequence = next(sequence for sequence in project.sequences if sequence.is_multicam)
+        self.assertEqual(angle_sequence.id, "angle-sequence")
+        source = project.multicam_sources[0]
+        self.assertEqual(source.id, "master-clip")
+        self.assertEqual(len(source.angles), 1)
+        self.assertEqual(source.angles[0].video_asset_id, "media-uid")
+        self.assertTrue(validate_project(project).is_valid)
+        self.assertTrue(any("angle mapping is experimental" in warning for warning in result.warnings))
+
+    def test_reads_clip_flagged_multicam_and_selected_track(self) -> None:
+        xml = _multicam_project_xml().decode()
+        xml = xml.replace(
+            '<Node><Properties><Source.Monitor.Multicam.Enabled>true'
+            '</Source.Monitor.Multicam.Enabled></Properties></Node>', ''
+        )
+        xml = xml.replace(
+            '<SubClip ObjectID="subclip"><MasterClip ObjectURef="master-clip"/>\n'
+            '        <Clip ObjectRef="source-clip"/>',
+            '<SubClip ObjectID="subclip"><MasterClip ObjectURef="master-clip"/>\n'
+            '        <Clip ObjectRef="multicam-timeline-video"/>',
+        )
+        xml = xml.replace(
+            '</PremiereData>',
+            '<VideoClip ObjectID="multicam-timeline-video"><Clip>'
+            '<Source ObjectRef="multicam-sequence-source"/>'
+            '<IsMulticam>true</IsMulticam><SelectedTrackIndex>0</SelectedTrackIndex>'
+            '</Clip></VideoClip></PremiereData>',
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "clip-multicam.prproj"
+            with gzip.open(path, "wb") as stream:
+                stream.write(xml.encode())
+            result = read_premiere_project(path)
+        clip = result.project.sequences[0].tracks[0].clips[0]
+        self.assertEqual(clip.kind.value, "multicam")
+        self.assertEqual(clip.selected_video_angle, "master-clip:angle:0")
+        self.assertEqual(result.project.multicam_sources[0].sequence_id, "angle-sequence")
+        self.assertTrue(validate_project(result.project).is_valid)
+
+    def test_reads_transform_keyframe_time_and_value_without_claiming_tangent_fidelity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "keyframes.prproj"
+            with gzip.open(path, "wb") as stream:
+                stream.write(_keyframed_project_xml())
+
+            result = read_premiere_project(path)
+
+        clip = result.project.sequences[0].tracks[0].clips[0]
+        self.assertIsNotNone(clip.transform)
+        assert clip.transform is not None
+        scale = clip.transform.scale[0]
+        self.assertEqual(scale.value, 100.0)
+        self.assertEqual(len(scale.keyframes), 1)
+        self.assertEqual(scale.keyframes[0].time.seconds, Fraction(1, 30_000) * 1001)
+        self.assertEqual(scale.keyframes[0].value, 75.0)
+        self.assertTrue(any("temporal handles" in warning for warning in result.warnings))
+
+    def test_reads_linked_track_item_members_and_relative_offsets(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "linked.prproj"
+            with gzip.open(path, "wb") as stream:
+                stream.write(_linked_project_xml())
+
+            result = read_premiere_project(path)
+
+        sync = result.project.sync_groups[0]
+        self.assertEqual(sync.id, "sync-link")
+        self.assertEqual(sync.member_ids, ("timeline-item", "linked-item"))
+        self.assertEqual(
+            dict(sync.offsets)["linked-item"],
+            Fraction(1001, 30_000),
+        )
+        self.assertTrue(any("other sync mechanisms" in warning for warning in result.warnings))
+
+    def test_reads_audio_master_bus_layout_and_sample_rate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audio-bus.prproj"
+            with gzip.open(path, "wb") as stream:
+                stream.write(_audio_bus_project_xml())
+
+            result = read_premiere_project(path)
+
+        audio_track = next(
+            track
+            for track in result.project.sequences[0].tracks
+            if track.kind == "audio"
+        )
+        bus = result.project.audio_buses[0]
+        self.assertEqual(audio_track.output_bus_id, "audio-master")
+        self.assertEqual(bus.channel_layout, ("100", "101"))
+        self.assertEqual(bus.sample_rate_hz, 48_000)
+        self.assertTrue(validate_project(result.project).is_valid)
+
+    def test_fails_explicitly_on_dangling_native_object_reference(self) -> None:
+        xml = _minimal_project_xml().replace(
+            b'ObjectRef="video-group"', b'ObjectRef="missing-group"'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "broken.prproj"
+            with gzip.open(path, "wb") as stream:
+                stream.write(xml)
+
+            with self.assertRaisesRegex(ValueError, "dangling ObjectRef"):
+                read_premiere_project(path)
+
+
+if __name__ == "__main__":
+    unittest.main()
