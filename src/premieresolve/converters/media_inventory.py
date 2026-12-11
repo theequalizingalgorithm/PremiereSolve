@@ -9,6 +9,18 @@ from premieresolve.model import Project
 def media_inventory(project: Project) -> dict[str, object]:
     """Summarize source identities and their timeline usage for a private handoff."""
     uses: dict[str, Counter[tuple[str, str, str]]] = {}
+    assets_by_id = {asset.id: asset for asset in project.assets}
+    referenced_by: dict[str, list[dict[str, object]]] = {}
+    for asset in project.assets:
+        for reference in asset.audio_source_references:
+            if reference.media_id is not None:
+                referenced_by.setdefault(reference.media_id, []).append({
+                    "source_id": asset.id,
+                    "source_name": asset.name,
+                    "source_group": reference.source_group,
+                    "channel_slot": reference.channel_slot,
+                    "native_sample_offset": reference.native_sample_offset,
+                })
     for sequence in project.sequences:
         for track in sequence.tracks:
             for clip in track.clips:
@@ -34,6 +46,14 @@ def media_inventory(project: Project) -> dict[str, object]:
                 {
                     "native_media_ref": reference.native_media_ref,
                     "media_id": reference.media_id,
+                    "media_name": (
+                        assets_by_id[reference.media_id].name
+                        if reference.media_id in assets_by_id else None
+                    ),
+                    "media_path": (
+                        assets_by_id[reference.media_id].path
+                        if reference.media_id in assets_by_id else None
+                    ),
                     "source_group": reference.source_group,
                     "channel_slot": reference.channel_slot,
                     "native_channel_index": reference.native_channel_index,
@@ -41,6 +61,7 @@ def media_inventory(project: Project) -> dict[str, object]:
                 }
                 for reference in asset.audio_source_references
             ],
+            "referenced_by": referenced_by.get(asset.id, []),
             "uses": [
                 {
                     "sequence_id": sequence_id,

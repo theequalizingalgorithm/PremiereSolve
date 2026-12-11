@@ -21,7 +21,10 @@ class MediaInventoryTests(unittest.TestCase):
             MediaAsset(
                 "camera", "Camera A", r"Z:\Camera A\clip.mov",
                 audio_source_references=(
-                    AudioSourceReference("native-id", "1", "0", native_sample_offset=-25),
+                    AudioSourceReference(
+                        "native-id", "1", "0", media_id="other", native_sample_offset=-25
+                    ),
+                    AudioSourceReference("unresolved", "2", "0"),
                 ),
             ),
             MediaAsset("other", "Camera B", "/media/Camera B/CLIP.MOV"),
@@ -45,6 +48,10 @@ class MediaInventoryTests(unittest.TestCase):
         self.assertTrue(camera["duplicate_filename"])
         self.assertTrue(other["duplicate_filename"])
         self.assertEqual(camera["audio_source_references"][0]["native_sample_offset"], -25)
+        self.assertEqual(camera["audio_source_references"][0]["media_name"], "Camera B")
+        self.assertEqual(camera["audio_source_references"][0]["media_path"], "/media/Camera B/CLIP.MOV")
+        self.assertIsNone(camera["audio_source_references"][1]["media_name"])
+        self.assertEqual(other["referenced_by"][0]["source_name"], "Camera A")
         self.assertEqual(
             [(entry["track_kind"], entry["clip_count"]) for entry in camera["uses"]],
             [("video", 2), ("audio", 1)],
