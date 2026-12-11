@@ -10,12 +10,36 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: python -m pip install ".[desktop]" && python -m unittest discover -s tests -q
+
   package:
+    needs: test
+    strategy:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: python -m pip install ".[desktop]" && python -m unittest discover -s tests -q
+
+  package:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             artifact: PremiereSolve-macos-arm64.zip
           - os: macos-15-intel
             artifact: PremiereSolve-macos-x64.zip
@@ -32,8 +56,6 @@ jobs:
       - name: Install Zstandard (macOS)
         if: runner.os == 'macOS'
         run: brew install zstd
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
       - name: Build application bundle
         run: python scripts/build_desktop.py
       - name: Verify bundled Zstandard (macOS)
