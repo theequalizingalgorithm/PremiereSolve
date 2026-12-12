@@ -33,6 +33,7 @@ jobs:
           - os: windows-latest
             artifact: PremiereSolve-windows-x64.zip
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
