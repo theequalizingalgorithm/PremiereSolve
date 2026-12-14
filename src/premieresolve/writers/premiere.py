@@ -18,6 +18,7 @@ from premieresolve.converters.report import ConversionIssue, ConversionReport, I
 from premieresolve.model import Clip, ClipKind, Marker, MediaAsset, Project, Sequence, Time
 from premieresolve.readers.premiere import TICKS_PER_SECOND
 from premieresolve.validation import validate_project
+from premieresolve.writers.premiere_settings import PROJECT_SETTINGS_OBJECTS, PROJECT_SETTINGS_REFS
 
 
 _CLASSES = {
@@ -226,6 +227,22 @@ class _Builder:
         self.ref(parent, "TrackItem", item, Index=str(index))
 
 
+def _add_project_settings(builder: "_Builder", project_object: ET.Element) -> None:
+    """Emit the project-level settings objects Premiere reads when it opens a project."""
+    new_ids = {old: str(builder.next_id + offset) for offset, old in enumerate(PROJECT_SETTINGS_OBJECTS)}
+    builder.next_id += len(new_ids)
+    for old, text in PROJECT_SETTINGS_OBJECTS.items():
+        element = ET.fromstring(text)
+        element.set("ObjectID", new_ids[old])
+        for node in element.iter():
+            target = node.get("ObjectRef")
+            if target in new_ids:
+                node.set("ObjectRef", new_ids[target])
+        builder.root.append(element)
+    for tag, old in PROJECT_SETTINGS_REFS:
+        ET.SubElement(project_object, tag, ObjectRef=new_ids[old])
+
+
 def _premiere_media_path(path: str | None) -> str | None:
     """Premiere stores POSIX absolute media paths with a three-slash prefix (V8 validated)."""
     if path and path.startswith("/"):
@@ -290,6 +307,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
     builder.root.insert(0, ET.Element("Project", ObjectRef=project_object.get("ObjectID", "")))
     root_bin = builder.object("RootProjectItem")
     builder.ref(project_object, "RootProjectItem", root_bin)
+    _add_project_settings(builder, project_object)
     _node(_versioned(root_bin, "ProjectItem"), "Name", project.name)
     items = _versioned(_versioned(root_bin, "ProjectItemContainer"), "Items")
 
