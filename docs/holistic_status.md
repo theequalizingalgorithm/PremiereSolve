@@ -75,3 +75,48 @@ against what has been opened or validated by a person in Premiere or Resolve.
 
 - Approve the generic template from the validated V8 file for step 1.
 - Confirm that the XML route should be a shipped output alongside the PRPROJ.
+
+## 6. Step 1 in detail: structure from templates, values from each project
+
+Projects do not share sources or metadata, so a template may only supply structure.
+
+**What the template supplies (per Premiere object class):** the child elements, their order,
+and the class/version pairing, copied from a validated V8/V7 object of the same class.
+
+**What the template never supplies:** any value that describes media or editorial content.
+
+**Per-media values come from the source project:**
+
+| Value | Premiere field | Where the DRP stores it |
+|---|---|---|
+| Frame rate | `VideoStream/FrameRate` | `BtVideoInfo/Time/FrameRate` (double) |
+| Frame width | `VideoStream/FrameRect` | `BtVideoInfo/Geometry/Resolution` (width at bytes 4–8, big-endian) |
+| Frame height | `VideoStream/FrameRect` | `BtVideoInfo/Geometry/FrameSize`, which equals width × height × 4 + 16384 |
+| Duration | `VideoStream/Duration`, `Media` | `BtVideoInfo/Time/NumFrames` |
+| Timecode origin | `Media/Start` | Clip `MediaStartTime` (already written) and `Time/Timecode` where present |
+| Audio sample rate | `AudioStream/FrameRate`, `ConformedAudioRate` | `BtAudioInfo/TracksBA` `SampleRate` (already read) |
+| Channel count and layout | `AudioStream/AudioChannelLayout`, `NumAdaptiveChannels` | `BtAudioInfo/TracksBA` `NumChannels` |
+
+**Evidence that templates must not be shared between projects**
+
+| Project | Video | Audio sample rates |
+|---|---|---|
+| GEORGE and EVAN (V8 and V7 templates) | 3840 wide, 29.97 fps | 48 kHz |
+| Boomers (our output) | 1920 wide, 23.976 fps (height 720 implied by FrameSize) | 44.1 kHz, 48 kHz, 96 kHz |
+
+A template built from GEORGE would give boomers 4K frames at 29.97 fps and 48 kHz audio.
+Every one of those values would be wrong.
+
+**Profile rule:** a template is selected by profile (video and/or audio, channel count, sample
+rate class, frame size class). When a profile has no validated example, the writer uses the
+nearest one and reports `unvalidated-media-profile` with the profile name, so the report
+states exactly what was not checked in Premiere.
+
+**Missing metadata:** if a value cannot be decoded, the writer uses the Premiere default for
+that profile and reports `media-metadata-defaulted` with the field name. It never presents
+a default as a decoded value.
+
+**Next code steps:** decode `Geometry` and `Time` in the reader; add `MediaProfile` to the
+model; write `FrameRect`, `FrameRate` and `Duration` from the decoded values; select
+templates by profile; report defaults and unvalidated profiles. Also check each sequence's
+own frame size against the media it contains.
