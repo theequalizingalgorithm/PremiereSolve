@@ -65,6 +65,24 @@ class ResolveIdentityTests(unittest.TestCase):
         finally:
             directory.cleanup()
 
+    def test_sub_frame_start_offset_in_a_one_to_one_map_is_accepted(self) -> None:
+        # Resolve stores the start entry about 8 ms before the media length in 1x maps.
+        directory, result = _read_clip(b"\x02" + struct.pack(">5d", 9.0, 0, 9.0 - 0.008375, 0, 9.0))
+        try:
+            clip = result.project.sequences[0].tracks[0].clips[0]
+            self.assertEqual(clip.source_in.seconds, Fraction(5))
+            self.assertEqual(clip.source_out.seconds, Fraction(7))
+        finally:
+            directory.cleanup()
+
+    def test_half_second_start_offset_in_a_one_to_one_map_is_still_rejected(self) -> None:
+        directory, result = _read_clip(b"\x02" + struct.pack(">5d", 9.0, 0, 8.5, 0, 9.0))
+        try:
+            clip = result.project.sequences[0].tracks[0].clips[0]
+            self.assertIsNone(clip.source_in)
+        finally:
+            directory.cleanup()
+
     def test_ambiguous_time_maps_offsets_and_extents_are_not_guessed(self) -> None:
         cases = (
             (b"\x00\x00\x00\x01", "0", None),

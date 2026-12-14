@@ -864,12 +864,18 @@ def _identity_source_range(
         values = struct.unpack(">" + "d" * ((len(payload) - 1) // 8), payload[1:])
         if not all(math.isfinite(value) for value in values) or values[0] < 0:
             return None
-        if len(values) == 5 and not all(
-            math.isclose(value, expected, rel_tol=1e-9, abs_tol=1e-9)
-            for value, expected in zip(values, (values[0], 0, values[0], 0, values[0]))
-        ):
-            return None
         source_rate = _decode_rate(item.findtext("MediaFrameRate"))
+        if len(values) == 5:
+            # A 1x map repeats the media length. Resolve may store the start entry up to one
+            # source frame earlier (a constant sub-frame offset); anything larger is a retime.
+            sub_frame = 0 <= values[0] - values[2] < 1 / float(source_rate)
+            if not (
+                math.isclose(values[1], 0, abs_tol=1e-9)
+                and math.isclose(values[3], 0, abs_tol=1e-9)
+                and math.isclose(values[4], values[0], rel_tol=1e-9, abs_tol=1e-9)
+                and (sub_frame or math.isclose(values[2], values[0], rel_tol=1e-9, abs_tol=1e-9))
+            ):
+                return None
         raw_in = (in_element.text or "").strip()
         start = _parse_frame_position(raw_in) if raw_in else Fraction(0)
         if start < 0 or duration <= 0:
