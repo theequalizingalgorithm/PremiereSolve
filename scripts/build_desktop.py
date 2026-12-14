@@ -76,8 +76,8 @@ def main() -> int:
             str(ROOT / "src" / "premieresolve" / "desktop.py"),
         ]
     )
-    if sys.platform == "darwin":
-        app = ROOT / "dist" / "PremiereSolve.app"
+    app = ROOT / "dist" / "PremiereSolve.app"
+    if sys.platform == "darwin" and app.is_dir():
         _write_macos_info(app / "Contents" / "Info.plist")
         # Editing Info.plist breaks the signature PyInstaller created, so sign again.
         subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
