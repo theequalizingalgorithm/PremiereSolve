@@ -143,6 +143,18 @@ def _zstd_library_candidates() -> list[str]:
 def _decompress(data: bytes) -> bytes:
     if not data.startswith(b"\x28\xb5\x2f\xfd"):
         raise ValueError("data is not a Zstandard frame")
+    try:
+        import zstandard
+    except ImportError:
+        return _decompress_with_library(data)
+    try:
+        return zstandard.ZstdDecompressor().decompress(data, max_output_size=_MAX_MARKER_BYTES)
+    except zstandard.ZstdError as exc:
+        raise ValueError("Zstandard decompression failed or exceeded size limit") from exc
+
+
+def _decompress_with_library(data: bytes) -> bytes:
+    """Fallback when the zstandard package is absent: load a system or bundled libzstd."""
     candidates = _zstd_library_candidates()
     if not candidates:
         raise ValueError("Zstandard library is unavailable")

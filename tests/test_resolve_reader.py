@@ -475,7 +475,9 @@ class ResolveReaderTests(unittest.TestCase):
             with zipfile.ZipFile(path, "w") as archive:
                 archive.writestr("project.xml", project)
                 archive.writestr("SeqContainer/timeline.xml", _TIMELINE)
-            with patch("premieresolve.readers.resolve_markers.ctypes.util.find_library", return_value=None):
+            with patch.dict("sys.modules", {"zstandard": None}), patch(
+                "premieresolve.readers.resolve_markers.ctypes.util.find_library", return_value=None
+            ):
                 result = read_resolve_project(path)
         self.assertEqual(result.project.sequences[0].markers, ())
         self.assertTrue(any("Zstandard library is unavailable" in w for w in result.warnings))
