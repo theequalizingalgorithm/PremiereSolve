@@ -391,7 +391,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
 
     def omit(reason: str, sequence: Sequence, track_id: str, clip: Clip) -> None:
         omitted[reason] += 1
-        if len(omission_details) < 20:
+        if len(omission_details) < 200:
             omission_details.append((
                 reason,
                 f"Sequence {sequence.name!r}, track {track_id!r}, clip {clip.id!r}, "

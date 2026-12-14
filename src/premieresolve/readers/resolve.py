@@ -272,6 +272,18 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             lanes: dict[int, list[Clip]] = {}
             for entry in track.findall("Items/Element"):
                 for item in entry:
+                    if item.tag == "Sm2TiGenerator":
+                        generator = _read_generator(item, rate)
+                        if generator is None:
+                            warnings.append(
+                                f"Timeline {name!r} {track_kind} track {index + 1}: "
+                                "generator item has no valid timing; omitted."
+                            )
+                            continue
+                        if origin is not None:
+                            generator = _shift_to_origin(generator, origin, rate, name, warnings)
+                        lanes.setdefault(0, []).append(generator)
+                        continue
                     if item.tag not in {"Sm2TiVideoClip", "Sm2TiAudioClip"}:
                         warnings.append(
                             f"Timeline {name!r} {track_kind} track {index + 1}: "
@@ -541,6 +553,27 @@ def _read_multicam_angle(text: str | None) -> str:
     if not name.strip():
         raise ValueError("selected angle name is empty")
     return name
+
+
+def _read_generator(item: ET.Element, rate: Fraction) -> Clip | None:
+    """A generator (title, solid color or transition) is kept as an item for the report.
+
+    Resolve stores the generator's text and style in Fusion compositions that the DRP
+    does not carry in full, so its content is not mapped and it is written to the
+    items report with its position and kind.
+    """
+    start = _parse_frame_position(item.findtext("Start") or "0")
+    duration = _parse_frame_position(item.findtext("Duration"))
+    if duration <= 0:
+        return None
+    return Clip(
+        id=item.get("DbId") or f"generator:{start}:{duration}",
+        media_id=None,
+        record_start=Time.at_rate(start, rate),
+        record_end=Time.at_rate(start + duration, rate),
+        kind=ClipKind.GENERATOR,
+        raw_native_data=ET.tostring(item, encoding="utf-8"),
+    )
 
 
 def _shift_to_origin(

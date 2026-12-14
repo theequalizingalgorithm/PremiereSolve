@@ -126,7 +126,7 @@ class PremiereMulticamDraftTests(unittest.TestCase):
         clips = tuple(replace(
             clip, id=f"cut-{i}", record_start=Time.at_rate(i * 24, 24),
             record_end=Time.at_rate((i + 1) * 24, 24),
-        ) for i in range(21))
+        ) for i in range(201))
         project = replace(project, sequences=(replace(
             sequence, tracks=(replace(track, clips=clips),)
         ), project.sequences[1]))
@@ -134,7 +134,7 @@ class PremiereMulticamDraftTests(unittest.TestCase):
             report = write_premiere_project(project, Path(directory) / "draft.prproj",
                                             allow_lossy=True)
         self.assertTrue(report.succeeded)
-        self.assertEqual(sum(issue.code == "omitted-clip-detail" for issue in report.issues), 20)
+        self.assertEqual(sum(issue.code == "omitted-clip-detail" for issue in report.issues), 200)
         self.assertIn("omitted-clip-details-limited", {issue.code for issue in report.issues})
 
     def test_reports_unwritten_media_bins_and_inferred_clip_location(self) -> None:
