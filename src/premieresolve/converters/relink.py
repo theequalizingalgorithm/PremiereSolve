@@ -7,6 +7,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from premieresolve.model import Project
 
 _MAX_MEDIA_FILES = 100_000
+# macOS and removable-drive system folders that are protected or never hold media.
+_SKIPPED_DIRECTORIES = frozenset({
+    ".Spotlight-V100", ".Trashes", ".fseventsd", ".DocumentRevisions-V100", ".TemporaryItems",
+})
 
 
 def relink_missing_media(project: Project, media_folder: str | Path) -> tuple[Project, tuple[str, ...]]:
@@ -16,19 +20,32 @@ def relink_missing_media(project: Project, media_folder: str | Path) -> tuple[Pr
         raise ValueError(f"Media folder does not exist: {folder}")
     index: dict[str, list[Path]] = {}
     count = 0
-    def report_error(error: OSError) -> None:
-        raise error
+    unreadable = 0
 
-    for directory, _, filenames in os.walk(folder, onerror=report_error, followlinks=False):
+    def record_error(error: OSError) -> None:
+        nonlocal unreadable
+        unreadable += 1
+
+    for directory, dirnames, filenames in os.walk(folder, onerror=record_error, followlinks=False):
+        dirnames[:] = [name for name in dirnames if name not in _SKIPPED_DIRECTORIES]
         for filename in filenames:
             path = Path(directory) / filename
-            if not path.is_file():
+            try:
+                if not path.is_file():
+                    continue
+            except OSError:
+                unreadable += 1
                 continue
             count += 1
             if count > _MAX_MEDIA_FILES:
                 raise ValueError(f"Media folder contains more than {_MAX_MEDIA_FILES} files")
             index.setdefault(filename, []).append(path)
     warnings: list[str] = []
+    if unreadable:
+        warnings.append(
+            f"{unreadable} folder(s) or file(s) in the media folder could not be read and were "
+            "skipped; media stored only there cannot be relinked."
+        )
     assets = []
     for asset in project.assets:
         if asset.path and Path(asset.path).is_absolute() and Path(asset.path).is_file():
