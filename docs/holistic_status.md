@@ -1,0 +1,77 @@
+# PremiereSolve holistic status and direction
+
+Date: 2026-12-14. Scope: every reader, writer, fixture and output we have, cross-referenced
+against what has been opened or validated by a person in Premiere or Resolve.
+
+## 1. What has worked, and how it was verified
+
+| Source | Direction | Verification | What it proves |
+|---|---|---|---|
+| `GEORGE_V8_conversion/GEORGE_V8_FULL.prproj` (V8 writer) | DRP → PRPROJ | User validated in Premiere: multicam, audio, cuts, relink | The V8 method opens and plays in Premiere. It needed a V6 scaffold (`resolve_to_premiere_v8.py`), which is not in the repo |
+| `EVAN_V7/EVAN_V7_FULL.prproj` (V7 writer) | DRP → PRPROJ | User reported working multicam and audio | Same method, second project |
+| Resolve XML exports (`evan multicam edit test .xml`, `BIG TESTA/Timeline 1.xml`) | DRP → XML | Import into Premiere without reported damage | Premiere's own import accepts this structure. Best structural reference we have |
+| GEORGE.drp, EVAN.drp, boomers DRP | Resolve source | Authored in Resolve | Inputs for all tests |
+| Historical V45 `92_boomers_apply_for_jobs.prproj` | DRP → PRPROJ | Premiere: **PROJECT IS DAMAGED** | A generator that does not work |
+| Our current PRPROJ writer | DRP → PRPROJ | Premiere: "may be damaged" (your report) | Does not open yet |
+
+## 2. What the reader and writer do today
+
+**Reader (Resolve)**, `src/premieresolve/readers/resolve.py`:
+
+- Works: timeline tracks, clip placement, source in-points (plain, `whole|hex`, 1x time maps,
+  including sub-frame offsets), compound clips and their trims, media paths, media timecode
+  origin, audio pool paths and sample rates, custom camera-audio groups, and audio selector
+  routing to recording channels (verified against GEORGE and EVAN native selectors).
+- Partly: multicam structure (identified, not expanded for audio), markers (decoded, not written).
+- Does not work: multicam-selected audio (the multicam's own group 0 references the multicam
+  clip, so the real recording depends on the selected angle); title and transition content
+  (the DRP stores only template headers); generator items beyond the report entry.
+
+**Writer (Premiere)**, `src/premieresolve/writers/premiere.py`:
+
+- Works (matches native placements in our checks): video placements, audio routing to
+  recording channels with exact sample offsets, nested sequences with trims, media identity
+  fields (`FilePath` in V8 form, `Start`, `FileKey`, `ConformedAudioRate`), relink-by-name
+  metadata, unlocated media reported instead of failing, package export per Resolve project.
+- Does not work yet: the file does not open in Premiere. Structural comparison with V8 shows
+  missing project view state, `NextID`, sequence group containers, several stream and
+  track fields, and a different set of object children for most classes. We added the
+  project settings objects, removed unverified markers, and added track item fields.
+
+## 3. What the cross-reference shows
+
+1. **The only generator with a Premiere open verification is the V8/V7 method.** It builds
+   the PRPROJ from a validated Premiere file (the scaffold), replacing editorial content
+   and keeping the rest. Our writer builds everything from a model, which is why its
+   structure diverges.
+2. **Structural parity is measurable.** For every object class we emit, V8 has a child set.
+   Our current output differs for most classes. The comparison was run ad hoc during
+   development and is not yet in the repo.
+3. **The XML is a structural oracle.** Premiere imports it cleanly, and its items
+   (placements, in/out, links, audio sources) can be compared with our PRPROJ items.
+4. **Several gaps are known and independent of the writer**: multicam angle-audio
+   resolution, title text, transitions, and effects (defaults only in these projects).
+
+## 4. Direction
+
+1. **Template-by-class writer.** For each object class we emit, take the child set and
+   default values from the validated V8 object of the same ClassID and version. Keep our
+   values for the tags we set. Remap or drop object references. This closes the class-level
+   parity gap without copying any editorial content. It needs your approval, because it
+   uses a Premiere-authored file as a template. The template would be generic (no media,
+   paths or editorial objects), and I would record which objects came from it.
+2. **Parity test.** Add a test that fails when an emitted class lacks a child that the
+   validated V8 object has. The check runs ad hoc today; it becomes a repository test.
+3. **XML oracle test.** Compare PRPROJ items with the Resolve XML items for the same
+   sequence: name, track, start, end, in, out, links and audio sources.
+4. **Multicam audio** from the DRP selections, then video–audio links and sequence timecode
+   origin (from `docs/xml_baseline_gap_analysis.md`).
+5. **XML route in the product.** Keep a full-feature FCP7 XML export as the import route
+   that is known to open, alongside the PRPROJ.
+6. **Each step is tested by you in Premiere.** Our checks confirm structure and references;
+   they cannot confirm that Premiere opens the file.
+
+## 5. Decisions needed
+
+- Approve the generic template from the validated V8 file for step 1.
+- Confirm that the XML route should be a shipped output alongside the PRPROJ.
