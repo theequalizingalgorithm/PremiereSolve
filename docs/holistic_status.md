@@ -145,3 +145,28 @@ GEORGE output compared with the V8 reference, field by field:
 stores a bit-depth code of 1 for the camera and 3 for the WAVs. Two data points are not
 enough to build a mapping, so the writer leaves the value unset. Premiere's default applies
 until the mapping is verified against more native projects.
+
+## 8. Cross-check against the native Premiere reference (`BIG TESTA/MTG_V8_CS_0830.prproj`)
+
+This file is a large Premiere project with real sequences, media and mixers. It is a better
+reference than the V8 project for generic structure, because it is not one of our conversions.
+
+**Checked and matching**
+
+- Every object class we emit exists in the reference (38 for GEORGE, 37 for boomers).
+- Class versions match after the `VideoStream` fix (version 22 in the reference).
+- Stream values match V8 for the GEORGE media (frame rate, frame rectangle, duration, channel layout).
+- No dangling references; the 30-track boomers sequence has its mixer and inlet.
+
+**Gaps, grouped by how they should be handled**
+
+| Group | Elements | Handling |
+|---|---|---|
+| Generic structure to add | `MasterClip` (LoggingInfo, Node, TimeDisplay, component chains, channel groups, DefMappingID, IsAdjustmentLayer, MasterClipChangeVersion); `AudioComponentChain` (ChannelType, FrameRate, AudioChannelLayout, volume component IDs); `AudioClipTrack.AudioTrack`; `AudioClip.SecondaryIndex`; `AudioClip.SecondaryContents` on unrouted audio clips; `Project.NextID` | Add with generic values, taking the sample rate and layout from the sequence or the clip |
+| Per-media values to read from the source | `AudioStream.SampleType` (the reference uses 7 and 11 for stereo, so channel count alone is not enough; the DRP's bit depth must be mapped against more examples) | Read the source's bit depth; leave unset until the mapping is confirmed |
+| Per-machine or session state, not written | `AudioStream.PeakFilePath`, `ConformedAudioPath`; `Media.MediaFileHistory*`, `CCFileModTime`, `ContentAndMetadataState`, `OfflineReason`, `ModificationState`, `AlternateTapeName` | Never written; these belong to the machine that created the project |
+| Written as defaults, reported | `Media.IsProxy`, `Infinite`, `IgnoreAudio`, `UseAlternateStart`, `TimeDisplay` | Written with defaults; the report lists them as `media-metadata-defaulted` |
+
+**Direction:** add the generic-structure group next, starting with `MasterClip` and
+`AudioComponentChain`, then `SecondaryContents` on every audio clip. Each addition is checked
+against this reference's class children, so the parity comparison becomes a regression test.

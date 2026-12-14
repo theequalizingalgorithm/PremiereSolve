@@ -45,7 +45,7 @@ _CLASSES = {
     "AudioSequenceSource": ("e8d4cc83-38cb-491f-9d94-e5f7e3b205ee", "7", False),
     "Media": ("7a5c103e-f3ac-4391-b6b4-7cc3d2f9a7ff", "30", True),
     "MasterClip": ("fb11c33a-b0a9-4465-aa94-b6d5db2628cf", "12", True),
-    "VideoStream": ("a36e4719-3ec6-4a0c-ab11-8b4aab377aa5", "23", False),
+    "VideoStream": ("a36e4719-3ec6-4a0c-ab11-8b4aab377aa5", "22", False),
     "AudioStream": ("0b5cf52f-2b85-4863-890b-8844b64ecfe9", "8", False),
     "VideoComponentChain": ("0970e08a-f58f-4108-b29a-1a717b8e12e2", "3", False),
     "AudioComponentChain": ("3cb131d1-d3c0-47ae-a19a-bdf75ea11674", "4", False),
@@ -58,6 +58,14 @@ _AUDIO_LAYOUTS = {
     1: '[{"channellabel":0}]',
     2: '[{"channellabel":100},{"channellabel":101}]',
 }
+# Generic media flags written with Premiere's default values (see defaulted_media_fields).
+_MEDIA_FLAG_DEFAULTS = (
+    ("IsProxy", "false"),
+    ("Infinite", "false"),
+    ("IgnoreAudio", "false"),
+    ("UseAlternateStart", "false"),
+    ("TimeDisplay", "110"),
+)
 # Copied from the validated V8 output; identifies the media implementation Premiere writes.
 _MEDIA_IMPLEMENTATION_ID = "1fa18bfa-255c-44b1-ad73-56bcd99fceaf"
 _AUDIO = "80b8e3d5-6dca-4195-aefb-cb5f407ab009"
@@ -214,6 +222,11 @@ class _Builder:
         if end <= start or source_end <= source_start:
             raise ValueError(f"Clip {clip.id!r} has an invalid or quantized-empty range")
         clip_source = self.source_clip(kind, source, source_start, source_end)
+        if kind == "Audio":
+            # Gain and the channel layout Premiere writes on each audio clip (native reference).
+            mono = len(clip.selected_audio_channels) == 1
+            _node(clip_source, "Gain", "1")
+            _node(clip_source, "AudioChannelLayout", _AUDIO_LAYOUTS[1 if mono else 2])
         if kind == "Audio" and clip.selected_audio_channels:
             self.channel_selection(clip_source, source, clip.selected_audio_channels)
         if selected_track_index is not None:
@@ -414,6 +427,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             "sequences are placed in the root bin.",
         ))
     unlocated_media: list[str] = []
+    defaulted_media_fields: set[str] = set()
     for asset in project.assets:
         if asset.id not in usage:
             continue
@@ -458,10 +472,21 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         _node(media, "ActualMediaFilePath", _premiere_media_path(asset.path))
         _node(media, "FilePath", _premiere_media_path(asset.path))
         _node(media, "Title", asset.name)
+        # Generic Premiere media flags. Their values are per-media in native projects, so these
+        # defaults are reported rather than presented as decoded metadata.
+        for tag, value in _MEDIA_FLAG_DEFAULTS:
+            _node(media, tag, value)
+        defaulted_media_fields.update(tag for tag, _ in _MEDIA_FLAG_DEFAULTS)
         master, sources = builder.master(asset.name, media, usage[asset.id], duration)
         masters[("media", asset.id)] = (master, sources, asset.name)
         builder.ref(items, "Item", builder.item(asset.name, master), Index=str(len(items)))
 
+    if defaulted_media_fields:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.WARNING, "media-metadata-defaulted",
+            "Media flags written with Premiere defaults because the source does not decode them: "
+            + ", ".join(sorted(defaulted_media_fields)) + ".",
+        ))
     if unlocated_media:
         report.issues.append(ConversionIssue(
             IssueSeverity.LOSS, "media-path-not-located",
