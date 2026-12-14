@@ -7,3 +7,6 @@ dist/
 .pytest_cache/
 .coverage
 coverage.xml
+
+# Private reference projects and their media paths; keep out of the repository
+docs/refernce tests/

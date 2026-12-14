@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime
 import json
+import platform
 from pathlib import Path
 import queue
 import sys
@@ -9,6 +11,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 import traceback
 
+from premieresolve import __version__
 from premieresolve.detect import detect_format
 from premieresolve.formats import ProjectFormat, UnsupportedFormatError
 from premieresolve.model import Project
@@ -348,9 +351,9 @@ class PremiereSolveWindow:
 
             self.result_queue.put(("inspection", inspect_project(source).to_dict()))
         except (OSError, ValueError) as exc:
-            self.result_queue.put(("error", str(exc)))
+            self.result_queue.put(("error", _error_message("inspect", source, str(exc))))
         except Exception:
-            self.result_queue.put(("error", traceback.format_exc()))
+            self.result_queue.put(("error", _error_message("inspect", source, traceback.format_exc())))
 
     def _inventory_worker(self, source: Path) -> None:
         try:
@@ -361,9 +364,9 @@ class PremiereSolveWindow:
             inventory["reader_warnings"] = warnings
             self.result_queue.put(("inventory", inventory))
         except (OSError, ValueError) as exc:
-            self.result_queue.put(("error", str(exc)))
+            self.result_queue.put(("error", _error_message("media inventory", source, str(exc))))
         except Exception:
-            self.result_queue.put(("error", traceback.format_exc()))
+            self.result_queue.put(("error", _error_message("media inventory", source, traceback.format_exc())))
 
     def _convert_worker(
         self, source: Path, destination: Path, allow_lossy: bool, media_folder: str,
@@ -419,9 +422,9 @@ class PremiereSolveWindow:
                 return
             self.result_queue.put(("report", report.to_dict()))
         except (OSError, ValueError) as exc:
-            self.result_queue.put(("error", str(exc)))
+            self.result_queue.put(("error", _error_message(f"export to {output_format}", source, str(exc))))
         except Exception:
-            self.result_queue.put(("error", traceback.format_exc()))
+            self.result_queue.put(("error", _error_message(f"export to {output_format}", source, traceback.format_exc())))
 
     def _poll_results(self) -> None:
         try:
@@ -485,6 +488,49 @@ class PremiereSolveWindow:
             self.status.set(f"Could not save report: {exc}")
         else:
             self.status.set(f"Report saved to {filename}")
+
+
+def diagnostics_directory() -> Path:
+    """Folder for error diagnostics that survive a crash or a closed window."""
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Logs" / "PremiereSolve"
+    return Path.home() / ".premieresolve" / "logs"
+
+
+def write_diagnostics(operation: str, source: Path | None, details: str) -> Path | None:
+    """Write a plain-text error report and return its path, or None if it cannot be saved.
+
+    The file names the input file only, not its folder, so it can be shared without
+    exposing the full path of the project.
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    lines = [
+        "PremiereSolve error report",
+        f"Created: {datetime.now().isoformat(timespec='seconds')}",
+        f"App version: {__version__}",
+        f"Operation: {operation}",
+        f"Input file: {source.name if source else '(none)'}",
+        f"Platform: {platform.platform()}",
+        f"Python: {platform.python_version()}",
+        "",
+        details.rstrip(),
+        "",
+    ]
+    try:
+        folder = diagnostics_directory()
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"premieresolve-error-{stamp}.txt"
+        with open(path, "x", encoding="utf-8") as stream:
+            stream.write("\n".join(lines))
+    except OSError:
+        return None
+    return path
+
+
+def _error_message(operation: str, source: Path | None, details: str) -> str:
+    path = write_diagnostics(operation, source, details)
+    location = f"\n\nDiagnostics saved to:\n{path}" if path else "\n\nDiagnostics could not be saved."
+    return details.rstrip() + location
 
 
 def _read_source_project(source: Path) -> tuple[Project, tuple[str, ...]]:

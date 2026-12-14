@@ -36,6 +36,7 @@ _CLASSES = {
     "AudioClip": ("b8830d03-de02-41ee-84ec-fe566dc70cd9", "8", False),
     "VideoMediaSource": ("e64ddf74-8fac-4682-8aa8-0e0ca2248949", "2", False),
     "AudioMediaSource": ("f588da05-fc2a-4fbc-9383-74d653b379e3", "2", False),
+    "SecondaryContent": ("f9d004b5-cb04-4e2f-af6f-64fadc2c4be9", "1", False),
     "VideoSequenceSource": ("4752dfa9-7a7e-4a3b-a25b-cafde1a8d036", "3", False),
     "AudioSequenceSource": ("e8d4cc83-38cb-491f-9d94-e5f7e3b205ee", "7", False),
     "Media": ("7a5c103e-f3ac-4391-b6b4-7cc3d2f9a7ff", "30", True),
@@ -160,6 +161,17 @@ class _Builder:
             _node(core, "OutPoint", end)
         return clip
 
+    def channel_selection(
+        self, clip: ET.Element, source: ET.Element, channels: tuple[int, ...]
+    ) -> None:
+        """Select physical channels of an audio media source, as Premiere stores them."""
+        contents = _versioned(clip, "SecondaryContents")
+        for index, channel in enumerate(channels):
+            content = self.object("SecondaryContent")
+            self.ref(content, "Content", source)
+            _node(content, "ChannelIndex", channel)
+            self.ref(contents, "SecondaryContentItem", content, Index=str(index))
+
     def master(
         self, name: str, target: ET.Element, kinds: set[str], duration: int
     ) -> tuple[ET.Element, dict[str, ET.Element]]:
@@ -190,6 +202,8 @@ class _Builder:
         if end <= start or source_end <= source_start:
             raise ValueError(f"Clip {clip.id!r} has an invalid or quantized-empty range")
         clip_source = self.source_clip(kind, source, source_start, source_end)
+        if kind == "Audio" and clip.selected_audio_channels:
+            self.channel_selection(clip_source, source, clip.selected_audio_channels)
         if selected_track_index is not None:
             core = clip_source.find("Clip")
             assert core is not None

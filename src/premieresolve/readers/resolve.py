@@ -12,11 +12,13 @@ import xml.etree.ElementTree as ET
 from premieresolve.detect import detect_format
 from premieresolve.formats import ProjectFormat, UnsupportedFormatError
 from premieresolve.model import (
-    Clip, ClipKind, MediaAsset, MulticamAngle, MulticamSource, Project, ProjectBin,
-    Sequence, Time, Track,
+    AudioSourceReference, Clip, ClipKind, MediaAsset, MulticamAngle, MulticamSource, Project,
+    ProjectBin, Sequence, Time, Track,
 )
 from premieresolve.readers.resolve_audio import (
-    read_audio_pool_path, read_custom_audio_references, read_keyed_dictionary,
+    decode_selector_address, read_audio_info_sample_rate,
+    read_audio_pool_path, read_audio_selector_words, read_custom_audio_groups,
+    read_keyed_dictionary,
 )
 from premieresolve.readers.resolve_markers import _decompress, _fields, read_timeline_markers
 
@@ -156,6 +158,17 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
         elif paths and not invalid:
             assets[source_id] = replace(assets[source_id], path=next(iter(paths)))
             pool_audio_paths += 1
+        rates: set[int] = set()
+        for info in record.iter("BtAudioInfo"):
+            if info.findtext("TracksBA"):
+                try:
+                    rates.add(read_audio_info_sample_rate(info.findtext("TracksBA") or ""))
+                except ValueError as exc:
+                    warnings.append(
+                        f"Media {source_names[source_id]!r}: audio sample rate not decoded: {exc}."
+                    )
+        if len(rates) == 1:
+            assets[source_id] = replace(assets[source_id], audio_sample_rate=rates.pop())
     if pool_audio_paths:
         warnings.append(
             f"{pool_audio_paths} audio-pool paths were interpreted experimentally; "
@@ -173,6 +186,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                 ambiguous_audio_info.add(info_id)
             else:
                 audio_info_assets[info_id] = source_id
+    linked_audio_groups: dict[str, tuple[dict[int, AudioSourceReference], ...]] = {}
     for info_id in ambiguous_audio_info:
         audio_info_assets.pop(info_id, None)
     if ambiguous_audio_info:
@@ -181,7 +195,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
         if record.tag != "Sm2MpVideoClip" or record.findtext("AudioSource") != "AUDIO_SOURCE_CUSTOM":
             continue
         try:
-            references = read_custom_audio_references(
+            groups = read_custom_audio_groups(
                 record.findtext("FieldsBlob") or "", audio_info_assets
             )
         except ValueError as exc:
@@ -189,6 +203,8 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                 f"Media {source_names[source_id]!r}: custom audio references not decoded: {exc}."
             )
             continue
+        linked_audio_groups[source_id] = groups
+        references = tuple(reference for group in groups for reference in group.values())
         assets[source_id] = replace(assets[source_id], audio_source_references=references)
         if not references or any(reference.media_id is None for reference in references):
             warnings.append(
@@ -252,7 +268,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             track_kind = "video" if track_type == "0" else "audio"
             index = track_counts[track_kind]
             track_counts[track_kind] += 1
-            clips: list[Clip] = []
+            lanes: dict[int, list[Clip]] = {}
             for entry in track.findall("Items/Element"):
                 for item in entry:
                     if item.tag not in {"Sm2TiVideoClip", "Sm2TiAudioClip"}:
@@ -265,30 +281,35 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         item, rate, assets, warnings, name, nested_sequences, source_names,
                         multicam_sequences,
                     )
-                    if clip is not None:
+                    if clip is None:
+                        continue
+                    routes = None
+                    if item.tag == "Sm2TiAudioClip":
+                        routes = _read_audio_routes(
+                            item, clip, rate, assets, linked_audio_groups, warnings, name,
+                        )
+                    for lane, routed in routes or [(0, clip)]:
                         if origin is not None:
-                            clip = replace(
-                                clip,
-                                record_start=Time.at_rate(clip.record_start.frames - origin, rate),
-                                record_end=Time.at_rate(clip.record_end.frames - origin, rate),
-                            )
-                            if clip.record_start.frames < 0:
-                                warnings.append(
-                                    f"Timeline {name!r}: a clip starts before the interpreted "
-                                    "timeline origin; verify the source project."
-                                )
-                        clips.append(clip)
+                            routed = _shift_to_origin(routed, origin, rate, name, warnings)
+                        lanes.setdefault(lane, []).append(routed)
             flags = _parse_int(track.findtext("Flags"), 0)
-            tracks.append(
-                Track(
-                    id=track.get("DbId") or f"{sequence_id}:{track_kind}:{index}",
-                    kind=track_kind,
-                    index=index,
-                    name=track.findtext("UserDefinedName") or None,
-                    enabled=not bool(flags & 2),
-                    clips=tuple(clips),
+            for lane in sorted(lanes or {0: []}):
+                if lane:
+                    lane_index = track_counts[track_kind]
+                    track_counts[track_kind] += 1
+                else:
+                    lane_index = index
+                tracks.append(
+                    Track(
+                        id=(track.get("DbId") or f"{sequence_id}:{track_kind}:{index}")
+                        + (f":lane{lane}" if lane else ""),
+                        kind=track_kind,
+                        index=lane_index,
+                        name=track.findtext("UserDefinedName") or None,
+                        enabled=not bool(flags & 2),
+                        clips=tuple(lanes.get(lane, [])),
+                    )
                 )
-            )
             if sequence_id in multicam_sequences.values() and track_kind == "video":
                 track_id = track.get("DbId") or f"{sequence_id}:{track_kind}:{index}"
                 raw = track.findtext("FieldsBlob")
@@ -513,6 +534,97 @@ def _read_multicam_angle(text: str | None) -> str:
     return name
 
 
+def _shift_to_origin(
+    clip: Clip, origin: int, rate: Fraction, sequence_name: str, warnings: list[str],
+) -> Clip:
+    clip = replace(
+        clip,
+        record_start=Time.at_rate(clip.record_start.frames - origin, rate),
+        record_end=Time.at_rate(clip.record_end.frames - origin, rate),
+    )
+    if clip.record_start.frames < 0:
+        warnings.append(
+            f"Timeline {sequence_name!r}: a clip starts before the interpreted "
+            "timeline origin; verify the source project."
+        )
+    return clip
+
+
+def _read_audio_routes(
+    item: ET.Element,
+    base: Clip,
+    rate: Fraction,
+    assets: dict[str, MediaAsset],
+    linked_audio_groups: dict[str, tuple[dict[int, AudioSourceReference], ...]],
+    warnings: list[str],
+    sequence_name: str,
+) -> list[tuple[int, Clip]] | None:
+    """Split a camera-audio clip into one clip per routed recording channel.
+
+    Each selector word names a physical channel of a recording, and each word becomes
+    its own lane (native track position) so clips from different recordings never
+    overlap. Returns None when the clip keeps its camera audio instead.
+    """
+    groups = linked_audio_groups.get(base.media_id or "")
+    raw = item.findtext("VirtualAudioTrackBA")
+    if groups is None or not raw or base.source_in is None:
+        return None
+    label = item.findtext("Name") or base.id
+    try:
+        addresses = [decode_selector_address(word) for word in read_audio_selector_words(raw)]
+    except ValueError as exc:
+        warnings.append(
+            f"Timeline {sequence_name!r}, clip {label!r}: audio channel selector not decoded: {exc}; "
+            "camera audio retained."
+        )
+        return None
+    if not all(linked for linked, _, _ in addresses):
+        warnings.append(
+            f"Timeline {sequence_name!r}, clip {label!r}: multicam audio selection is not decoded; "
+            "camera audio retained."
+        )
+        return None
+    routes: list[tuple[int, Clip]] = []
+    for lane, (_, group, local) in enumerate(addresses):
+        reference = groups[group].get(local) if group < len(groups) else None
+        recording = assets.get(reference.media_id) if reference and reference.media_id else None
+        if recording is None or recording.audio_sample_rate is None:
+            warnings.append(
+                f"Timeline {sequence_name!r}, clip {label!r}: audio channel {group}:{local} has no "
+                "decodable recording or sample rate; camera audio retained."
+            )
+            return None
+        offset = Fraction(reference.native_sample_offset or 0, recording.audio_sample_rate) * rate
+        source_in = base.source_in.in_rate(rate) + offset
+        record_start = base.record_start.frames
+        if source_in < 0:
+            # Native sample offsets that precede the recording are placed as a later start.
+            record_start -= source_in
+            source_in = Fraction(0)
+        duration = base.record_end.frames - record_start
+        if duration <= 0:
+            warnings.append(
+                f"Timeline {sequence_name!r}, clip {label!r}: audio channel {group}:{local} "
+                "starts after its clip ends; route omitted."
+            )
+            continue
+        routes.append((lane, Clip(
+            id=f"{base.id}:{lane}",
+            media_id=reference.media_id,
+            record_start=Time.at_rate(record_start, rate),
+            record_end=Time.at_rate(record_start + duration, rate),
+            source_in=Time.at_rate(source_in, rate),
+            source_out=Time.at_rate(source_in + duration, rate),
+            selected_audio_channels=(reference.native_channel_index or 0,),
+        )))
+    if routes:
+        warnings.append(
+            f"Timeline {sequence_name!r}, clip {label!r}: audio routed to {len(routes)} "
+            "recording channel(s) from native selectors; verify channel and sync in the destination."
+        )
+    return routes
+
+
 def _read_clip(
     item: ET.Element,
     rate: Fraction,
@@ -732,7 +844,14 @@ def _identity_source_range(
     start_clock = item.findtext("MediaStartTime")
     in_element = item.find("In")
     encoded_map = item.findtext("MediaTimemapBA")
-    if start_clock is None or start_clock.strip() != "0" or in_element is None or not encoded_map:
+    # MediaStartTime is the media's timecode origin. The source In is measured
+    # from the start of the file, as the validated V8 output confirms.
+    if start_clock is None or in_element is None or not encoded_map:
+        return None
+    try:
+        if not math.isfinite(float(start_clock)):
+            return None
+    except ValueError:
         return None
     try:
         payload = bytes.fromhex(encoded_map)

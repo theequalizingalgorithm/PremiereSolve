@@ -53,11 +53,23 @@ class ResolveIdentityTests(unittest.TestCase):
         finally:
             directory.cleanup()
 
+    def test_nonzero_media_timecode_origin_keeps_file_relative_source_in(self) -> None:
+        # Native Resolve stores the media timecode origin in MediaStartTime, while
+        # In is measured from the file start (validated against the V8 output).
+        directory, result = _read_clip(b"\x02" + struct.pack(">d", 9.0), source_start="3600")
+        try:
+            clip = result.project.sequences[0].tracks[0].clips[0]
+            self.assertEqual(clip.source_in.seconds, Fraction(5))
+            self.assertEqual(clip.source_out.seconds, Fraction(7))
+            self.assertFalse(any("cannot be decoded safely" in w for w in result.warnings))
+        finally:
+            directory.cleanup()
+
     def test_ambiguous_time_maps_offsets_and_extents_are_not_guessed(self) -> None:
         cases = (
             (b"\x00\x00\x00\x01", "0", None),
             (b"\x02" + struct.pack(">5d", 9, 0, 8, 0, 9), "0", None),
-            (b"\x02" + struct.pack(">d", 9), "3600", None),
+            (b"\x02" + struct.pack(">d", 9), "not-a-number", None),
             (b"\x02" + struct.pack(">d", 2), "0", None),
             (b"\x02" + struct.pack(">d", 9), "0", "invalid"),
         )

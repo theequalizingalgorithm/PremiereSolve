@@ -10,15 +10,26 @@ _MAX_BLOB = 16 * 1024 * 1024
 _Value = int | float | str | bytes | None
 
 
-def read_custom_audio_references(
+LINKED_SELECTOR_FLAG = 0x20000000
+_SELECTOR_GROUP_SHIFT = 14
+_SELECTOR_LOCAL_MASK = 0x3FFF
+
+
+def read_custom_audio_groups(
     text: str, media_by_info_id: dict[str, str]
-) -> tuple[AudioSourceReference, ...]:
+) -> tuple[dict[int, AudioSourceReference], ...]:
+    """Return the linked camera-audio groups in native order.
+
+    Groups are the source groups whose Origin is 1, ordered by their numeric key.
+    Each group maps the numeric channel slot to its physical recording channel.
+    """
     payload = _audio_payload(text)
     first = _field_bytes(payload, 1)
     second = _field_bytes(first, 1)
     groups = read_keyed_dictionary(_field_bytes(second, 5))
-    result: list[AudioSourceReference] = []
-    for group, group_data in groups.items():
+    result: list[dict[int, AudioSourceReference]] = []
+    for group in sorted(groups, key=_numeric_key):
+        group_data = groups[group]
         if not isinstance(group_data, bytes):
             raise ValueError("invalid audio source group")
         source = read_keyed_dictionary(group_data)
@@ -27,6 +38,7 @@ def read_custom_audio_references(
         channels = source.get("ChannelVecBA")
         if not isinstance(channels, bytes):
             raise ValueError("custom audio source has no channel mapping")
+        slots: dict[int, AudioSourceReference] = {}
         for slot, channel_data in read_keyed_dictionary(channels).items():
             if not isinstance(channel_data, bytes):
                 raise ValueError("invalid custom audio channel")
@@ -40,15 +52,80 @@ def read_custom_audio_references(
                 raise ValueError("invalid native audio sample offset")
             if index is not None and (not isinstance(index, int) or index < 0):
                 raise ValueError("invalid native audio channel index")
-            result.append(AudioSourceReference(
+            slots[_numeric_key(slot)] = AudioSourceReference(
                 native_media_ref=reference,
                 source_group=group,
                 channel_slot=slot,
                 media_id=media_by_info_id.get(reference),
                 native_channel_index=index,
                 native_sample_offset=offset,
-            ))
+            )
+        result.append(slots)
     return tuple(result)
+
+
+def read_custom_audio_references(
+    text: str, media_by_info_id: dict[str, str]
+) -> tuple[AudioSourceReference, ...]:
+    return tuple(
+        reference
+        for group in read_custom_audio_groups(text, media_by_info_id)
+        for reference in group.values()
+    )
+
+
+def read_audio_selector_words(text: str) -> tuple[int, ...]:
+    """Decode a clip's VirtualAudioTrackBA into its native channel selector words."""
+    if not text or len(text) > _MAX_BLOB * 2:
+        raise ValueError("audio channel selector is missing or exceeds the size limit")
+    try:
+        data = bytes.fromhex(text)
+    except ValueError as exc:
+        raise ValueError("audio channel selector is not hexadecimal") from exc
+    vector = read_keyed_dictionary(data).get("ChannelsBA")
+    if not isinstance(vector, bytes) or len(vector) < 8:
+        raise ValueError("audio channel selector has no channel vector")
+    version, count = struct.unpack_from(">II", vector)
+    if version != 2 or count == 0 or len(vector) != 8 + 4 * count:
+        raise ValueError("invalid audio channel selector vector")
+    return struct.unpack_from(">" + "I" * count, vector, 8)
+
+
+def decode_selector_address(word: int) -> tuple[bool, int, int]:
+    """Return (linked, group index, local channel index) for one selector word."""
+    linked = bool(word & LINKED_SELECTOR_FLAG)
+    body = word & ~LINKED_SELECTOR_FLAG
+    group = (body >> _SELECTOR_GROUP_SHIFT) - 1
+    local = (body & _SELECTOR_LOCAL_MASK) - 1
+    if group < 0 or local < 0:
+        raise ValueError("invalid audio channel selector coordinates")
+    return linked, group, local
+
+
+def read_audio_info_sample_rate(text: str) -> int:
+    """Return the sample rate shared by every track of a native audio-info record."""
+    try:
+        data = bytes.fromhex(text)
+    except ValueError as exc:
+        raise ValueError("audio track metadata is not hexadecimal") from exc
+    rates: set[int] = set()
+    for track_data in read_keyed_dictionary(data).values():
+        if not isinstance(track_data, bytes):
+            raise ValueError("invalid audio track metadata")
+        rate = read_keyed_dictionary(track_data).get("SampleRate")
+        if not isinstance(rate, int) or rate <= 0:
+            raise ValueError("audio track has no valid sample rate")
+        rates.add(rate)
+    if len(rates) != 1:
+        raise ValueError("audio tracks disagree on sample rate")
+    return rates.pop()
+
+
+def _numeric_key(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise ValueError("audio dictionary key is not numeric") from exc
 
 
 def read_audio_pool_path(text: str) -> str:
