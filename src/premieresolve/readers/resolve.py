@@ -617,11 +617,6 @@ def _read_audio_routes(
             source_out=Time.at_rate(source_in + duration, rate),
             selected_audio_channels=(reference.native_channel_index or 0,),
         )))
-    if routes:
-        warnings.append(
-            f"Timeline {sequence_name!r}, clip {label!r}: audio routed to {len(routes)} "
-            "recording channel(s) from native selectors; verify channel and sync in the destination."
-        )
     return routes
 
 
