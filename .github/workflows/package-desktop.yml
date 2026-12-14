@@ -82,7 +82,11 @@ jobs:
           bash scripts/package_macos.sh dist/PremiereSolve.app dist "dist/${{ matrix.dmg }}"
       - name: Archive macOS app
         if: runner.os == 'macOS'
-        run: ditto -c -k --sequesterRsrc --keepParent dist/PremiereSolve.app ${{ matrix.artifact }}
+        run: |
+          rm -rf release && mkdir -p release/PremiereSolve-macos
+          ditto dist/PremiereSolve.app release/PremiereSolve-macos/PremiereSolve.app
+          cp packaging/macos/install.sh "release/PremiereSolve-macos/Install PremiereSolve.sh"
+          ditto -c -k --sequesterRsrc --keepParent release/PremiereSolve-macos ${{ matrix.artifact }}
       - name: Upload macOS installer
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4

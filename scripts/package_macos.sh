@@ -62,6 +62,7 @@ fi
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 cp -R "$APP" "$STAGE/"
+cp "$ROOT/packaging/macos/install.sh" "$STAGE/Install PremiereSolve.sh"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
 echo "Creating $DMG"
