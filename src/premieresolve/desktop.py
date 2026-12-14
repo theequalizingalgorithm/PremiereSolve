@@ -463,7 +463,7 @@ class PremiereSolveWindow:
             self.status.set(
                 "Output created; review report. Premiere compatibility is not verified."
                 if report.get("succeeded") and report.get("target_format") == "prproj"
-                else "Output created." if report.get("succeeded") else "No output was created."
+                else "Output created." if report.get("succeeded") else self._no_output_message(report)
             )
             text = json.dumps(report, indent=2)
         self.report_text = text
@@ -472,6 +472,18 @@ class PremiereSolveWindow:
         self.output.delete("1.0", "end")
         self.output.insert("1.0", text)
         self.output.configure(state="disabled")
+
+    def _no_output_message(self, report: dict) -> str:
+        """Explain why an export produced nothing, so the user knows what to change."""
+        gated = any(
+            issue.get("severity") in {"loss", "unsupported"} for issue in report.get("issues", [])
+        )
+        if gated and not self.allow_lossy.get():
+            return (
+                "No output was created: the report lists unsupported or lossy mappings. "
+                "Tick 'Allow explicitly reported lossy/unsupported mappings' and export again."
+            )
+        return "No output was created; see the report for the reason."
 
     def _save_report(self) -> None:
         filename = filedialog.asksaveasfilename(
