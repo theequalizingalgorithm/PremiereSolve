@@ -689,21 +689,32 @@ def _read_clip(
             raw_native_data=ET.tostring(item, encoding="utf-8"),
         )
     if media_id in nested_sequences:
-        if trim_value and trim_value.strip() not in {"", "0"}:
+        # A compound clip's trim uses the same one-to-one time map as media clips, with its
+        # length as the extent. Decode it when that is unambiguous; otherwise report it.
+        source_range = _identity_source_range(item, rate, duration)
+        if source_range is None:
+            if trim_value and trim_value.strip() not in {"", "0"}:
+                warnings.append(
+                    f"Timeline {sequence_name!r}, clip {item.findtext('Name') or clip_id!r}: "
+                    f"source In={trim_value!r} cannot be decoded safely; XML export "
+                    "will infer a zero source in-point."
+                )
             warnings.append(
-                f"Timeline {sequence_name!r}, clip {item.findtext('Name') or clip_id!r}: "
-                f"source In={trim_value!r} cannot be decoded safely; XML export "
-                "will infer a zero source in-point."
+                f"Timeline {sequence_name!r}: compound clip {item.findtext('Name') or clip_id!r} "
+                "is identified as a nested sequence, but its source trim is not decoded."
             )
-        warnings.append(
-            f"Timeline {sequence_name!r}: compound clip {item.findtext('Name') or clip_id!r} "
-            "is identified as a nested sequence, but its source trim is not decoded."
-        )
+        else:
+            warnings.append(
+                f"Timeline {sequence_name!r}: compound clip {item.findtext('Name') or clip_id!r} "
+                "source trim was interpreted from its one-to-one time map; verify it in the destination."
+            )
         return Clip(
             id=clip_id,
             media_id=None,
             record_start=Time.at_rate(start, rate),
             record_end=Time.at_rate(start + duration, rate),
+            source_in=None if source_range is None else source_range[0],
+            source_out=None if source_range is None else source_range[1],
             nested_sequence_id=nested_sequences[media_id],
             kind=ClipKind.NESTED_SEQUENCE,
         )
