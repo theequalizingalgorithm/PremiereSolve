@@ -196,3 +196,30 @@ uses it should be checked against an example from that scenario.
 reverted to 23; the media flag defaults (`IsProxy`, `Infinite`, `IgnoreAudio`,
 `UseAlternateStart`, `TimeDisplay`) were added and then removed. Neither was supported by
 the examples as a standard.
+
+## 10. Version-aware reading and writing
+
+The reader records what it can detect about the source, and the writer is chosen from a profile
+that matches the target version. One output file never mixes class versions from two builds.
+
+**Detected on read**
+
+| Source | Signal | Evidence |
+|---|---|---|
+| Resolve DRP | `project.xml` comment `DbAppVer` and `DbPrjVer` | GEORGE `20.3.2.0009` / `15`; boomers `21.2.1.0007` / `17` |
+| Resolve DRP, feature set | Which multicam audio modes exist | Source Audio Channels (19.1), Reference Audio (20), All Angles (21) |
+| Premiere PRPROJ | Class versions per object type, since the root has no version string | `VideoStream` 23 in V8 and V7; 22 in the native MTG file (2026 install path present) |
+| Premiere PRPROJ, when present | Embedded XMP and install path | Native MTG only |
+
+**Writer profiles**
+
+- A profile maps a target application version to the class versions, the structure and the
+  settings we write. The user chooses the target; the default is the newest profile with a
+  validated example.
+- Reading a source does not select the output version. The source's version tells the writer
+  which features exist (for example, whether a multicam mode can be expressed in the target).
+- A version with no profile is reported as `unvalidated-writer-profile` and falls back to the
+  nearest validated profile, so the report states what was not checked.
+
+**Open:** the class-version fingerprint is based on three examples. Each Premiere build needs
+its own validated example before its profile is trusted.
