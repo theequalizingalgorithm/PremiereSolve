@@ -260,6 +260,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         )
         tracks: list[Track] = []
         track_counts = {"video": 0, "audio": 0}
+        split_audio_clips = 0
         for track in track_records[sequence_id]:
             track_type = track.findtext("Type")
             if track_type not in {"0", "1"}:
@@ -288,6 +289,8 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         routes = _read_audio_routes(
                             item, clip, rate, assets, linked_audio_groups, warnings, name,
                         )
+                        if routes and len(routes) > 1:
+                            split_audio_clips += 1
                     for lane, routed in routes or [(0, clip)]:
                         if origin is not None:
                             routed = _shift_to_origin(routed, origin, rate, name, warnings)
@@ -326,6 +329,12 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                             f"Multicam {name!r} video track {index + 1}: "
                             f"angle identifier could not be decoded: {exc}."
                         )
+        if split_audio_clips:
+            warnings.append(
+                f"Timeline {name!r}: {split_audio_clips} audio clip(s) carry several recording "
+                "channels; each channel is placed on its own track. Stereo pairing and the "
+                "left/right relationship of the original clip are approximate; verify in the destination."
+            )
         sequences.append(
             Sequence(
                 id=sequence_id,
