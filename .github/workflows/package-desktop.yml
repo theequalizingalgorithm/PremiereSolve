@@ -82,7 +82,7 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           if [ "$MACOS_SIGNING" != "true" ]; then unset SIGN_IDENTITY; fi
-          scripts/package_macos.sh dist/PremiereSolve.app dist "dist/${{ matrix.dmg }}"
+          bash scripts/package_macos.sh dist/PremiereSolve.app dist "dist/${{ matrix.dmg }}"
       - name: Archive macOS app
         if: runner.os == 'macOS'
         run: ditto -c -k --sequesterRsrc --keepParent dist/PremiereSolve.app ${{ matrix.artifact }}
