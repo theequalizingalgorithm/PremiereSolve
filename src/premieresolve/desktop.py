@@ -19,16 +19,38 @@ from premieresolve.formats import ProjectFormat, UnsupportedFormatError
 from premieresolve.model import Project
 
 # Palette taken from the PremiereSolve logo: black field, off-white type, blue and cyan
-# gradients, and the pink accent.
-BACKGROUND = "#0a0e16"
-PANEL = "#121a27"
-FIELD = "#1a2435"
+# gradients, and the pink accent. Tk cannot draw true translucency, so the "glass" look is
+# built from layered gradients, light edges and rounded panels in these colors.
+BACKGROUND = "#05080f"
+BACKGROUND_TOP = "#0a2a57"
+GLASS = "#13213a"
+GLASS_DEEP = "#0b1526"
+GLASS_EDGE = "#2c4f7c"
+FIELD = "#0e1a2e"
 TEXT = "#eef2f7"
-MUTED = "#8b96ab"
+MUTED = "#8fa0bb"
 BLUE = "#0078d8"
 BLUE_DEEP = "#0048c0"
 CYAN = "#00c0f0"
 PINK = "#f03078"
+
+
+def _blend(top: str, bottom: str, amount: float) -> str:
+    a = [int(top[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(bottom[i:i + 2], 16) for i in (1, 3, 5)]
+    mixed = [round(x + (y - x) * amount) for x, y in zip(a, b)]
+    return "#%02x%02x%02x" % tuple(mixed)
+
+
+def _rounded_card(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float, radius: float) -> None:
+    """Draw a rounded glass panel with a light top edge."""
+    points = [
+        x1 + radius, y1, x2 - radius, y1, x2, y1, x2, y1 + radius,
+        x2, y2 - radius, x2, y2, x2 - radius, y2, x1 + radius, y2,
+        x1, y2, x1, y2 - radius, x1, y1 + radius, x1, y1,
+    ]
+    canvas.create_polygon(points, smooth=True, fill=GLASS, outline=GLASS_EDGE, width=1, tags="glass")
+    canvas.create_line(x1 + radius, y1 + 1, x2 - radius, y1 + 1, fill="#3d6aa3", tags="glass")
 
 
 def main() -> int:
@@ -90,8 +112,8 @@ class PremiereSolveWindow:
     def __init__(self, root: tk.Tk, drop_files_type: str):
         self.root = root
         self.root.title("PremiereSolve")
-        self.root.geometry("820x680")
-        self.root.minsize(720, 600)
+        self.root.geometry("860x760")
+        self.root.minsize(760, 660)
         self.root.configure(background=BACKGROUND)
         self.input_path = tk.StringVar()
         self.destination = tk.StringVar()
@@ -115,28 +137,30 @@ class PremiereSolveWindow:
     def _configure_style(self) -> None:
         style = ttk.Style(self.root)
         style.theme_use("clam")
-        style.configure(".", background=BACKGROUND, foreground=TEXT, font=("TkDefaultFont", 11))
-        style.configure("Panel.TFrame", background=PANEL)
-        style.configure("Title.TLabel", background=BACKGROUND, foreground=TEXT,
+        style.configure(".", background=GLASS, foreground=TEXT, font=("TkDefaultFont", 11))
+        style.configure("Glass.TFrame", background=GLASS)
+        style.configure("Title.TLabel", background=GLASS, foreground=TEXT,
                         font=("TkDefaultFont", 22, "bold"))
-        style.configure("Muted.TLabel", background=BACKGROUND, foreground=MUTED)
-        style.configure("Panel.TLabel", background=PANEL, foreground=TEXT)
-        style.configure("PanelMuted.TLabel", background=PANEL, foreground=MUTED)
-        style.configure("Status.TLabel", background=PANEL, foreground=CYAN)
-        style.configure("TEntry", fieldbackground=FIELD, foreground=TEXT, bordercolor=FIELD,
-                        lightcolor=FIELD, darkcolor=FIELD, insertcolor=TEXT, padding=6)
-        style.configure("TButton", background=FIELD, foreground=TEXT, bordercolor=FIELD,
-                        lightcolor=FIELD, darkcolor=FIELD, padding=(14, 8), relief="flat")
-        style.map("TButton", background=[("active", PANEL), ("disabled", PANEL)],
+        style.configure("Glass.TLabel", background=GLASS, foreground=TEXT)
+        style.configure("Muted.TLabel", background=GLASS, foreground=MUTED)
+        style.configure("Status.TLabel", background=GLASS, foreground=CYAN)
+        style.configure("Drop.TLabel", background=GLASS_DEEP, foreground=MUTED,
+                        font=("TkDefaultFont", 13), padding=18)
+        style.configure("TEntry", fieldbackground=FIELD, foreground=TEXT, bordercolor=GLASS_EDGE,
+                        lightcolor=GLASS_EDGE, darkcolor=GLASS_EDGE, insertcolor=TEXT, padding=8)
+        style.configure("TButton", background=FIELD, foreground=TEXT, bordercolor=GLASS_EDGE,
+                        lightcolor=GLASS_EDGE, darkcolor=GLASS_EDGE, padding=(14, 8), relief="flat")
+        style.map("TButton", background=[("active", GLASS_EDGE), ("disabled", GLASS)],
                   foreground=[("disabled", MUTED)])
         style.configure("Accent.TButton", background=BLUE, foreground="#ffffff",
-                        bordercolor=BLUE, lightcolor=BLUE, darkcolor=BLUE, padding=(22, 10))
-        style.map("Accent.TButton", background=[("active", BLUE_DEEP), ("disabled", FIELD)],
+                        bordercolor=CYAN, lightcolor=CYAN, darkcolor=BLUE_DEEP, padding=(24, 10))
+        style.map("Accent.TButton", background=[("active", CYAN), ("disabled", FIELD)],
                   foreground=[("disabled", MUTED)])
-        style.configure("Link.TButton", background=BACKGROUND, foreground=CYAN,
-                        bordercolor=BACKGROUND, lightcolor=BACKGROUND, darkcolor=BACKGROUND,
-                        padding=(4, 4))
-        style.map("Link.TButton", foreground=[("active", TEXT)], background=[("active", BACKGROUND)])
+        style.configure("Link.TButton", background=GLASS, foreground=CYAN, bordercolor=GLASS,
+                        lightcolor=GLASS, darkcolor=GLASS, padding=(6, 6))
+        style.map("Link.TButton", foreground=[("active", TEXT)], background=[("active", GLASS)])
+        style.configure("Vertical.TScrollbar", background=GLASS_EDGE, troughcolor=GLASS_DEEP,
+                        bordercolor=GLASS_DEEP, arrowcolor=TEXT)
 
     def _load_branding(self) -> None:
         logo_path = _resource_path("assets/premieresolve-logo.png")
@@ -158,94 +182,84 @@ class PremiereSolveWindow:
                 self._icon = None
 
     def _build_layout(self, drop_files_type: str) -> None:
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(4, weight=1)
+        self.canvas = tk.Canvas(self.root, highlightthickness=0, background=BACKGROUND, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", self._redraw)
 
-        header = ttk.Frame(self.root, padding=(28, 24, 28, 8), style="TFrame")
-        header.grid(row=0, column=0, sticky="ew")
-        header.columnconfigure(1, weight=1)
+        self.header = ttk.Frame(self.canvas, style="Glass.TFrame", padding=(26, 18))
+        self.header.columnconfigure(1, weight=1)
         if self._logo is not None:
-            tk.Label(header, image=self._logo, background=BACKGROUND, borderwidth=0).grid(
-                row=0, column=0, sticky="w", padx=(0, 16)
+            tk.Label(self.header, image=self._logo, background=GLASS, borderwidth=0).grid(
+                row=0, column=0, rowspan=2, sticky="w", padx=(0, 18)
             )
-        ttk.Label(header, text="PremiereSolve", style="Title.TLabel").grid(row=0, column=1, sticky="w")
-        ttk.Label(header, text="Resolve and Premiere project translation", style="Muted.TLabel").grid(
-            row=1, column=1, sticky="w", pady=(2, 0)
+        ttk.Label(self.header, text="PremiereSolve", style="Title.TLabel").grid(row=0, column=1, sticky="sw")
+        ttk.Label(self.header, text="Resolve and Premiere project translation", style="Muted.TLabel").grid(
+            row=1, column=1, sticky="nw", pady=(2, 0)
         )
 
-        drop = tk.Label(
-            self.root,
-            text="Drop a .drp, .drt or .prproj here\nor click to choose one",
-            background=PANEL,
-            foreground=MUTED,
-            font=("TkDefaultFont", 13),
-            highlightthickness=2,
-            highlightbackground=BLUE,
-            highlightcolor=CYAN,
-            padx=20,
-            pady=26,
-            cursor="hand2",
+        self.drop_card = ttk.Frame(self.canvas, style="Glass.TFrame", padding=0)
+        self.drop_label = ttk.Label(
+            self.drop_card,
+            text="Drop a .drp, .drt or .prproj here, or click to choose one",
+            style="Drop.TLabel", anchor="center", cursor="hand2",
         )
-        drop.grid(row=1, column=0, sticky="ew", padx=28, pady=(8, 16))
-        drop.bind("<Button-1>", lambda _event: self._browse_input())
-        drop.drop_target_register(drop_files_type)
-        drop.dnd_bind("<<Drop>>", self._on_drop)
-        self.drop_label = drop
+        self.drop_label.pack(fill="both", expand=True, padx=2, pady=2)
+        self.drop_label.bind("<Button-1>", lambda _event: self._browse_input())
+        self.drop_label.drop_target_register(drop_files_type)
+        self.drop_label.dnd_bind("<<Drop>>", self._on_drop)
 
-        panel = ttk.Frame(self.root, padding=(22, 18, 22, 18), style="Panel.TFrame")
-        panel.grid(row=2, column=0, sticky="ew", padx=28)
-        panel.columnconfigure(1, weight=1)
-        ttk.Label(panel, text="Project", style="PanelMuted.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Entry(panel, textvariable=self.input_path, state="readonly").grid(
+        self.settings_card = ttk.Frame(self.canvas, style="Glass.TFrame", padding=(22, 18))
+        self.settings_card.columnconfigure(1, weight=1)
+        ttk.Label(self.settings_card, text="Project", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(self.settings_card, textvariable=self.input_path, state="readonly").grid(
             row=0, column=1, sticky="ew", padx=12
         )
-        ttk.Label(panel, text="Destination", style="PanelMuted.TLabel").grid(
+        ttk.Label(self.settings_card, text="Destination", style="Muted.TLabel").grid(
             row=1, column=0, sticky="w", pady=(12, 0)
         )
-        ttk.Entry(panel, textvariable=self.destination).grid(
+        ttk.Entry(self.settings_card, textvariable=self.destination).grid(
             row=1, column=1, sticky="ew", padx=12, pady=(12, 0)
         )
-        ttk.Button(panel, text="Choose folder", command=self._browse_destination).grid(
+        ttk.Button(self.settings_card, text="Choose folder", command=self._browse_destination).grid(
             row=1, column=2, pady=(12, 0)
         )
-        ttk.Label(panel, text="Media folder", style="PanelMuted.TLabel").grid(
+        ttk.Label(self.settings_card, text="Media folder", style="Muted.TLabel").grid(
             row=2, column=0, sticky="w", pady=(12, 0)
         )
-        ttk.Entry(panel, textvariable=self.media_folder).grid(
+        ttk.Entry(self.settings_card, textvariable=self.media_folder).grid(
             row=2, column=1, sticky="ew", padx=12, pady=(12, 0)
         )
-        ttk.Button(panel, text="Choose folder", command=self._browse_media).grid(
+        ttk.Button(self.settings_card, text="Choose folder", command=self._browse_media).grid(
             row=2, column=2, pady=(12, 0)
         )
 
-        actions = ttk.Frame(self.root, padding=(28, 16, 28, 8))
-        actions.grid(row=3, column=0, sticky="ew")
-        actions.columnconfigure(1, weight=1)
+        self.actions_card = ttk.Frame(self.canvas, style="Glass.TFrame", padding=(22, 12))
+        self.actions_card.columnconfigure(1, weight=1)
         self.export_button = ttk.Button(
-            actions, text="Export", style="Accent.TButton", command=self._start_export, state="disabled"
+            self.actions_card, text="Export", style="Accent.TButton",
+            command=self._start_export, state="disabled",
         )
         self.export_button.grid(row=0, column=0, sticky="w")
-        ttk.Label(actions, textvariable=self.status, style="Status.TLabel").grid(
+        ttk.Label(self.actions_card, textvariable=self.status, style="Status.TLabel").grid(
             row=0, column=1, sticky="w", padx=16
         )
         self.inventory_button = ttk.Button(
-            actions, text="Media inventory", style="Link.TButton", command=self._start_inventory
+            self.actions_card, text="Media inventory", style="Link.TButton", command=self._start_inventory
         )
         self.inventory_button.grid(row=0, column=2, sticky="e")
         self.open_button = ttk.Button(
-            actions, text="Open folder", style="Link.TButton", command=self._open_export_folder,
-            state="disabled",
+            self.actions_card, text="Open folder", style="Link.TButton",
+            command=self._open_export_folder, state="disabled",
         )
         self.open_button.grid(row=0, column=3, sticky="e", padx=(8, 0))
 
-        results = ttk.Frame(self.root, padding=(28, 0, 28, 20), style="TFrame")
-        results.grid(row=4, column=0, sticky="nsew")
-        results.rowconfigure(0, weight=1)
-        results.columnconfigure(0, weight=1)
+        self.results_card = ttk.Frame(self.canvas, style="Glass.TFrame", padding=(16, 14))
+        self.results_card.rowconfigure(0, weight=1)
+        self.results_card.columnconfigure(0, weight=1)
         self.output = tk.Text(
-            results, wrap="word", height=12, state="disabled", background=PANEL,
+            self.results_card, wrap="word", height=12, state="disabled", background=GLASS_DEEP,
             foreground=TEXT, insertbackground=TEXT, relief="flat", padx=16, pady=14,
-            highlightthickness=0, font=("TkDefaultFont", 11),
+            highlightthickness=0, borderwidth=0, font=("TkDefaultFont", 11),
         )
         self.output.grid(row=0, column=0, sticky="nsew")
         self.output.tag_configure("heading", foreground=CYAN, font=("TkDefaultFont", 12, "bold"))
@@ -253,9 +267,48 @@ class PremiereSolveWindow:
         self.output.tag_configure("unsupported", foreground=PINK)
         self.output.tag_configure("error", foreground=PINK, font=("TkDefaultFont", 11, "bold"))
         self.output.tag_configure("muted", foreground=MUTED)
-        scrollbar = ttk.Scrollbar(results, command=self.output.yview)
+        scrollbar = ttk.Scrollbar(self.results_card, command=self.output.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.output.configure(yscrollcommand=scrollbar.set)
+
+        self._cards = {
+            "header": self.canvas.create_window(0, 0, window=self.header, anchor="nw"),
+            "drop": self.canvas.create_window(0, 0, window=self.drop_card, anchor="nw"),
+            "settings": self.canvas.create_window(0, 0, window=self.settings_card, anchor="nw"),
+            "actions": self.canvas.create_window(0, 0, window=self.actions_card, anchor="nw"),
+            "results": self.canvas.create_window(0, 0, window=self.results_card, anchor="nw"),
+        }
+        self._redraw()
+
+    def _redraw(self, _event: object = None) -> None:
+        """Paint the gradient backdrop and the rounded glass cards, then place the controls."""
+        canvas = self.canvas
+        width, height = max(canvas.winfo_width(), 200), max(canvas.winfo_height(), 200)
+        canvas.delete("glass")
+        bands = 48
+        for index in range(bands):
+            color = _blend(BACKGROUND_TOP, BACKGROUND, index / (bands - 1))
+            top = height * index // bands
+            bottom = height * (index + 1) // bands + 1
+            canvas.create_rectangle(0, top, width, bottom, fill=color, outline=color, tags="glass")
+        margin, gap, radius = 24, 14, 22
+        y = margin
+        header_h = 116
+        drop_h = 104
+        settings_h = 150
+        actions_h = 66
+        frames = [("header", header_h), ("drop", drop_h), ("settings", settings_h), ("actions", actions_h)]
+        for name, card_h in frames:
+            _rounded_card(canvas, margin, y, width - margin, y + card_h, radius)
+            canvas.coords(self._cards[name], margin + 1, y + 1)
+            canvas.itemconfigure(self._cards[name], width=width - 2 * margin - 2, height=card_h - 2)
+            y += card_h + gap
+        results_h = max(120, height - y - margin)
+        _rounded_card(canvas, margin, y, width - margin, y + results_h, radius)
+        canvas.coords(self._cards["results"], margin + 1, y + 1)
+        canvas.itemconfigure(self._cards["results"], width=width - 2 * margin - 2, height=results_h - 2)
+        for name in self._cards:
+            canvas.tag_raise(self._cards[name])
 
     def _on_drop(self, event: object) -> None:
         paths = self.root.tk.splitlist(getattr(event, "data", ""))
@@ -356,8 +409,15 @@ class PremiereSolveWindow:
 
             project, warnings = _read_source_project(source)
             if media_folder:
-                project, relink_warnings = relink_missing_media(project, media_folder)
-                warnings += relink_warnings
+                folder = Path(media_folder).expanduser()
+                if folder.is_dir():
+                    project, relink_warnings = relink_missing_media(project, folder)
+                    warnings += relink_warnings
+                else:
+                    warnings += (
+                        f"Media folder not found: {folder}. No media was searched; choose an "
+                        "existing folder or relink in Premiere.",
+                    )
             if project.native_format in {"drp", "drt"}:
                 package = _unique_directory(destination / source.stem)
                 package.mkdir(parents=True)

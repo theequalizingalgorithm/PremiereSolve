@@ -78,6 +78,18 @@ class DesktopExportTests(unittest.TestCase):
             self.assertEqual(Path(summary["folder"]), destination / "source (2)")
             self.assertEqual((existing / "keep.txt").read_text(encoding="utf-8"), "keep")
 
+    def test_missing_media_folder_is_a_warning_not_a_failed_export(self) -> None:
+        window = _window_without_display()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("premieresolve.desktop._read_source_project", return_value=(_batch_project(), ())):
+            window._export_worker(Path("/shared/source.drp"), Path(directory), "/Volumes/Missing/Assets")
+            kind, summary = window.result_queue.get_nowait()
+            report = json.loads(Path(summary["report_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(kind, "export")
+        self.assertTrue(any("Media folder not found" in issue["message"]
+                            for issue in report["project"]["issues"]))
+        self.assertTrue(report["project"]["succeeded"])
+
     def test_premiere_project_exports_fcp7_xml_and_report(self) -> None:
         window = _window_without_display()
         rate = Fraction(24)
