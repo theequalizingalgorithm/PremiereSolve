@@ -38,6 +38,9 @@ _CLASSES = {
     "VideoMediaSource": ("e64ddf74-8fac-4682-8aa8-0e0ca2248949", "2", False),
     "AudioMediaSource": ("f588da05-fc2a-4fbc-9383-74d653b379e3", "2", False),
     "SecondaryContent": ("f9d004b5-cb04-4e2f-af6f-64fadc2c4be9", "1", False),
+    "AudioMixTrack": ("4b1d8400-e89e-11d5-abc4-a1a13b1e80a0", "4", False),
+    "AudioTrackInlet": ("be3af080-e8c6-11d5-abc4-a1c6d5dee670", "4", False),
+    "DefaultPanProcessor": ("33a94282-ee2c-11d5-abc4-c1cd7f9e3c10", "2", False),
     "VideoSequenceSource": ("4752dfa9-7a7e-4a3b-a25b-cafde1a8d036", "3", False),
     "AudioSequenceSource": ("e8d4cc83-38cb-491f-9d94-e5f7e3b205ee", "7", False),
     "Media": ("7a5c103e-f3ac-4391-b6b4-7cc3d2f9a7ff", "30", True),
@@ -238,6 +241,46 @@ class _Builder:
         else:
             _node(item, "ID", str(uuid.uuid4()))
         self.ref(parent, "TrackItem", item, Index=str(index))
+
+
+def _add_audio_mixer(
+    builder: "_Builder", group: ET.Element, track_records: list[ET.Element], rate: Fraction,
+) -> None:
+    """Add the stereo master mix track that feeds an audio track group (as V8 writes it)."""
+    mixer = builder.object("AudioMixTrack")
+    core = _versioned(mixer, "AudioTrack", 12)
+    owner = _versioned(core, "ComponentOwner")
+    builder.ref(owner, "Components", builder.chain("Audio"))
+    panner = builder.object("DefaultPanProcessor")
+    pan_core = _versioned(panner, "PanProcessor", 3)
+    component = _versioned(pan_core, "AudioComponent", 3)
+    _node(_versioned(component, "Component", 7), "ID", "4294967280")
+    _node(component, "AudioChannelLayout", '[{"channellabel":100},{"channellabel":101}]')
+    _node(component, "AudioComponentType", "0")
+    _node(component, "FrameRate", builder.ticks(Time(Fraction(1), rate)))
+    _node(component, "ChannelType", "1")
+    _node(panner, "DefaultPannerOutputChannelType", "1")
+    _node(panner, "DefaultPannerInputChannelType", "1")
+    builder.ref(core, "Panner", panner)
+    _node(core, "ID", str(uuid.uuid4()))
+    _node(core, "SubType", "3")
+    _node(core, "Assign", "0")
+    _node(core, "NextPannerID", "4294967279")
+    track = _versioned(mixer, "Track", 4)
+    _node(track, "ID", "1")
+    _node(track, "MediaType", _AUDIO)
+    _node(track, "Index", "0")
+    inlet = builder.object("AudioTrackInlet")
+    sources = _versioned(inlet, "Sources", 1)
+    for index, record in enumerate(track_records):
+        builder.ref(sources, "Source", record, Index=str(index))
+    _node(inlet, "AudioChannelLayout", '[{"channellabel":0}]')
+    _node(inlet, "ChannelType", "0")
+    builder.ref(mixer, "Inlet", inlet)
+    builder.ref(group, "MasterTrack", mixer)
+    _node(group, "ID", str(uuid.uuid4()))
+    _node(group, "AutomationSafeFlags", "0")
+    _node(group, "NumAdaptiveChannels", "2")
 
 
 def _add_project_settings(builder: "_Builder", project_object: ET.Element) -> None:
@@ -467,8 +510,10 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             group_ref.set("Index", str(len(groups) - 1))
             _node(group_ref, "First", media_type)
             builder.ref(group_ref, "Second", group)
+            track_records: list[ET.Element] = []
             for track_index, track in enumerate(tracks):
                 record = builder.object(f"{kind}ClipTrack")
+                track_records.append(record)
                 builder.ref(group_tracks, "Track", record, Index=str(track_index))
                 clip_track = _versioned(record, "ClipTrack", 2)
                 track_core = _versioned(clip_track, "Track", 4)
@@ -524,6 +569,8 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                     )
                     if selected_track_index is not None:
                         multicam_written += 1
+            if kind == "Audio" and track_records:
+                _add_audio_mixer(builder, group, track_records, Fraction(48_000))
 
     if inferred:
         report.issues.append(ConversionIssue(
