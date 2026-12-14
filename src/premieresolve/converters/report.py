@@ -23,6 +23,8 @@ class ConversionReport:
     target_format: str
     output_path: str | None = None
     issues: list[ConversionIssue] = field(default_factory=list)
+    # The writer profile that produced the output (see premieresolve.versions).
+    writer_profile: str | None = None
 
     @property
     def succeeded(self) -> bool:

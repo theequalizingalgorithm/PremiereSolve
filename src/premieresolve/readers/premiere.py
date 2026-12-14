@@ -27,6 +27,7 @@ from premieresolve.model import (
     Track,
     Transform,
 )
+from premieresolve.versions import premiere_fingerprint
 
 TICKS_PER_SECOND = 254_016_000_000
 _MAX_PROJECT_XML_BYTES = 512 * 1024 * 1024
@@ -137,6 +138,8 @@ def read_premiere_project(path: str | Path) -> PremiereReadResult:
         if project_record is not None and project_record.get("ObjectUID")
         else "premiere-project"
     )
+    video_stream = next((el for el in root.iter() if el.tag == "VideoStream" and el.get("Version")), None)
+    fingerprint = {"VideoStream": video_stream.get("Version")} if video_stream is not None else {}
     project = Project(
         id=project_id,
         name=source_path.stem,
@@ -148,6 +151,7 @@ def read_premiere_project(path: str | Path) -> PremiereReadResult:
         sync_groups=tuple(sync_groups),
         native_format="prproj",
         native_version=root.get("Version"),
+        source_version=premiere_fingerprint(fingerprint) if fingerprint else None,
     )
     return PremiereReadResult(project, tuple(dict.fromkeys(warnings)))
 

@@ -22,6 +22,7 @@ from premieresolve.readers.resolve_audio import (
     read_keyed_dictionary,
 )
 from premieresolve.readers.resolve_markers import _decompress, _fields, read_timeline_markers
+from premieresolve.versions import read_resolve_version
 
 _MAX_XML_BYTES = 128 * 1024 * 1024
 _NAMESPACE = re.compile(rb"(<\/?[\w.-]+)::")
@@ -44,10 +45,13 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
         "Resolve timeline timecode labels are not decoded.",
     ]
     documents: list[ET.Element] = []
+    project_xml: bytes | None = None
     with zipfile.ZipFile(source) as archive:
         for member in archive.infolist():
             if not member.filename.lower().endswith(".xml"):
                 continue
+            if member.filename == "project.xml" and member.file_size <= _MAX_XML_BYTES:
+                project_xml = archive.read(member)
             if member.file_size > _MAX_XML_BYTES:
                 raise ValueError(f"Resolve XML member exceeds size limit: {member.filename}")
             try:
@@ -510,6 +514,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             bins=bins,
             multicam_sources=tuple(multicams),
             native_format=kind.value,
+            source_version=read_resolve_version(project_xml),
         ),
         tuple(dict.fromkeys(warnings)),
     )

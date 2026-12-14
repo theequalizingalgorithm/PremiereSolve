@@ -313,6 +313,17 @@ class SyncGroup:
 
 
 @dataclass(frozen=True, slots=True)
+class SourceVersion:
+    """What the source file says about the application that wrote it."""
+
+    application: str
+    version: str | None = None
+    project_version: str | None = None
+    # Premiere class versions observed in the file (class name, version), used to recognize build.
+    fingerprint: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class Project:
     id: str
     name: str
@@ -327,3 +338,4 @@ class Project:
     native_version: str | None = None
     sync_relationships: tuple[tuple[str, str, Fraction], ...] = ()
     unknown_native_records: tuple[bytes, ...] = field(default_factory=tuple)
+    source_version: SourceVersion | None = None
