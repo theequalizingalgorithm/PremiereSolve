@@ -71,6 +71,7 @@ class _Builder:
         self.root = ET.Element("PremiereData", Version="3")
         self.next_id = 1
         self.quantized = 0
+        self.frame_size = (1920, 1080)
 
     def object(self, kind: str) -> ET.Element:
         class_id, version, uid = _CLASSES[kind]
@@ -224,6 +225,13 @@ class _Builder:
         _node(timeline, "Start", start)
         _node(timeline, "End", end)
         self.ref(item_core, "SubClip", subclip)
+        if kind == "Video":
+            width, height = self.frame_size
+            _node(item, "ToneMapSettings", '{"peak":-1,"version":2}')
+            _node(item, "FrameRect", f"0,0,{width},{height}")
+            _node(item, "PixelAspectRatio", "1,1")
+        else:
+            _node(item, "ID", str(uuid.uuid4()))
         self.ref(parent, "TrackItem", item, Index=str(index))
 
 
@@ -317,8 +325,8 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         record = builder.object("Sequence")
         _node(record, "Name", sequence.name)
         _versioned(record, "TrackGroups")
-        if sequence.markers:
-            builder.sequence_markers(record, sequence.markers)
+        # Markers are not written: the native marker structure is unverified, so they are
+        # reported as a loss instead (see the sequence-markers-not-written issue).
         sequences[sequence.id] = record
 
     for sequence in project.sequences:
@@ -423,6 +431,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
     multicam_written = 0
     multicam_gaps = 0
     for sequence in project.sequences:
+        builder.frame_size = (sequence.width, sequence.height)
         groups = sequences[sequence.id].find("TrackGroups")
         assert groups is not None
         for kind, media_type in (("Video", _VIDEO), ("Audio", _AUDIO)):
@@ -563,6 +572,13 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         report.issues.append(ConversionIssue(
             IssueSeverity.LOSS, "time-quantized",
             f"{builder.quantized} time values were rounded to Premiere ticks.",
+        ))
+    marker_count = sum(len(sequence.markers) for sequence in project.sequences)
+    if marker_count:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "sequence-markers-not-written",
+            f"{marker_count} sequence marker(s) were not written; their native structure is not "
+            "yet verified. Re-create them in Premiere from the source timeline.",
         ))
     marker_colors = sum(
         marker.color is not None for sequence in project.sequences for marker in sequence.markers

@@ -11,7 +11,7 @@ from premieresolve.writers.premiere import write_premiere_project
 
 
 class PremiereMarkerDraftTests(unittest.TestCase):
-    def test_sequence_marker_round_trips_in_structural_draft(self) -> None:
+    def test_sequence_markers_are_reported_not_written(self) -> None:
         rate = Fraction(25)
         marker = Marker(
             Time.at_rate(30, rate), name="Scene", comment="Slate", color="Red",
@@ -36,16 +36,11 @@ class PremiereMarkerDraftTests(unittest.TestCase):
             with gzip.open(path, "rb") as stream:
                 root = ET.parse(stream).getroot()
             sequence = next(node for node in root.findall("Sequence") if node.get("ObjectUID"))
-            self.assertIsNotNone(sequence.find("MarkerOwner/Markers"))
-            parsed = read_premiere_project(path).project.sequences[0].markers
-        self.assertEqual(len(parsed), 1)
-        self.assertEqual((parsed[0].name, parsed[0].comment), ("Scene", "Slate"))
-        self.assertEqual(parsed[0].time.in_rate(rate), 30)
-        self.assertEqual(parsed[0].duration.in_rate(rate), 2)
-        self.assertIsNone(parsed[0].color)
+            self.assertIsNone(sequence.find("MarkerOwner"))
+            self.assertEqual(read_premiere_project(path).project.sequences[0].markers, ())
+        self.assertIn("sequence-markers-not-written", {issue.code for issue in report.issues})
         self.assertIn("sequence-marker-color-not-mapped", {issue.code for issue in report.issues})
         self.assertIn("sequence-marker-custom-data-not-mapped", {issue.code for issue in report.issues})
-        self.assertIn("native-sequence-markers-experimental", {issue.code for issue in report.issues})
 
 
 if __name__ == "__main__":
