@@ -120,3 +120,28 @@ a default as a decoded value.
 model; write `FrameRect`, `FrameRate` and `Duration` from the decoded values; select
 templates by profile; report defaults and unvalidated profiles. Also check each sequence's
 own frame size against the media it contains.
+
+## 7. Step 1 result (implemented 2026-12-14)
+
+The reader now decodes each media asset's own metadata, and the writer uses it:
+
+- Video: frame width and height from `BtVideoInfo/Geometry` (height = (FrameSize − 16384) ÷ (4 × width)),
+  frame rate and frame count from `BtVideoInfo/Time`.
+- Audio: sample rate, channel count and sample count from `BtAudioInfo` track records, for both
+  WAV recordings and a camera's embedded audio.
+- Writer: `FrameRate`, `FrameRect`, `Duration` (full media length), `AudioChannelLayout`
+  (mono and stereo, as V8 writes them).
+
+GEORGE output compared with the V8 reference, field by field:
+
+| Media | Video stream | Audio stream |
+|---|---|---|
+| M012C013 (camera) | Matches | Matches except SampleType |
+| G003C010 (camera) | Matches | Matches except SampleType |
+| BOOM_007.wav | Matches | Matches except SampleType |
+| LAV 1 (TALENT)_007.wav | Matches | Matches except SampleType |
+
+**Not yet matched:** `SampleType` (V8 uses 11 for the camera and 6 for the WAVs). The DRP
+stores a bit-depth code of 1 for the camera and 3 for the WAVs. Two data points are not
+enough to build a mapping, so the writer leaves the value unset. Premiere's default applies
+until the mapping is verified against more native projects.

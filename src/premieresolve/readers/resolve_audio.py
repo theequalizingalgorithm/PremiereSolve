@@ -121,6 +121,41 @@ def read_audio_info_sample_rate(text: str) -> int:
     return rates.pop()
 
 
+def read_audio_info_channel_count(text: str) -> int:
+    """Return the physical channel count shared by every track of a native audio-info record."""
+    try:
+        data = bytes.fromhex(text)
+    except ValueError as exc:
+        raise ValueError("audio track metadata is not hexadecimal") from exc
+    counts: set[int] = set()
+    for track_data in read_keyed_dictionary(data).values():
+        if not isinstance(track_data, bytes):
+            raise ValueError("invalid audio track metadata")
+        count = read_keyed_dictionary(track_data).get("NumChannels")
+        if not isinstance(count, int) or count <= 0:
+            raise ValueError("audio track has no valid channel count")
+        counts.add(count)
+    if len(counts) != 1:
+        raise ValueError("audio tracks disagree on channel count")
+    return counts.pop()
+
+
+def read_audio_info_frame_count(text: str) -> int:
+    """Return the sample count of a native audio-info record, shared by its tracks."""
+    data = bytes.fromhex(text)
+    counts: set[int] = set()
+    for track_data in read_keyed_dictionary(data).values():
+        if not isinstance(track_data, bytes):
+            raise ValueError("invalid audio track metadata")
+        count = read_keyed_dictionary(track_data).get("Duration")
+        if not isinstance(count, int) or count <= 0:
+            raise ValueError("audio track has no valid sample count")
+        counts.add(count)
+    if len(counts) != 1:
+        raise ValueError("audio tracks disagree on sample count")
+    return counts.pop()
+
+
 def _numeric_key(value: str) -> int:
     try:
         return int(value)

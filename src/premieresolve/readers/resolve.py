@@ -16,7 +16,8 @@ from premieresolve.model import (
     ProjectBin, Sequence, Time, Track,
 )
 from premieresolve.readers.resolve_audio import (
-    decode_selector_address, read_audio_info_sample_rate,
+    decode_selector_address, read_audio_info_channel_count, read_audio_info_frame_count,
+    read_audio_info_sample_rate,
     read_audio_pool_path, read_audio_selector_words, read_custom_audio_groups,
     read_keyed_dictionary,
 )
@@ -159,21 +160,72 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             assets[source_id] = replace(assets[source_id], path=next(iter(paths)))
             pool_audio_paths += 1
         rates: set[int] = set()
+        counts: set[int] = set()
         for info in record.iter("BtAudioInfo"):
             if info.findtext("TracksBA"):
                 try:
                     rates.add(read_audio_info_sample_rate(info.findtext("TracksBA") or ""))
+                    counts.add(read_audio_info_channel_count(info.findtext("TracksBA") or ""))
                 except ValueError as exc:
                     warnings.append(
                         f"Media {source_names[source_id]!r}: audio sample rate not decoded: {exc}."
                     )
         if len(rates) == 1:
             assets[source_id] = replace(assets[source_id], audio_sample_rate=rates.pop())
+        if len(counts) == 1:
+            assets[source_id] = replace(assets[source_id], audio_channel_count=counts.pop())
+        for info in record.iter("BtAudioInfo"):
+            if info.findtext("TracksBA"):
+                try:
+                    frames = read_audio_info_frame_count(info.findtext("TracksBA") or "")
+                except ValueError:
+                    continue
+                assets[source_id] = replace(assets[source_id], audio_frame_count=frames)
+                break
     if pool_audio_paths:
         warnings.append(
             f"{pool_audio_paths} audio-pool paths were interpreted experimentally; "
             "verify media identity and relinking."
         )
+    for source_id, record in source_records.items():
+        if record.tag != "Sm2MpVideoClip":
+            continue
+        for info in record.iter("BtVideoInfo"):
+            video = _read_video_info(info)
+            if video is None:
+                warnings.append(f"Media {source_names[source_id]!r}: video geometry or time not decoded.")
+                continue
+            width, height, rate, frames = video
+            existing = assets[source_id]
+            assets[source_id] = replace(
+                existing,
+                width=existing.width or width,
+                height=existing.height or height,
+                video_frame_rate=existing.video_frame_rate or rate,
+                frame_count=existing.frame_count or frames,
+            )
+            break
+    for source_id, record in source_records.items():
+        if record.tag != "Sm2MpVideoClip":
+            continue
+        # A camera can carry its own embedded audio, described by BtAudioInfo records.
+        for info in record.iter("BtAudioInfo"):
+            if not info.findtext("TracksBA"):
+                continue
+            try:
+                rate = read_audio_info_sample_rate(info.findtext("TracksBA") or "")
+                channels = read_audio_info_channel_count(info.findtext("TracksBA") or "")
+                frames = read_audio_info_frame_count(info.findtext("TracksBA") or "")
+            except ValueError:
+                continue
+            existing = assets[source_id]
+            assets[source_id] = replace(
+                existing,
+                audio_sample_rate=existing.audio_sample_rate or rate,
+                audio_channel_count=existing.audio_channel_count or channels,
+                audio_frame_count=existing.audio_frame_count or frames,
+            )
+            break
     audio_info_assets: dict[str, str] = {}
     ambiguous_audio_info: set[str] = set()
     for source_id, record in source_records.items():
@@ -813,6 +865,35 @@ def _read_clip(
         source_in=None if source_range is None else source_range[0],
         source_out=None if source_range is None else source_range[1],
     )
+
+
+def _read_video_info(info: ET.Element) -> tuple[int, int, Fraction, int] | None:
+    """Return (width, height, frame rate, frame count) from a BtVideoInfo record, or None.
+
+    Resolve stores the frame width in the geometry resolution (bytes 4 to 8, big-endian)
+    and the frame size as width * height * 4 + 16384 bytes. The rate is a little-endian
+    double, and the frame count is the time record's NumFrames.
+    """
+    try:
+        geometry = read_keyed_dictionary(bytes.fromhex(info.findtext("Geometry") or ""))
+        time_record = read_keyed_dictionary(bytes.fromhex(info.findtext("Time") or ""))
+        resolution = geometry.get("Resolution")
+        frame_size = geometry.get("FrameSize")
+        rate_bytes = time_record.get("FrameRate")
+        frames = time_record.get("NumFrames")
+        if not (isinstance(resolution, bytes) and len(resolution) >= 8):
+            return None
+        if not (isinstance(frame_size, int) and isinstance(rate_bytes, bytes) and isinstance(frames, int)):
+            return None
+        width = int.from_bytes(resolution[4:8], "big")
+        rate = _decode_rate(rate_bytes[:8].hex())
+    except (ValueError, TypeError):
+        return None
+    payload = frame_size - 16384
+    if width <= 0 or payload <= 0 or payload % (4 * width) or frames <= 0:
+        return None
+    height = payload // (4 * width)
+    return width, height, rate, frames
 
 
 def _decode_rate(value: str | None) -> Fraction:

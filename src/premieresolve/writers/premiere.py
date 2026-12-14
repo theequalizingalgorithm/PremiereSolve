@@ -50,6 +50,11 @@ _CLASSES = {
     "Marker": ("a45508e0-3ff7-4d04-90a7-2e0dfff4c910", "3", False),
 }
 _VIDEO = "228cda18-3625-4d2d-951e-348879e4ed93"
+# Channel layouts as the validated V8 output writes them for mono and stereo recordings.
+_AUDIO_LAYOUTS = {
+    1: '[{"channellabel":0}]',
+    2: '[{"channellabel":100},{"channellabel":101}]',
+}
 # Copied from the validated V8 output; identifies the media implementation Premiere writes.
 _MEDIA_IMPLEMENTATION_ID = "1fa18bfa-255c-44b1-ad73-56bcd99fceaf"
 _AUDIO = "80b8e3d5-6dca-4195-aefb-cb5f407ab009"
@@ -376,16 +381,28 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             unlocated_media.append(asset.name)
         media = builder.object("Media")
         duration = durations[asset.id]
+        if asset.frame_count and asset.video_frame_rate:
+            # The full media length, as Premiere stores it (V8: OriginalDuration).
+            full = builder.ticks(Time(Fraction(asset.frame_count), asset.video_frame_rate))
+            duration = max(duration, full)
         for kind in ("Video", "Audio"):
-            if kind not in usage[asset.id]:
+            embedded_audio = kind == "Audio" and asset.audio_channel_count is not None
+            if kind not in usage[asset.id] and not embedded_audio:
                 continue
             stream = builder.object(f"{kind}Stream")
-            _node(stream, "Duration", duration)
+            stream_duration = duration
+            if kind == "Audio" and asset.audio_frame_count and asset.audio_sample_rate:
+                stream_duration = max(duration, builder.ticks(
+                    Time(Fraction(asset.audio_frame_count), Fraction(asset.audio_sample_rate))
+                ))
+            _node(stream, "Duration", stream_duration)
             rate = asset.video_frame_rate if kind == "Video" else (
                 Fraction(asset.audio_sample_rate) if asset.audio_sample_rate else None
             )
             if rate:
                 _node(stream, "FrameRate", builder.ticks(Time(Fraction(1), rate)))
+            if kind == "Audio" and asset.audio_channel_count in _AUDIO_LAYOUTS:
+                _node(stream, "AudioChannelLayout", _AUDIO_LAYOUTS[asset.audio_channel_count])
             if kind == "Video" and asset.width and asset.height:
                 _node(stream, "FrameRect", f"0,0,{asset.width},{asset.height}")
             builder.ref(media, f"{kind}Stream", stream)

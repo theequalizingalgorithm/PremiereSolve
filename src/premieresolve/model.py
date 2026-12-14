@@ -131,6 +131,12 @@ class MediaAsset:
     audio_source_references: tuple[AudioSourceReference, ...] = ()
     # Timecode origin of the media in seconds (Resolve MediaStartTime, Premiere Start).
     start_time: Fraction | None = None
+    # Full length of the media in frames at video_frame_rate (Resolve BtVideoTime.NumFrames).
+    frame_count: int | None = None
+    # Physical audio channels in the recording (Resolve BtAudioInfo NumChannels).
+    audio_channel_count: int | None = None
+    # Full length of the recording in audio samples (Resolve BtAudioInfo track Duration).
+    audio_frame_count: int | None = None
 
     def __post_init__(self) -> None:
         if (self.width is None) != (self.height is None):
