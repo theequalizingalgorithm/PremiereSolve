@@ -17,12 +17,10 @@ import xml.etree.ElementTree as ET
 from premieresolve.converters.report import ConversionIssue, ConversionReport, IssueSeverity
 from premieresolve.model import Clip, ClipKind, Marker, MediaAsset, Project, Sequence, Time
 from premieresolve.readers.premiere import TICKS_PER_SECOND
-from premieresolve.versions import DEFAULT_PREMIERE_PROFILE
+from premieresolve.versions import select_writer_profile
 from premieresolve.validation import validate_project
 from premieresolve.writers.premiere_settings import PROJECT_SETTINGS_OBJECTS, PROJECT_SETTINGS_REFS
 
-
-DEFAULT_VIDEO_STREAM_VERSION = dict(DEFAULT_PREMIERE_PROFILE.class_versions)["VideoStream"]
 
 _CLASSES = {
     "Project": ("62ad66dd-0dcd-42da-a660-6d8fbde94876", "45", False),
@@ -48,7 +46,7 @@ _CLASSES = {
     "AudioSequenceSource": ("e8d4cc83-38cb-491f-9d94-e5f7e3b205ee", "7", False),
     "Media": ("7a5c103e-f3ac-4391-b6b4-7cc3d2f9a7ff", "30", True),
     "MasterClip": ("fb11c33a-b0a9-4465-aa94-b6d5db2628cf", "12", True),
-    "VideoStream": ("a36e4719-3ec6-4a0c-ab11-8b4aab377aa5", DEFAULT_VIDEO_STREAM_VERSION, False),
+    "VideoStream": ("a36e4719-3ec6-4a0c-ab11-8b4aab377aa5", "23", False),
     "AudioStream": ("0b5cf52f-2b85-4863-890b-8844b64ecfe9", "8", False),
     "VideoComponentChain": ("0970e08a-f58f-4108-b29a-1a717b8e12e2", "3", False),
     "AudioComponentChain": ("3cb131d1-d3c0-47ae-a19a-bdf75ea11674", "4", False),
@@ -83,9 +81,12 @@ class _Builder:
         self.next_id = 1
         self.quantized = 0
         self.frame_size = (1920, 1080)
+        # Object versions from the writer profile; empty means the _CLASSES defaults.
+        self.class_versions: dict[str, str] = {}
 
     def object(self, kind: str) -> ET.Element:
         class_id, version, uid = _CLASSES[kind]
+        version = self.class_versions.get(kind, version)
         identity = str(uuid.uuid4()) if uid else str(self.next_id)
         if not uid:
             self.next_id += 1
@@ -324,7 +325,14 @@ def write_premiere_project(
     """Write an unvalidated PRPROJ structural draft; requires explicit opt-in."""
     destination = Path(output_path)
     report = ConversionReport(project.native_format or "shared-model", "prproj")
-    report.writer_profile = DEFAULT_PREMIERE_PROFILE.name
+    profile, exact = select_writer_profile()
+    report.writer_profile = profile.name
+    if not exact:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.WARNING, "writer-profile-fallback",
+            f"No writer profile is validated for the target Premiere version; {profile.name} "
+            "(validated by the V8 and V7 examples) was used instead.",
+        ))
     report.issues.append(ConversionIssue(
         IssueSeverity.UNSUPPORTED, "experimental-premiere-writer",
         "This native project is a structural draft. It has not been opened in Premiere "
@@ -368,6 +376,7 @@ def write_premiere_project(
 
 def _build_project(project: Project, destination: Path, report: ConversionReport) -> None:
     builder = _Builder()
+    builder.class_versions = dict(select_writer_profile()[0].class_versions)
     project_object = builder.object("Project")
     builder.root.insert(0, ET.Element("Project", ObjectRef=project_object.get("ObjectID", "")))
     root_bin = builder.object("RootProjectItem")

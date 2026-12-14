@@ -7,8 +7,8 @@ import zipfile
 from premieresolve.model import Clip, MediaAsset, Project, Sequence, Time, Track
 from premieresolve.readers.resolve import read_resolve_project
 from premieresolve.versions import (
-    DEFAULT_PREMIERE_PROFILE, PREMIERE_PROFILES, premiere_fingerprint, profile_for_source,
-    read_resolve_version,
+    PREMIERE_PROFILES, premiere_fingerprint, profile_for_source, read_resolve_version,
+    select_writer_profile,
 )
 from premieresolve.writers.premiere import write_premiere_project
 
@@ -41,9 +41,11 @@ class SourceVersionTests(unittest.TestCase):
         self.assertIsNone(profile_for_source(premiere_fingerprint({"VideoStream": "99"})))
         self.assertIsNone(profile_for_source(None))
 
-    def test_default_writer_profile_is_the_validated_one(self) -> None:
-        self.assertEqual(DEFAULT_PREMIERE_PROFILE.name, "premiere-class-23")
-        self.assertIn("GEORGE_V8_FULL.prproj", DEFAULT_PREMIERE_PROFILE.validated_by)
+    def test_writer_profile_follows_the_premiere_target(self) -> None:
+        profile, exact = select_writer_profile("26")
+        self.assertEqual((profile.name, exact), ("premiere-class-22", True))
+        profile, exact = select_writer_profile("99")
+        self.assertEqual((profile.name, exact), ("premiere-class-23", False))
         self.assertEqual(len(PREMIERE_PROFILES), 2)
 
     def test_resolve_reader_records_the_source_version(self) -> None:
@@ -61,7 +63,7 @@ class SourceVersionTests(unittest.TestCase):
         self.assertEqual(result.project.source_version.version, "20.3.2.0009")
         self.assertEqual(result.project.source_version.project_version, "15")
 
-    def test_writer_report_names_the_profile_it_used(self) -> None:
+    def test_writer_uses_the_target_profile_for_video_streams(self) -> None:
         rate = Fraction(24)
         project = Project(
             "p", "project",
@@ -73,8 +75,9 @@ class SourceVersionTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             report = write_premiere_project(project, Path(directory) / "out.prproj", allow_lossy=True)
-        self.assertEqual(report.writer_profile, "premiere-class-23")
-        self.assertEqual(report.to_dict()["writer_profile"], "premiere-class-23")
+        self.assertEqual(report.writer_profile, "premiere-class-22")
+        self.assertEqual(report.to_dict()["writer_profile"], "premiere-class-22")
+        self.assertNotIn("writer-profile-fallback", {issue.code for issue in report.issues})
 
 
 if __name__ == "__main__":

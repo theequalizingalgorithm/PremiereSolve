@@ -42,8 +42,13 @@ class WriterProfile:
     name: str
     validated_by: tuple[str, ...]
     class_versions: tuple[tuple[str, str], ...]
+    # Premiere major versions whose files this profile matches (from native examples).
+    premiere_versions: tuple[str, ...] = ()
 
 
+# Premiere Pro 26 is the product target (docs/PRODUCT_CONTRACT). The native 2026 file writes
+# VideoStream 22; the V8 and V7 files that opened in Premiere write 23. Profiles are kept
+# separate so the writer can match the target version.
 PREMIERE_PROFILES = (
     WriterProfile(
         name="premiere-class-23",
@@ -52,13 +57,23 @@ PREMIERE_PROFILES = (
     ),
     WriterProfile(
         name="premiere-class-22",
-        validated_by=("MTG_V8_CS_0830.prproj (native, unopened by this project)",),
+        validated_by=("MTG_V8_CS_0830.prproj (native Premiere 2026 reference)",),
         class_versions=(("VideoStream", "22"),),
+        premiere_versions=("26",),
     ),
 )
 
-# The profile the writer produces: the one whose examples opened in Premiere.
-DEFAULT_PREMIERE_PROFILE = PREMIERE_PROFILES[0]
+DEFAULT_PREMIERE_TARGET = "26"
+# The profile used when no profile matches the target: the one whose examples opened in Premiere.
+VALIDATED_FALLBACK_PROFILE = PREMIERE_PROFILES[0]
+
+
+def select_writer_profile(target: str = DEFAULT_PREMIERE_TARGET) -> tuple[WriterProfile, bool]:
+    """Return the writer profile for a Premiere target, and whether it matches exactly."""
+    for profile in PREMIERE_PROFILES:
+        if target in profile.premiere_versions:
+            return profile, True
+    return VALIDATED_FALLBACK_PROFILE, False
 
 
 def profile_for_source(source: SourceVersion | None) -> WriterProfile | None:
