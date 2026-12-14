@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 
@@ -75,7 +76,29 @@ def main() -> int:
             str(ROOT / "src" / "premieresolve" / "desktop.py"),
         ]
     )
+    if sys.platform == "darwin":
+        app = ROOT / "dist" / "PremiereSolve.app"
+        _write_macos_info(app / "Contents" / "Info.plist")
+        # Editing Info.plist breaks the signature PyInstaller created, so sign again.
+        subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
     return 0
+
+
+# The main executable is linked for macOS 11.0, so the bundle declares that minimum.
+MACOS_MINIMUM_VERSION = "11.0"
+
+
+def _write_macos_info(plist_path: Path) -> None:
+    """Record the app version and the minimum macOS version in the bundle's Info.plist."""
+    from premieresolve import __version__
+
+    with plist_path.open("rb") as stream:
+        info = plistlib.load(stream)
+    info["CFBundleShortVersionString"] = __version__
+    info["CFBundleVersion"] = __version__
+    info["LSMinimumSystemVersion"] = MACOS_MINIMUM_VERSION
+    with plist_path.open("wb") as stream:
+        plistlib.dump(info, stream)
 
 
 if __name__ == "__main__":
