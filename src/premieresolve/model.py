@@ -129,6 +129,8 @@ class MediaAsset:
     height: int | None = None
     audio_sample_rate: int | None = None
     audio_source_references: tuple[AudioSourceReference, ...] = ()
+    # Timecode origin of the media in seconds (Resolve MediaStartTime, Premiere Start).
+    start_time: Fraction | None = None
 
     def __post_init__(self) -> None:
         if (self.width is None) != (self.height is None):

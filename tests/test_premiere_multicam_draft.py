@@ -92,15 +92,18 @@ class PremiereMulticamDraftTests(unittest.TestCase):
             ))
         self.assertIn("multicam-source-track-gaps", {issue.code for issue in report.issues})
 
-    def test_relative_media_path_requires_relinking(self) -> None:
+    def test_relative_media_path_is_written_as_a_reported_relink_need(self) -> None:
         project = _project()
         project = replace(project, assets=(replace(project.assets[0], path="camera/clip.mov"),))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "draft.prproj"
-            report = write_premiere_project(project, path, allow_lossy=True)
-            self.assertFalse(report.succeeded)
+            blocked = write_premiere_project(project, path)
+            self.assertFalse(blocked.succeeded)
             self.assertFalse(path.exists())
-            self.assertTrue(any("relative path" in issue.message for issue in report.issues))
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertTrue(report.succeeded)
+            self.assertIn("media-path-not-located", {issue.code for issue in report.issues})
+            self.assertTrue(any("absolute path" in issue.message for issue in report.issues))
 
     def test_disabled_track_loss_is_reported(self) -> None:
         project = _project()

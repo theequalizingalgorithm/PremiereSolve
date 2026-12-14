@@ -92,11 +92,11 @@ class PremiereWriterTests(unittest.TestCase):
         ))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "output.prproj"
-            report = write_premiere_project(project, path, allow_lossy=True)
+            report = write_premiere_project(project, path)
             self.assertFalse(report.succeeded)
             self.assertFalse(path.exists())
             path.write_bytes(b"keep")
-            report = write_premiere_project(project, path, allow_lossy=True)
+            report = write_premiere_project(project, path)
             self.assertFalse(report.succeeded)
             self.assertEqual(path.read_bytes(), b"keep")
 

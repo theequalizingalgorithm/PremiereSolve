@@ -734,6 +734,7 @@ def _read_clip(
         name=source_names.get(media_id) or item.findtext("Name") or media_id,
         path=media_path or None,
         video_frame_rate=video_rate,
+        start_time=_parse_media_start(item.findtext("MediaStartTime")),
     )
     if existing is not None and existing.path and asset.path and existing.path != asset.path:
         warnings.append(f"Media {media_id!r} has conflicting paths; first path retained.")
@@ -746,6 +747,7 @@ def _read_clip(
             existing,
             path=existing.path or asset.path,
             video_frame_rate=existing.video_frame_rate or video_rate,
+            start_time=existing.start_time or asset.start_time,
         )
     source_range = _identity_source_range(item, rate, duration)
     if source_range is not None:
@@ -816,6 +818,17 @@ def _parse_int(value: str | None, default: int) -> int:
         return int(value) if value else default
     except ValueError as exc:
         raise ValueError(f"Invalid Resolve integer value: {value!r}") from exc
+
+
+def _parse_media_start(value: str | None) -> Fraction | None:
+    """Return the media timecode origin in seconds, or None when it is absent or invalid."""
+    if value is None or not value.strip():
+        return None
+    try:
+        seconds = Fraction(value.strip())
+    except (ValueError, ZeroDivisionError):
+        return None
+    return seconds if seconds >= 0 else None
 
 
 def _parse_frame_position(value: str | None) -> Fraction:

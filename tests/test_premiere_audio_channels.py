@@ -46,5 +46,58 @@ class PremiereAudioChannelTests(unittest.TestCase):
         self.assertEqual(source_ref, audio_clip.find("Clip/Source").get("ObjectRef"))
 
 
+
+class PremiereMediaRelinkTests(unittest.TestCase):
+    def test_media_without_absolute_path_is_reported_not_fatal(self) -> None:
+        rate = Fraction(24)
+        project = Project(
+            "p", "project",
+            assets=(MediaAsset("cam", "Interview.mov", "Interview.mov", video_frame_rate=rate),),
+            sequences=(Sequence(
+                "s", "Edit", rate, 1920, 1080,
+                tracks=(Track("v", "video", 0, clips=(Clip(
+                    "c", "cam", Time.at_rate(0, rate), Time.at_rate(24, rate),
+                    source_in=Time.at_rate(0, rate), source_out=Time.at_rate(24, rate),
+                ),)),),
+            ),),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "relative.prproj"
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertTrue(report.succeeded)
+            self.assertIn("media-path-not-located", {issue.code for issue in report.issues})
+            with gzip.open(path, "rb") as stream:
+                root = ET.parse(stream).getroot()
+        media = next(e for e in root.iter() if e.tag == "Media")
+        self.assertEqual(media.findtext("Title"), "Interview.mov")
+        self.assertEqual(media.findtext("FilePath"), "Interview.mov")
+
+    def test_absolute_media_gets_premiere_path_identity_and_start(self) -> None:
+        from premieresolve.model import MediaAsset as _Asset
+        rate = Fraction(24)
+        project = Project(
+            "p", "project",
+            assets=(_Asset("cam", "Clip.mov", "/Volumes/Drive/Clip.mov", video_frame_rate=rate,
+                           start_time=Fraction(62328, 1)),),
+            sequences=(Sequence(
+                "s", "Edit", rate, 1920, 1080,
+                tracks=(Track("v", "video", 0, clips=(Clip(
+                    "c", "cam", Time.at_rate(0, rate), Time.at_rate(24, rate),
+                    source_in=Time.at_rate(0, rate), source_out=Time.at_rate(24, rate),
+                ),)),),
+            ),),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "absolute.prproj"
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertTrue(report.succeeded)
+            with gzip.open(path, "rb") as stream:
+                root = ET.parse(stream).getroot()
+        media = next(e for e in root.iter() if e.tag == "Media")
+        self.assertEqual(media.findtext("FilePath"), "///Volumes/Drive/Clip.mov")
+        self.assertEqual(media.findtext("Start"), str(62328 * 254016000000))
+        self.assertTrue(media.findtext("FileKey"))
+
+
 if __name__ == "__main__":
     unittest.main()

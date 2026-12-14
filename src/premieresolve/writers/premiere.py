@@ -49,6 +49,8 @@ _CLASSES = {
     "Marker": ("a45508e0-3ff7-4d04-90a7-2e0dfff4c910", "3", False),
 }
 _VIDEO = "228cda18-3625-4d2d-951e-348879e4ed93"
+# Copied from the validated V8 output; identifies the media implementation Premiere writes.
+_MEDIA_IMPLEMENTATION_ID = "1fa18bfa-255c-44b1-ad73-56bcd99fceaf"
 _AUDIO = "80b8e3d5-6dca-4195-aefb-cb5f407ab009"
 
 
@@ -224,6 +226,13 @@ class _Builder:
         self.ref(parent, "TrackItem", item, Index=str(index))
 
 
+def _premiere_media_path(path: str | None) -> str | None:
+    """Premiere stores POSIX absolute media paths with a three-slash prefix (V8 validated)."""
+    if path and path.startswith("/"):
+        return "//" + path
+    return path
+
+
 def write_premiere_project(
     project: Project,
     output_path: str | Path,
@@ -330,13 +339,15 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             f"{len(project.bins)} source bins were not recreated; written media and "
             "sequences are placed in the root bin.",
         ))
+    unlocated_media: list[str] = []
     for asset in project.assets:
         if asset.id not in usage:
             continue
         if not asset.path:
-            raise ValueError(f"Media {asset.name!r} has no path for relinking")
-        if not (PurePosixPath(asset.path).is_absolute() or PureWindowsPath(asset.path).is_absolute()):
-            raise ValueError(f"Media {asset.name!r} has a relative path; relink it before export")
+            # Premiere can still relink by file name when the folder is known on the target machine.
+            unlocated_media.append(asset.name)
+        elif not (PurePosixPath(asset.path).is_absolute() or PureWindowsPath(asset.path).is_absolute()):
+            unlocated_media.append(asset.name)
         media = builder.object("Media")
         duration = durations[asset.id]
         for kind in ("Video", "Audio"):
@@ -352,12 +363,28 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             if kind == "Video" and asset.width and asset.height:
                 _node(stream, "FrameRect", f"0,0,{asset.width},{asset.height}")
             builder.ref(media, f"{kind}Stream", stream)
-        _node(media, "FilePath", asset.path)
-        _node(media, "ActualMediaFilePath", asset.path)
+        if asset.start_time is not None:
+            _node(media, "Start", builder.ticks(Time(asset.start_time, Fraction(1))))
+        _node(media, "ImplementationID", _MEDIA_IMPLEMENTATION_ID)
+        _node(media, "FileKey", str(uuid.uuid5(uuid.NAMESPACE_URL, f"premieresolve:media:{asset.id}")))
+        if asset.audio_sample_rate:
+            _node(media, "ConformedAudioRate", builder.ticks(Time(Fraction(1), Fraction(asset.audio_sample_rate))))
+        _node(media, "ActualMediaFilePath", _premiere_media_path(asset.path))
+        _node(media, "FilePath", _premiere_media_path(asset.path))
         _node(media, "Title", asset.name)
         master, sources = builder.master(asset.name, media, usage[asset.id], duration)
         masters[("media", asset.id)] = (master, sources, asset.name)
         builder.ref(items, "Item", builder.item(asset.name, master), Index=str(len(items)))
+
+    if unlocated_media:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "media-path-not-located",
+            f"{len(unlocated_media)} media item(s) have no absolute path in the source project. "
+            "They are written by file name; relink them on the target computer (Premiere "
+            "Media Relink, or the converter with --media-folder): "
+            + ", ".join(repr(name) for name in unlocated_media[:10])
+            + ("..." if len(unlocated_media) > 10 else ""),
+        ))
 
     omitted: Counter[str] = Counter()
     omission_details: list[tuple[str, str, str]] = []

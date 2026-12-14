@@ -959,6 +959,9 @@ def _media_asset(
     path = media.findtext("FilePath") or media.findtext("ActualMediaFilePath")
     if path and path.strip().isdigit():
         path = None
+    if path and path.startswith("///"):
+        # Premiere's three-slash prefix for POSIX absolute paths; store the plain path.
+        path = path[2:]
     video_stream = graph.resolve(media.find("VideoStream"))
     frame_ticks = (
         None

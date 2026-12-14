@@ -179,9 +179,11 @@ class ResolveReaderTests(unittest.TestCase):
             self.assertIsNone(result.project.assets[0].path)
             self.assertEqual(result.project.sequences[0].tracks[0].clips[0].media_id, "media")
             self.assertTrue(any("requires relinking" in warning for warning in result.warnings))
-            blocked = write_premiere_project(result.project, folder / "before.prproj",
-                                            allow_lossy=True)
+            blocked = write_premiere_project(result.project, folder / "before.prproj")
             self.assertFalse(blocked.succeeded)
+            before = write_premiere_project(result.project, folder / "before.prproj",
+                                            allow_lossy=True)
+            self.assertIn("media-path-not-located", {issue.code for issue in before.issues})
             media = folder / "camera.mov"
             media.touch()
             relinked, _ = relink_missing_media(result.project, folder)
