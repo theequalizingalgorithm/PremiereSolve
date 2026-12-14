@@ -170,3 +170,29 @@ reference than the V8 project for generic structure, because it is not one of ou
 **Direction:** add the generic-structure group next, starting with `MasterClip` and
 `AudioComponentChain`, then `SecondaryContents` on every audio clip. Each addition is checked
 against this reference's class children, so the parity comparison becomes a regression test.
+
+## 9. Examples define scenarios, not a standard
+
+The Premiere files we have are examples of different scenarios. Matching one example
+exactly risks copying that file's choices into every output. Evidence from the three
+Premiere-written files (V8 GEORGE, V7 EVAN, native MTG):
+
+| Element | Evidence | Consequence |
+|---|---|---|
+| `VideoStream` version | V8 and V7 use 23; native MTG uses 22 | Depends on the Premiere build; keep 23, which the files validated in Premiere use |
+| `Media.IsProxy` | `true` on 149 native media records; absent in V8 and V7 | Scenario-dependent (proxy workflows); not written |
+| `Media.Infinite`, `IgnoreAudio` | `true` on some native media only | Per-media; not written |
+| `MasterClip.TimeDisplay`, `Media.TimeDisplay` | 110 and 103 in native MTG | Per-project display setting; not written |
+| `AudioStream.SampleType` | 6 and 11 in V8, 6 and 11 in V7, 7 and 11 in native MTG | Per-media; not written until the bit-depth mapping is confirmed |
+| `AudioClip.Gain` | 1 in V8 and V7; varies per clip in native MTG | Default 1 for unrouted clips; per-clip gain not decoded yet |
+| Keyframe and effect parameter elements (`ArbVideoComponentParam`, `AudioComponentParam.Keyframes`) | Only in native MTG | Scenario-dependent; written only when the source has keyframes |
+
+**Rule for the writer:** an element is written when the source project has the data for it,
+or when every validated example writes it. Values come from the source project. An element
+present in only some examples is treated as scenario-dependent, and each writer path that
+uses it should be checked against an example from that scenario.
+
+**Corrections made in this pass:** the `VideoStream` version was changed to 22 and then
+reverted to 23; the media flag defaults (`IsProxy`, `Infinite`, `IgnoreAudio`,
+`UseAlternateStart`, `TimeDisplay`) were added and then removed. Neither was supported by
+the examples as a standard.
