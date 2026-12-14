@@ -28,11 +28,16 @@ jobs:
         include:
           - os: macos-15
             artifact: PremiereSolve-macos-arm64.zip
+            dmg: PremiereSolve-macos-arm64.dmg
           - os: macos-15-intel
             artifact: PremiereSolve-macos-x64.zip
+            dmg: PremiereSolve-macos-x64.dmg
           - os: windows-latest
             artifact: PremiereSolve-windows-x64.zip
     runs-on: ${{ matrix.os }}
+    env:
+      # Signing and notarization run only when the Apple secrets are configured.
+      MACOS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -50,9 +55,45 @@ jobs:
         run: |
           test -n "$(find dist/PremiereSolve.app -name 'libzstd*.dylib' -print -quit)" \
             || { echo "libzstd was not bundled"; exit 1; }
+      - name: Import Developer ID certificate (macOS)
+        if: runner.os == 'macOS' && env.MACOS_SIGNING == 'true'
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERT_PASSWORD" \
+            -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/certificate.p12"
+      - name: Sign, notarize and package DMG (macOS)
+        if: runner.os == 'macOS'
+        env:
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [ "$MACOS_SIGNING" != "true" ]; then unset SIGN_IDENTITY; fi
+          scripts/package_macos.sh dist/PremiereSolve.app dist "dist/${{ matrix.dmg }}"
       - name: Archive macOS app
         if: runner.os == 'macOS'
         run: ditto -c -k --sequesterRsrc --keepParent dist/PremiereSolve.app ${{ matrix.artifact }}
+      - name: Upload macOS installer
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.dmg }}
+          path: dist/${{ matrix.dmg }}
+          if-no-files-found: error
+          retention-days: 14
       - name: Archive Windows app
         if: runner.os == 'Windows'
         shell: pwsh
