@@ -328,8 +328,14 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                 for item in entry:
                     if item.tag == "Sm2TiTransition":
                         continue
+                    generated_kind = None
                     if item.tag == "Sm2TiGenerator":
-                        generator = _read_generator(item, rate)
+                        generated_kind = ClipKind.GENERATOR
+                    elif item.tag == "Sm2TiVideoClip" and not item.findtext("MediaRef"):
+                        generated_kind = {"Adjustment Clip": ClipKind.ADJUSTMENT,
+                                          "Fusion Title": ClipKind.TITLE}.get(item.findtext("PrettyType"))
+                    if generated_kind is not None:
+                        generator = _read_generator(item, rate, generated_kind)
                         if generator is None:
                             warnings.append(SourceOmission(
                                 f"Timeline {name!r} {track_kind} track {index + 1}: "
@@ -612,15 +618,18 @@ def _read_multicam_angle(text: str | None) -> str:
     return name
 
 
-def _read_generator(item: ET.Element, rate: Fraction) -> Clip | None:
+def _read_generator(item: ET.Element, rate: Fraction, kind: ClipKind) -> Clip | None:
     """A generator (title, solid color or transition) is kept as an item for the report.
 
     Resolve stores the generator's text and style in Fusion compositions that the DRP
     does not carry in full, so its content is not mapped and it is written to the
     items report with its position and kind.
     """
-    start = _parse_frame_position(item.findtext("Start") or "0")
-    duration = _parse_frame_position(item.findtext("Duration"))
+    try:
+        start = _parse_frame_position(item.findtext("Start") or "0")
+        duration = _parse_frame_position(item.findtext("Duration"))
+    except ValueError:
+        return None
     if duration <= 0:
         return None
     return Clip(
@@ -628,7 +637,7 @@ def _read_generator(item: ET.Element, rate: Fraction) -> Clip | None:
         media_id=None,
         record_start=Time.at_rate(start, rate),
         record_end=Time.at_rate(start + duration, rate),
-        kind=ClipKind.GENERATOR,
+        kind=kind,
         raw_native_data=ET.tostring(item, encoding="utf-8"),
     )
 

@@ -38,6 +38,9 @@ class NativeReferenceTests(unittest.TestCase):
             source = read_resolve_project(BOOMERS).project
             edit = next(sequence for sequence in source.sequences if sequence.is_editorial)
             self.assertEqual((edit.frame_rate, len(edit.tracks)), (Fraction(24000, 1001), 30))
+            kinds = [clip.kind for track in edit.tracks for clip in track.clips]
+            self.assertEqual(kinds.count(ClipKind.ADJUSTMENT), 76)
+            self.assertEqual(kinds.count(ClipKind.TITLE), 1)
             selected = select_editorial_sequence(source, edit.id)
             for expected, report in ((source, summary["project"]),
                                      (selected, summary["timelines"][0]["report"])):
@@ -67,7 +70,8 @@ class NativeReferenceTests(unittest.TestCase):
             self.assertEqual(before.record_origin.seconds, after.zero_point.seconds)
             for track, written in zip(before.tracks, after.tracks, strict=True):
                 self.assertEqual((track.kind, track.index), (written.kind, written.index))
-                clips = (clip for clip in track.clips if clip.kind != ClipKind.GENERATOR)
+                omitted = {ClipKind.GENERATOR, ClipKind.ADJUSTMENT, ClipKind.TITLE}
+                clips = (clip for clip in track.clips if clip.kind not in omitted)
                 for cut, item in zip(clips, written.clips, strict=True):
                     self.assertEqual(cut.kind, item.kind)
                     self.assertEqual(original[cut.media_id or cut.nested_sequence_id],

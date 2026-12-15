@@ -813,7 +813,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         )
         report.issues.append(ConversionIssue(
             IssueSeverity.UNSUPPORTED, "clip-kind-not-exported",
-            f"{count} {kind} clips were not written.{explanation}",
+            f"{count} {kind} {'clip was' if count == 1 else 'clips were'} not written.{explanation}",
         ))
     for reason, description, location in omission_details:
         report.issues.append(ConversionIssue(

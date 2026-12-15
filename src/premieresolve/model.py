@@ -12,6 +12,7 @@ class ClipKind(StrEnum):
     NESTED_SEQUENCE = "nested_sequence"
     MULTICAM = "multicam"
     ADJUSTMENT = "adjustment"
+    TITLE = "title"
     GENERATOR = "generator"
 
 
