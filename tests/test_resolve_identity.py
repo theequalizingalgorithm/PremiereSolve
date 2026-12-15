@@ -42,7 +42,7 @@ class ResolveIdentityTests(unittest.TestCase):
             clip = result.project.sequences[0].tracks[0].clips[0]
             self.assertEqual(clip.source_in.seconds, Fraction(5))
             self.assertEqual(clip.source_out.seconds, Fraction(7))
-            self.assertTrue(any("compact 1x time maps" in w for w in result.warnings))
+            self.assertFalse(any("cannot be decoded safely" in w for w in result.warnings))
             output = Path(directory.name) / "cut.xml"
             report = write_fcp7_xml(result.project, output, allow_lossy=True)
             self.assertTrue(report.succeeded)

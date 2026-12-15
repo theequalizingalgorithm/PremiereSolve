@@ -9,6 +9,7 @@ from pathlib import Path
 import zipfile
 import xml.etree.ElementTree as ET
 
+from premieresolve.converters.report import SourceOmission
 from premieresolve.detect import detect_format
 from premieresolve.formats import ProjectFormat, UnsupportedFormatError
 from premieresolve.model import (
@@ -39,11 +40,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
     kind = detect_format(source)
     if kind not in {ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE}:
         raise UnsupportedFormatError("Input is not a Resolve project or timeline")
-    warnings = [
-        "Resolve native format support is experimental; source trims, retiming, "
-        "effects, transitions, multicams, sync, and audio routing are not fully decoded.",
-        "Resolve timeline timecode labels are not decoded.",
-    ]
+    warnings = ["Resolve timeline timecode labels are not decoded."]
     documents: list[ET.Element] = []
     project_xml: bytes | None = None
     with zipfile.ZipFile(source) as archive:
@@ -188,7 +185,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                 break
     if pool_audio_paths:
         warnings.append(
-            f"{pool_audio_paths} audio-pool paths were interpreted experimentally; "
+            f"Recovered {pool_audio_paths} audio-pool paths; "
             "verify media identity and relinking."
         )
     for source_id, record in source_records.items():
@@ -268,12 +265,12 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                 "could not be associated with media-pool items."
             )
         warnings.append(
-            "Resolve custom audio references and native sample offsets are experimental; "
+            "Resolve custom audio references contain recording offsets; "
             "channel routing and synchronization are not verified."
         )
     sequences: list[Sequence] = []
     if clip_markers_present:
-        warnings.append("Resolve clip markers are not decoded.")
+        warnings.append(SourceOmission("Resolve clip markers are not decoded."))
     for sequence_id, record in sequence_records.items():
         if sequence_id not in track_records:
             warnings.append(f"Timeline {sequence_id}: no matching timeline tracks found.")
@@ -286,11 +283,6 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             warnings.append(
                 f"Timeline {name!r}: position origin is unknown; exported positions "
                 "may contain a large leading gap."
-            )
-        else:
-            warnings.append(
-                f"Timeline {name!r}: position origin was interpreted experimentally "
-                "from sequence media extents; verify timeline and marker alignment."
             )
         markers = ()
         blobs = marker_blobs.pop(sequence_id, [])
@@ -320,31 +312,39 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
         for track in track_records[sequence_id]:
             track_type = track.findtext("Type")
             if track_type not in {"0", "1"}:
-                warnings.append(f"Timeline {name!r}: unsupported track type {track_type!r}.")
+                warnings.append(SourceOmission(f"Timeline {name!r}: unsupported track type {track_type!r}."))
                 continue
             track_kind = "video" if track_type == "0" else "audio"
             index = track_counts[track_kind]
             track_counts[track_kind] += 1
             lanes: dict[int, list[Clip]] = {}
+            transitions = track.findall("Items/Element/Sm2TiTransition")
+            if transitions:
+                warnings.append(SourceOmission(
+                    f"Timeline {name!r} {track_kind} track {index + 1}: "
+                    f"{len(transitions)} transition(s) omitted."
+                ))
             for entry in track.findall("Items/Element"):
                 for item in entry:
+                    if item.tag == "Sm2TiTransition":
+                        continue
                     if item.tag == "Sm2TiGenerator":
                         generator = _read_generator(item, rate)
                         if generator is None:
-                            warnings.append(
+                            warnings.append(SourceOmission(
                                 f"Timeline {name!r} {track_kind} track {index + 1}: "
                                 "generator item has no valid timing; omitted."
-                            )
+                            ))
                             continue
                         if origin is not None:
                             generator = _shift_to_origin(generator, origin, rate, name, warnings)
                         lanes.setdefault(0, []).append(generator)
                         continue
                     if item.tag not in {"Sm2TiVideoClip", "Sm2TiAudioClip"}:
-                        warnings.append(
+                        warnings.append(SourceOmission(
                             f"Timeline {name!r} {track_kind} track {index + 1}: "
                             f"unsupported item {item.tag}."
-                        )
+                        ))
                         continue
                     clip = _read_clip(
                         item, rate, assets, warnings, name, nested_sequences, source_names,
@@ -506,6 +506,8 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             raw_native_data=ET.tostring(multicam_records[source_id], encoding="utf-8"),
             sequence_id=sequence_id if sequence_id in sequence_ids else None,
         ))
+    if folder_records and multicams:
+        warnings.append(SourceOmission("Multicam folder membership is not represented."))
     bins = _read_bins(folder_records, source_records, sequences, sequence_records,
                       sequence_folders, warnings)
     return ResolveReadResult(
@@ -562,11 +564,6 @@ def _read_bins(
             sequence_ids[folder].append(sequence.id)
         elif folder:
             warnings.append(f"Timeline {sequence.name!r} references an unknown Resolve folder.")
-    if folders:
-        warnings.append(
-            "Resolve media-pool folder membership is experimental; "
-            "multicam folder membership is not represented."
-        )
     children: dict[str, list[str]] = {folder: [] for folder in folders}
     for folder, parent in parents.items():
         if parent is not None:
@@ -738,23 +735,25 @@ def _read_clip(
     media_path = item.findtext("MediaFilePath") or (existing.path if existing else "") or ""
     start_text = item.findtext("Start")
     if start_text is None or not start_text.strip():
-        warnings.append(
+        warnings.append(SourceOmission(
             f"Timeline {sequence_name!r}: skipped clip "
             f"{item.findtext('Name') or clip_id!r} with a missing start position."
-        )
+        ))
         return None
     duration_text = item.findtext("Duration")
     try:
         start = _parse_frame_position(start_text)
         duration = _parse_frame_position(duration_text)
     except ValueError as exc:
-        warnings.append(
+        warnings.append(SourceOmission(
             f"Timeline {sequence_name!r}: skipped clip "
             f"{item.findtext('Name') or clip_id!r} with invalid start or duration: {exc}."
-        )
+        ))
         return None
     if not clip_id or not media_id or duration <= 0:
-        warnings.append(f"Timeline {sequence_name!r}: skipped a clip with incomplete source or timing.")
+        warnings.append(SourceOmission(
+            f"Timeline {sequence_name!r}: skipped a clip with incomplete source or timing at frame {start}."
+        ))
         return None
     trim_value = item.findtext("In")
     if media_id in multicam_sequences:
@@ -807,11 +806,6 @@ def _read_clip(
                 f"Timeline {sequence_name!r}: compound clip {item.findtext('Name') or clip_id!r} "
                 "is identified as a nested sequence, but its source trim is not decoded."
             )
-        else:
-            warnings.append(
-                f"Timeline {sequence_name!r}: compound clip {item.findtext('Name') or clip_id!r} "
-                "source trim was interpreted from its one-to-one time map; verify it in the destination."
-            )
         return Clip(
             id=clip_id,
             media_id=None,
@@ -823,10 +817,10 @@ def _read_clip(
             kind=ClipKind.NESTED_SEQUENCE,
         )
     if not media_path and existing is None:
-        warnings.append(
+        warnings.append(SourceOmission(
             f"Timeline {sequence_name!r}: skipped clip {item.findtext('Name') or clip_id!r} "
             "with an unsupported source or missing media path."
-        )
+        ))
         return None
     if not media_path:
         warnings.append(
@@ -865,15 +859,10 @@ def _read_clip(
             start_time=existing.start_time or asset.start_time,
         )
     source_range = _identity_source_range(item, rate, duration)
-    if source_range is not None:
-        warnings.append(
-            f"Timeline {sequence_name!r}: some source trims were interpreted from "
-            "compact 1x time maps; verify them in the destination editor."
-        )
-    elif trim_value and trim_value.strip() not in {"", "0"}:
+    if source_range is None and trim_value and trim_value.strip() not in {"", "0"}:
         warnings.append(
             f"Timeline {sequence_name!r}, clip {item.findtext('Name') or clip_id!r}: "
-            f"source In={trim_value!r} cannot be decoded safely; XML export "
+            f"source In={trim_value!r} cannot be decoded safely; export "
             "will infer a zero source in-point."
         )
     return Clip(

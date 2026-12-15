@@ -119,7 +119,7 @@ class ResolveReaderTests(unittest.TestCase):
         self.assertEqual(child.asset_ids, ("media",))
         self.assertEqual(child.sequence_ids, ("sequence",))
         self.assertTrue(validate_project(result.project).is_valid)
-        self.assertTrue(any("folder membership is experimental" in w for w in result.warnings))
+        self.assertFalse(any("folder membership" in w for w in result.warnings))
 
     def test_invalid_folder_parents_are_reported_and_do_not_create_cycles(self) -> None:
         from premieresolve.readers.resolve import _read_bins
@@ -246,7 +246,7 @@ class ResolveReaderTests(unittest.TestCase):
             sequence = result.project.sequences[0]
             self.assertEqual(sequence.record_origin.frames, 86400)
             self.assertEqual(sequence.tracks[0].clips[0].record_start.frames, 25)
-            self.assertTrue(any("position origin was interpreted experimentally" in w for w in result.warnings))
+            self.assertFalse(any("position origin" in w for w in result.warnings))
             output = Path(directory) / "cut.xml"
             report = write_fcp7_xml(result.project, output, allow_lossy=True)
             self.assertTrue(report.succeeded)

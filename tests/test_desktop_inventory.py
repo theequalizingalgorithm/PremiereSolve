@@ -134,14 +134,16 @@ class DesktopSummaryTests(unittest.TestCase):
             "project": {"succeeded": True, "issues": [
                 {"severity": "unsupported", "code": "source-data-not-decoded", "message": "titles"},
                 {"severity": "loss", "code": "media-path-not-located", "message": "relink"},
+                {"severity": "unsupported", "code": "omitted-clip-detail", "message": "clip UUID"},
             ]},
             "timelines": [{"sequence_name": "Edit", "path": "/out/source/Timelines/Edit.prproj",
                            "report": {"succeeded": True}}],
         }
         text = "\n".join(line for _, line in _summary_lines(summary))
         self.assertIn("/out/source/Timelines/Edit.prproj", text)
-        self.assertIn("UNSUPPORTED source-data-not-decoded: titles", text)
-        self.assertIn("LOSS        media-path-not-located: relink", text)
+        self.assertIn("Missing or changed\ntitles\nrelink", text)
+        self.assertNotIn("clip UUID", text)
+        self.assertIn("source.report.json", text)
 
 
 class DesktopWindowTests(unittest.TestCase):

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from premieresolve.model import Clip, ClipKind, MediaAsset, Project, Sequence, Time, Track
+from premieresolve.model import Clip, ClipKind, MediaAsset, Project, ProjectBin, Sequence, Time, Track
 from premieresolve.readers.premiere import read_premiere_project
 from premieresolve.writers.premiere import write_premiere_project
 
@@ -15,6 +15,8 @@ class PremiereWriterTests(unittest.TestCase):
         rate = Fraction(25)
         project = Project(
             "p", "project",
+            bins=(ProjectBin("child", "Footage", parent_id="parent", asset_ids=("a",)),
+                  ProjectBin("parent", "Master", sequence_ids=("s",), bin_ids=("child",))),
             assets=(MediaAsset("a", "Camera A", "/shared/Camera A/clip.mov",
                                video_frame_rate=rate, width=1920, height=1080),),
             sequences=(Sequence(
@@ -38,7 +40,7 @@ class PremiereWriterTests(unittest.TestCase):
             self.assertFalse(path.exists())
             report = write_premiere_project(project, path, allow_lossy=True)
             self.assertTrue(report.succeeded)
-            self.assertIn("experimental-premiere-writer", {issue.code for issue in report.issues})
+            self.assertFalse(report.has_losses, report.issues)
             with gzip.open(path, "rb") as stream:
                 root = ET.parse(stream).getroot()
             ids = {e.get("ObjectID") for e in root if e.get("ObjectID")}
@@ -63,6 +65,10 @@ class PremiereWriterTests(unittest.TestCase):
                     self.assertIn(element.get("ObjectURef"), uids)
             parsed = read_premiere_project(path).project
         self.assertEqual(len(parsed.sequences), 1)
+        folders = {folder.name: folder for folder in parsed.bins}
+        self.assertEqual(folders["Footage"].parent_id, folders["Master"].id)
+        self.assertEqual(folders["Footage"].asset_ids, (parsed.assets[0].id,))
+        self.assertEqual(folders["Master"].sequence_ids, (parsed.sequences[0].id,))
         self.assertEqual(parsed.sequences[0].zero_point.seconds, 3600)
         self.assertEqual(len(parsed.assets), 1)
         self.assertEqual(parsed.assets[0].path, "/shared/Camera A/clip.mov")

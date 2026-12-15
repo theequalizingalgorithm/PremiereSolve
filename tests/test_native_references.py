@@ -45,6 +45,15 @@ class NativeReferenceTests(unittest.TestCase):
                 self.assertTrue(report["has_losses"])
                 self.assertIn("clip-kind-not-exported", {issue["code"] for issue in report["issues"]})
                 actual = read_premiere_project(report["output_path"]).project
+                self.assertCountEqual([folder.name for folder in expected.bins],
+                                      [folder.name for folder in actual.bins if folder.parent_id])
+                def sequence_bins(project):
+                    names = {sequence.id: sequence.name for sequence in project.sequences}
+                    return [(folder.name, names[identifier]) for folder in project.bins
+                            for identifier in folder.sequence_ids]
+                self.assertCountEqual(sequence_bins(expected), sequence_bins(actual))
+                self.assertTrue(any(issue["code"] == "source-omission" and "transition" in issue["message"]
+                                    for issue in report["issues"]))
                 self._compare_boomers_sequences(expected, actual)
 
     def _compare_boomers_sequences(self, expected, actual):

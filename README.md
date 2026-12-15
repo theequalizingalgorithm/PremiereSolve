@@ -6,9 +6,8 @@ DRP, and DRT; the planned compatibility range is Premiere Pro 26/2027 and
 DaVinci Resolve 20/21.
 
 **This is an early development foundation, not a native bidirectional converter.**
-It includes partial PRPROJ and experimental Resolve readers, a loss-gated
-FCP7 XML interchange export, and an experimental PRPROJ structural writer.
-The PRPROJ draft **may not open in Premiere** and can omit multicams, audio,
+It reads PRPROJ and Resolve projects and exports FCP7 XML or native PRPROJ.
+The PRPROJ output **may not open in Premiere** and can omit multicams, audio,
 edits, timing and other features. It must not be used for production handoffs.
 DRP and DRT writing is not implemented. Native output will only be called
 supported after validation in the destination application.
@@ -66,8 +65,9 @@ for measured differences from the V7/V8 projects and a Premiere acceptance check
   multicam mix. Missing coverage is reported. The current writer has not been
   verified in Premiere. Disabled track state is not preserved and is reported.
   Relink media with missing or relative paths before playback.
-  Unused media-pool items and bin hierarchy are not written; the report flags
-  these omissions and identifies up to 20 clips with inferred source ranges.
+  PRPROJ export recreates source bins, including empty folders, and places
+  exported media and sequences in their decoded bins. Unused media-pool items
+  are omitted. The report identifies up to 20 clips with inferred source ranges.
 - Experimentally read the observed Resolve timeline-marker blob format,
   including names, notes, colors and durations. Marker positions are relative
   to the timeline start; alignment with clips must be verified even when a
@@ -140,9 +140,10 @@ python -m unittest discover -s tests -v
 ## Desktop alpha
 
 The Tk desktop alpha accepts dropped `.prproj`, `.drp`, and `.drt` files and
-automatically selects FCP7 XML for Premiere input or an **experimental, unvalidated**
-PRPROJ for Resolve input. Desktop exports allow lossy mappings; review the JSON
-report. For DRP input the desktop exports all readable sequences together and
+automatically selects FCP7 XML for Premiere input or PRPROJ for Resolve input.
+“Written” confirms file creation, not playback in Premiere. The desktop separates
+missing or changed content from review notes. The JSON report retains individual
+clip diagnostics and tick rounding. For DRP input the desktop exports all readable sequences together and
 also creates a separate project for each editorial timeline and reports
 each output separately. Existing files are never overwritten. Individual
 sequence selection is also available through the CLI. Conversion reports can be

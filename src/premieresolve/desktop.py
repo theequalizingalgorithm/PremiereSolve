@@ -519,20 +519,25 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
     """Plain-language export summary: what was written and each item to review."""
     project = summary["project"]
     lines: list[tuple[str, str]] = []
-    lines.append(("heading", "Written"))
+    lines.append(("heading", "Written" if project.get("succeeded") else "Project export failed"))
     lines.append(("muted", summary["folder"]))
     for timeline in summary.get("timelines", []):
         report = timeline.get("report", {})
-        state = "ok" if report.get("succeeded") else "failed"
+        state = "written" if report.get("succeeded") else "failed"
         lines.append(("muted", f"  {timeline['sequence_name']}: {state}  ({timeline['path']})"))
-    lines.append(("heading", "Items to review"))
     issues = project.get("issues", [])
     if not issues:
         lines.append(("muted", "No discrepancies were reported."))
-    for issue in issues:
-        severity = issue.get("severity", "")
-        tag = "error" if severity == "error" else "unsupported" if severity == "unsupported" else "loss"
-        lines.append((tag, f"{severity.upper():<11} {issue.get('code', '')}: {issue.get('message', '')}"))
+    details = {"omitted-clip-detail", "time-quantized", "sequence-marker-color-not-mapped",
+               "sequence-marker-custom-data-not-mapped"}
+    for heading, levels in (("Errors", ("error",)), ("Missing or changed", ("loss", "unsupported")),
+                            ("Review", ("warning",))):
+        messages = [issue["message"] for issue in issues
+                    if issue.get("severity") in levels and issue.get("code") not in details]
+        if messages:
+            lines.append(("heading", heading))
+            tag = "muted" if levels == ("warning",) else levels[0]
+            lines.extend((tag, message) for message in messages)
     lines.append(("muted", f"Full report: {summary.get('report_path', '')}"))
     return lines
 

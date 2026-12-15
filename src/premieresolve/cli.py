@@ -29,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
         "list-sequences", help="List editorial sequences and IDs for individual export"
     )
     sequences.add_argument("input")
-    convert = commands.add_parser("convert", help="Export interchange XML or experimental PRPROJ")
+    convert = commands.add_parser("convert", help="Export interchange XML or Premiere PRPROJ")
     convert.add_argument("input")
     convert.add_argument("--to", required=True, choices=("fcp7-xml", "prproj"))
     convert.add_argument("--output")
@@ -100,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.to == "prproj" and project_format not in {
                 ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE
             }:
-                raise ValueError("Experimental PRPROJ export only accepts Resolve DRP/DRT inputs")
+                raise ValueError("PRPROJ export only accepts Resolve DRP/DRT inputs")
             if args.sequence_id:
                 project = select_editorial_sequence(project, args.sequence_id)
             if args.media_folder:

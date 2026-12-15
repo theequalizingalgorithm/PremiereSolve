@@ -932,11 +932,13 @@ def _project_item_source(
         if core is None:
             continue
         sequence_ref = core.find("Source/SequenceSource/Sequence")
+        source = graph.resolve(core.find("Source")) if sequence_ref is None else None
+        if sequence_ref is None and source is not None:
+            sequence_ref = source.find("SequenceSource/Sequence")
         if sequence_ref is not None:
             target = graph.resolve(sequence_ref)
             if target is not None:
                 return target.get("ObjectUID"), None
-        source = graph.resolve(core.find("Source"))
         media = None if source is None else graph.resolve(source.find("MediaSource/Media"))
         if media is not None:
             return None, media

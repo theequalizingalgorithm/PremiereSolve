@@ -1,8 +1,4 @@
-"""Experimental, loss-gated Premiere project serialization.
-
-The generated object graph has not yet been accepted by Premiere. It is an
-independent structural draft, not a template-based or production-ready writer.
-"""
+"""Loss-gated Premiere project serialization."""
 from __future__ import annotations
 
 from collections import Counter
@@ -15,7 +11,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import uuid
 import xml.etree.ElementTree as ET
 
-from premieresolve.converters.report import ConversionIssue, ConversionReport, IssueSeverity
+from premieresolve.converters.report import ConversionIssue, ConversionReport, IssueSeverity, SourceOmission
 from premieresolve.model import Clip, ClipKind, Marker, MediaAsset, Project, Sequence, Time
 from premieresolve.readers.premiere import TICKS_PER_SECOND
 from premieresolve.versions import select_writer_profile
@@ -26,6 +22,7 @@ from premieresolve.writers.premiere_settings import PROJECT_SETTINGS_OBJECTS, PR
 _CLASSES = {
     "Project": ("62ad66dd-0dcd-42da-a660-6d8fbde94876", "45", False),
     "RootProjectItem": ("1c307a89-9318-47d7-a583-bf2553736543", "1", True),
+    "BinProjectItem": ("dbfd6653-24da-480e-a35e-ba45e9504e4b", "1", True),
     "ClipProjectItem": ("cb4e0ed7-aca1-4171-8525-e3658dec06dd", "1", True),
     "Sequence": ("6a15d903-8739-11d5-af2d-9b7855ad8974", "12", True),
     "VideoTrackGroup": ("9e9abf7a-0918-49c2-91ae-991b5dde77bb", "13", False),
@@ -384,7 +381,7 @@ def write_premiere_project(
     source_warnings: tuple[str, ...] = (),
     allow_lossy: bool = False,
 ) -> ConversionReport:
-    """Write an unvalidated PRPROJ structural draft; requires explicit opt-in."""
+    """Write a Premiere project after explicit consent to lossy mappings."""
     destination = Path(output_path)
     report = ConversionReport(project.native_format or "shared-model", "prproj")
     profile, exact = select_writer_profile()
@@ -395,13 +392,14 @@ def write_premiere_project(
             f"No writer profile is validated for the target Premiere version; {profile.name} "
             "(validated by the V8 and V7 examples) was used instead.",
         ))
-    report.issues.append(ConversionIssue(
-        IssueSeverity.UNSUPPORTED, "experimental-premiere-writer",
-        "This native project is a structural draft. It has not been opened in Premiere "
-        "and may fail to open or omit required native settings.",
-    ))
+    if not allow_lossy:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.ERROR, "lossy-export-consent-required",
+            "Premiere export requires permission to omit unsupported Resolve features.",
+        ))
     report.issues.extend(
-        ConversionIssue(IssueSeverity.UNSUPPORTED, "source-data-not-decoded", warning)
+        ConversionIssue(IssueSeverity.LOSS, "source-omission", str(warning))
+        if isinstance(warning, SourceOmission) else ConversionIssue(IssueSeverity.WARNING, "source-review", warning)
         for warning in source_warnings
     )
     if any(asset.audio_source_references for asset in project.assets):
@@ -495,6 +493,37 @@ def _expand_multicam_audio(project: Project, report: ConversionReport) -> Projec
     ))
 
 
+def _bin_destinations(builder: _Builder, project: Project, root_items: ET.Element):
+    containers = {None: root_items}
+    parents = {folder.id: folder.parent_id for folder in project.bins}
+    records = {}
+    destinations = {}
+    for folder in project.bins:
+        for child in folder.bin_ids:
+            if parents[child] not in (None, folder.id):
+                raise ValueError("Conflicting parents for project bin")
+            parents[child] = folder.id
+        record = builder.object("BinProjectItem")
+        records[folder.id] = record
+        _node(_versioned(record, "ProjectItem"), "Name", folder.name)
+        container = _versioned(_versioned(record, "ProjectItemContainer"), "Items")
+        containers[folder.id] = container
+        for kind, members in (("asset", folder.asset_ids), ("sequence", folder.sequence_ids)):
+            for member in members:
+                destinations.setdefault((kind, member), []).append(container)
+    for identifier, parent in parents.items():
+        seen = {identifier}
+        ancestor = parent
+        while ancestor is not None:
+            if ancestor in seen:
+                raise ValueError("Cyclic project bin hierarchy")
+            seen.add(ancestor)
+            ancestor = parents[ancestor]
+        container = containers[parent]
+        builder.ref(container, "Item", records[identifier], Index=str(len(container)))
+    return destinations
+
+
 def _build_project(project: Project, destination: Path, report: ConversionReport) -> None:
     project = _expand_multicam_audio(project, report)
     builder = _Builder()
@@ -506,6 +535,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
     _add_project_settings(builder, project_object)
     _node(_versioned(root_bin, "ProjectItem"), "Name", project.name)
     items = _versioned(_versioned(root_bin, "ProjectItemContainer"), "Items")
+    destinations = _bin_destinations(builder, project, items)
 
     sequences: dict[str, ET.Element] = {}
     masters: dict[tuple[str, str], tuple[ET.Element, dict[str, ET.Element], str]] = {}
@@ -531,7 +561,8 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             sequence.name, sequences[sequence.id], {"Video", "Audio"}, duration, 2, sequence.frame_rate,
         )
         masters[("sequence", sequence.id)] = (master, sources, sequence.name)
-        builder.ref(items, "Item", builder.item(sequence.name, master), Index=str(len(items)))
+        for container in destinations.get(("sequence", sequence.id), [items]):
+            builder.ref(container, "Item", builder.item(sequence.name, master), Index=str(len(container)))
 
     usage: dict[str, set[str]] = {}
     durations: dict[str, int] = {}
@@ -553,12 +584,6 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             f"{len(unused_assets)} media-pool items without direct timeline usage were not "
             "written; these can include associated microphone sources. Use the media inventory "
             "to review retained identities and paths.",
-        ))
-    if project.bins:
-        report.issues.append(ConversionIssue(
-            IssueSeverity.LOSS, "project-bin-hierarchy-not-exported",
-            f"{len(project.bins)} source bins were not recreated; written media and "
-            "sequences are placed in the root bin.",
         ))
     unlocated_media: list[str] = []
     for asset in project.assets:
@@ -615,7 +640,8 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             asset.audio_channel_count, asset.video_frame_rate, audio_duration,
         )
         masters[("media", asset.id)] = (master, sources, asset.name)
-        builder.ref(items, "Item", builder.item(asset.name, master), Index=str(len(items)))
+        for container in destinations.get(("asset", asset.id), [items]):
+            builder.ref(container, "Item", builder.item(asset.name, master), Index=str(len(container)))
 
     _node(project_object, "NextID", builder.next_node_id)
     if unlocated_media:
@@ -717,9 +743,8 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                         inferred += 1
                         if len(inferred_details) < 20:
                             inferred_details.append((
-                                f"Sequence {sequence.name!r}, track {track.id!r}, clip "
-                                f"{clip.id!r}, timeline seconds {clip.record_start.seconds} "
-                                f"to {clip.record_end.seconds}.",
+                                f"{sequence.name!r}, {kind} track {track.index + 1}: check the trim "
+                                f"of {name!r} at {float(clip.record_start.seconds):.3f} seconds.",
                                 f"{sequence.id}/{track.id}/{clip.id}",
                             ))
                     elif clip.source_out.seconds - clip.source_in.seconds != clip.record_end.seconds - clip.record_start.seconds:
@@ -744,7 +769,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
     if inferred:
         report.issues.append(ConversionIssue(
             IssueSeverity.LOSS, "source-range-inferred",
-            f"{inferred} clips have inferred source ranges and may select the wrong footage.",
+            f"Inferred source ranges for {inferred} clip(s). Check the selected footage.",
         ))
         for description, location in inferred_details:
             report.issues.append(ConversionIssue(
@@ -771,9 +796,8 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         ))
     if multicam_written:
         report.issues.append(ConversionIssue(
-            IssueSeverity.UNSUPPORTED, "multicam-video-experimental",
-            f"{multicam_written} multicam video clips use experimental selected-track mapping; "
-            "Premiere playback, audio and synchronization are not verified.",
+            IssueSeverity.WARNING, "multicam-video-review",
+            f"Check angle selection and audio sync for {multicam_written} multicam video cuts.",
         ))
     if multicam_gaps:
         report.issues.append(ConversionIssue(
@@ -803,7 +827,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         ))
     if builder.quantized:
         report.issues.append(ConversionIssue(
-            IssueSeverity.LOSS, "time-quantized",
+            IssueSeverity.WARNING, "time-quantized",
             f"{builder.quantized} time values were rounded to Premiere ticks.",
         ))
     marker_count = sum(len(sequence.markers) for sequence in project.sequences)
@@ -839,15 +863,10 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             IssueSeverity.LOSS, "non-sequence-markers-not-mapped",
             f"{len(project.markers)} project and {clip_markers} clip markers were not written.",
         ))
-    if any(sequence.markers for sequence in project.sequences):
-        report.issues.append(ConversionIssue(
-            IssueSeverity.UNSUPPORTED, "native-sequence-markers-experimental",
-            "Sequence marker objects are experimental and have not been verified in Premiere.",
-        ))
     report.issues.append(ConversionIssue(
-        IssueSeverity.UNSUPPORTED, "native-settings-and-routing-not-mapped",
-        "Project settings, media metadata, audio routing, effects, transitions, "
-        "markers and synchronization are not fully written.",
+        IssueSeverity.WARNING, "premiere-review",
+        "Open the project in Premiere to verify playback, settings, effects and audio routing. "
+        "Writing the file does not verify Premiere compatibility.",
     ))
     payload = ET.tostring(builder.root, encoding="utf-8", xml_declaration=True)
     destination.parent.mkdir(parents=True, exist_ok=True)

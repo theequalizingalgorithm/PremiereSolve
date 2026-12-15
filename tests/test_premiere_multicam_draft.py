@@ -96,7 +96,7 @@ class PremiereMulticamDraftTests(unittest.TestCase):
         multicam = [clip for clip in clips if clip is not None and clip.findtext("IsMulticam") == "true"]
         self.assertEqual(len(multicam), 1)
         self.assertEqual(multicam[0].findtext("SelectedTrackIndex"), "0")
-        self.assertIn("multicam-video-experimental", {issue.code for issue in report.issues})
+        self.assertIn("multicam-video-review", {issue.code for issue in report.issues})
 
     def test_missing_trim_or_ambiguous_angle_is_omitted_and_reported(self) -> None:
         for project in (_project(trim=False), _project(ambiguous=True)):
@@ -195,7 +195,7 @@ class PremiereMulticamDraftTests(unittest.TestCase):
         self.assertTrue(report.succeeded, report.issues)
         codes = {issue.code for issue in report.issues}
         self.assertIn("media-pool-items-not-exported", codes)
-        self.assertIn("project-bin-hierarchy-not-exported", codes)
+        self.assertNotIn("project-bin-hierarchy-not-exported", codes)
         detail = next(issue for issue in report.issues if issue.code == "source-range-inferred-detail")
         self.assertEqual(detail.location, "source/v/camera")
 

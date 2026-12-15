@@ -2,6 +2,10 @@ from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 
 
+class SourceOmission(str):
+    """A reader diagnostic for content omitted before serialization."""
+
+
 class IssueSeverity(StrEnum):
     WARNING = "warning"
     LOSS = "loss"
