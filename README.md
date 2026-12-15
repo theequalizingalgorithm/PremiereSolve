@@ -13,6 +13,9 @@ edits, timing and other features. It must not be used for production handoffs.
 DRP and DRT writing is not implemented. Native output will only be called
 supported after validation in the destination application.
 
+See the [Resolve → Premiere conversion audit](docs/resolve_to_premiere_audit.md)
+for measured differences from the V7/V8 projects and a Premiere acceptance checklist.
+
 ## Current development slice
 
 - Detect Premiere gzip/XML projects and Resolve ZIP-based project/timeline
@@ -47,8 +50,8 @@ supported after validation in the destination application.
   compact 1x time-map cases have experimental source trims. Explicit timeline
   origins are interpreted experimentally where possible; otherwise positions
   remain unnormalized and may contain large leading gaps. Other source trims,
-  timeline start timecode, retiming, effects, audio routing and synchronization
-  are not decoded. Ordinary compound clips are written as experimental
+  timeline timecode labels, retiming, effects, audio routing and synchronization
+  are not fully decoded. Ordinary compound clips are written as experimental
   nested XML sequences, but source trims and editor acceptance are unverified.
   Unknown content is reported and XML export requires explicit lossy opt-in. DRT files without
   readable sequence metadata are rejected.
@@ -58,10 +61,11 @@ supported after validation in the destination application.
   source; this mapping remains experimental. Audio routing and source trims
   are not validated. The experimental PRPROJ writer only attempts multicam video when
   an explicit angle-to-media mapping and source
-  trims are known; otherwise it omits and reports the clip. Multicam audio
-  is not mapped, source-track gaps are reported, and no multicam output has
-  been verified in Premiere. Disabled track state is not preserved and is
-  reported. Used media with relative paths must be relinked before native export.
+  trims are known; otherwise it omits and reports the clip. Explicit single-lane
+  multicam audio selections can become independent recording edits, not a live
+  multicam mix. Missing coverage is reported. The current writer has not been
+  verified in Premiere. Disabled track state is not preserved and is reported.
+  Relink media with missing or relative paths before playback.
   Unused media-pool items and bin hierarchy are not written; the report flags
   these omissions and identifies up to 20 clips with inferred source ranges.
 - Experimentally read the observed Resolve timeline-marker blob format,
@@ -81,8 +85,8 @@ supported after validation in the destination application.
   usage have not been decoded. Name-based matches are candidates, not proven
   identity or synchronization. Compressed path metadata requires a locally
   available Zstandard library. Some custom camera-audio references and native sample
-  offsets are retained experimentally in the media inventory, but their timing
-  and routing are not interpreted or exported.
+  offsets are decoded and used for routed edits. Reusable source sync relationships
+  and exact mix behavior are not reproduced.
 
 ## Run the inspector
 
@@ -136,16 +140,15 @@ python -m unittest discover -s tests -v
 ## Desktop alpha
 
 The Tk desktop alpha accepts dropped `.prproj`, `.drp`, and `.drt` files and
-offers FCP7 XML or an **experimental, unvalidated** Resolve-to-PRPROJ draft.
-Check the lossy-mapping option to create an experimental PRPROJ; the report
-lists known omissions. The desktop exports all readable sequences; optionally,
-it also creates a separate project for each editorial timeline and reports
+automatically selects FCP7 XML for Premiere input or an **experimental, unvalidated**
+PRPROJ for Resolve input. Desktop exports allow lossy mappings; review the JSON
+report. For DRP input the desktop exports all readable sequences together and
+also creates a separate project for each editorial timeline and reports
 each output separately. Existing files are never overwritten. Individual
 sequence selection is also available through the CLI. Conversion reports can be
 saved locally and may contain filenames and media paths. The Media inventory
 button lists source identities, paths, names and timeline usage for a handoff;
-its report contains private project data. The Inspect button
-provides a structural inventory, not a fidelity guarantee. Install on a
+its report contains private project data. Install on a
 Python-enabled Mac from a source checkout with:
 
 ```sh

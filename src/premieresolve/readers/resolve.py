@@ -269,7 +269,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             )
         warnings.append(
             "Resolve custom audio references and native sample offsets are experimental; "
-            "channel routing and synchronization are not verified or exported."
+            "channel routing and synchronization are not verified."
         )
     sequences: list[Sequence] = []
     if clip_markers_present:
@@ -364,6 +364,21 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                             routed = _shift_to_origin(routed, origin, rate, name, warnings)
                         lanes.setdefault(lane, []).append(routed)
             flags = _parse_int(track.findtext("Flags"), 0)
+            angle = None
+            if sequence_id in multicam_sequences.values() and track.findtext("FieldsBlob"):
+                try:
+                    raw = track.findtext("FieldsBlob") or ""
+                    if len(raw) > _MAX_XML_BYTES * 2:
+                        raise ValueError("track metadata exceeds size limit")
+                    identifier = read_keyed_dictionary(bytes.fromhex(raw)).get("AngleId")
+                    if not isinstance(identifier, str) or not identifier.strip():
+                        raise ValueError("angle identifier is missing")
+                    angle = identifier
+                except ValueError as exc:
+                    warnings.append(
+                        f"Multicam {name!r} {track_kind} track {index + 1}: "
+                        f"angle identifier could not be decoded: {exc}."
+                    )
             for lane in sorted(lanes or {0: []}):
                 if lane:
                     lane_index = track_counts[track_kind]
@@ -379,24 +394,11 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         name=track.findtext("UserDefinedName") or None,
                         enabled=not bool(flags & 2),
                         clips=tuple(lanes.get(lane, [])),
+                        multicam_audio_lane=(angle, lane) if angle and track_kind == "audio" else None,
                     )
                 )
-            if sequence_id in multicam_sequences.values() and track_kind == "video":
-                track_id = track.get("DbId") or f"{sequence_id}:{track_kind}:{index}"
-                raw = track.findtext("FieldsBlob")
-                if raw:
-                    try:
-                        if len(raw) > _MAX_XML_BYTES * 2:
-                            raise ValueError("track metadata exceeds size limit")
-                        angle = read_keyed_dictionary(bytes.fromhex(raw)).get("AngleId")
-                        if not isinstance(angle, str) or not angle.strip():
-                            raise ValueError("angle identifier is missing")
-                        multicam_track_angles.setdefault(sequence_id, {})[track_id] = angle
-                    except ValueError as exc:
-                        warnings.append(
-                            f"Multicam {name!r} video track {index + 1}: "
-                            f"angle identifier could not be decoded: {exc}."
-                        )
+            if angle and track_kind == "video":
+                multicam_track_angles.setdefault(sequence_id, {})[tracks[-1].id] = angle
         if split_audio_clips:
             warnings.append(
                 f"Timeline {name!r}: {split_audio_clips} audio clip(s) carry several recording "
@@ -413,6 +415,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                 tracks=tuple(tracks),
                 markers=markers,
                 is_multicam=sequence_id in multicam_sequences.values(),
+                is_compound=sequence_id in nested_sequences.values(),
                 record_origin=None if origin is None else Time.at_rate(origin, rate),
             )
         )
@@ -756,14 +759,24 @@ def _read_clip(
     trim_value = item.findtext("In")
     if media_id in multicam_sequences:
         angle = None
-        if item.tag == "Sm2TiVideoClip":
-            try:
-                angle = _read_multicam_angle(item.findtext("FieldsBlob"))
-            except ValueError as exc:
-                warnings.append(
-                    f"Timeline {sequence_name!r}, multicam clip "
-                    f"{item.findtext('Name') or clip_id!r}: angle not decoded: {exc}."
-                )
+        audio_lane = None
+        try:
+            selection = _read_multicam_angle(item.findtext("FieldsBlob"))
+            if item.tag == "Sm2TiVideoClip":
+                angle = selection
+            else:
+                words = read_audio_selector_words(item.findtext("VirtualAudioTrackBA") or "")
+                if len(words) != 1:
+                    raise ValueError("expected one audio selector")
+                linked, group, local = decode_selector_address(words[0])
+                if linked or group != 0:
+                    raise ValueError("unsupported multicam audio group")
+                audio_lane = (selection, local)
+        except ValueError as exc:
+            warnings.append(
+                f"Timeline {sequence_name!r}, multicam clip "
+                f"{item.findtext('Name') or clip_id!r}: angle not decoded or selector unsupported: {exc}."
+            )
         warnings.append(
             f"Timeline {sequence_name!r}: multicam clips retain their source and cuts, "
             "but source trims, angle-to-media mapping and audio routing are not verified."
@@ -774,6 +787,7 @@ def _read_clip(
             record_start=Time.at_rate(start, rate),
             record_end=Time.at_rate(start + duration, rate),
             selected_video_angle=angle,
+            selected_audio_lane=audio_lane,
             multicam_source_id=media_id,
             kind=ClipKind.MULTICAM,
             raw_native_data=ET.tostring(item, encoding="utf-8"),

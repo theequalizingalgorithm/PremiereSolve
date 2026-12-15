@@ -85,7 +85,8 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("/private/Edit", text)
         self.assertIn("Operation: export to Experimental PRPROJ", text)
         self.assertIn("ValueError: example failure", text)
-        self.assertIn("App version: 0.1.0", text)
+        from premieresolve import __version__
+        self.assertIn(f"App version: {__version__}", text)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,136 @@
+from fractions import Fraction
+from pathlib import Path
+from queue import Queue
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+from premieresolve.converters.sequence_selection import select_editorial_sequence
+from premieresolve.desktop import PremiereSolveWindow
+from premieresolve.model import ClipKind
+from premieresolve.readers.premiere import TICKS_PER_SECOND, read_premiere_project
+from premieresolve.readers.resolve import read_resolve_project
+from premieresolve.writers.premiere import write_premiere_project
+
+
+REFERENCES = Path(__file__).resolve().parents[1] / "docs" / "refernce tests"
+BOOMERS = REFERENCES / "BIG TESTA" / "92 boomers apply for jobs.drp"
+EVAN = REFERENCES / "EVAN_V7"
+EDIT = "evan multicam edit test"
+
+
+def _timing(clip):
+    return tuple(time.seconds for time in (
+        clip.record_start, clip.record_end, clip.source_in, clip.source_out,
+    ))
+
+
+class NativeReferenceTests(unittest.TestCase):
+    @unittest.skipUnless(BOOMERS.is_file(), "Private Boomers DRP unavailable")
+    def test_boomers_desktop_package_against_drp(self):
+        window = PremiereSolveWindow.__new__(PremiereSolveWindow)
+        window.result_queue = Queue()
+        with tempfile.TemporaryDirectory() as directory:
+            window._export_worker(BOOMERS, Path(directory), "")
+            kind, summary = window.result_queue.get_nowait()
+            self.assertEqual(kind, "export", summary)
+            self.assertEqual([item["sequence_name"] for item in summary["timelines"]], ["Timeline 1"])
+            source = read_resolve_project(BOOMERS).project
+            edit = next(sequence for sequence in source.sequences if sequence.is_editorial)
+            self.assertEqual((edit.frame_rate, len(edit.tracks)), (Fraction(24000, 1001), 30))
+            selected = select_editorial_sequence(source, edit.id)
+            for expected, report in ((source, summary["project"]),
+                                     (selected, summary["timelines"][0]["report"])):
+                self.assertTrue(report["succeeded"])
+                self.assertTrue(report["has_losses"])
+                self.assertIn("clip-kind-not-exported", {issue["code"] for issue in report["issues"]})
+                actual = read_premiere_project(report["output_path"]).project
+                self._compare_boomers_sequences(expected, actual)
+
+    def _compare_boomers_sequences(self, expected, actual):
+        def names(project):
+            return {item.id: item.name for item in (*project.assets, *project.sequences)}
+
+        original, exported = names(expected), names(actual)
+        for before, after in zip(expected.sequences, actual.sequences, strict=True):
+            self.assertEqual((before.name, before.frame_rate, before.width, before.height),
+                             (after.name, after.frame_rate, after.width, after.height))
+            self.assertEqual(before.record_origin.seconds, after.zero_point.seconds)
+            for track, written in zip(before.tracks, after.tracks, strict=True):
+                self.assertEqual((track.kind, track.index), (written.kind, written.index))
+                clips = (clip for clip in track.clips if clip.kind != ClipKind.GENERATOR)
+                for cut, item in zip(clips, written.clips, strict=True):
+                    self.assertEqual(cut.kind, item.kind)
+                    self.assertEqual(original[cut.media_id or cut.nested_sequence_id],
+                                     exported[item.media_id or item.nested_sequence_id])
+                    for field in ("record_start", "record_end", "source_in", "source_out"):
+                        value = getattr(cut, field)
+                        if value is not None:
+                            self.assertEqual(round(value.seconds * TICKS_PER_SECOND),
+                                             getattr(item, field).seconds * TICKS_PER_SECOND)
+
+    @unittest.skipUnless((REFERENCES / "GEORGE.drp").exists() and
+                         (REFERENCES / "GEORGE_V8_conversion/GEORGE_V8_FULL.prproj").exists(),
+                         "Private V8 references unavailable")
+    def test_full_project_video_placements_against_v8(self):
+        source = read_resolve_project(REFERENCES / "GEORGE.drp").project
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "full.prproj"
+            report = write_premiere_project(source, path, allow_lossy=True)
+            self.assertTrue(report.succeeded, report.issues)
+            actual = read_premiere_project(path).project
+        reference = read_premiere_project(REFERENCES / "GEORGE_V8_conversion/GEORGE_V8_FULL.prproj").project
+
+        def placements(project):
+            return {sequence.name.strip(): [[_timing(clip) for clip in track.clips]
+                                            for track in sequence.tracks if track.kind == "video"]
+                    for sequence in project.sequences}
+
+        observed, baseline = placements(actual), placements(reference)
+        self.assertEqual(observed.keys(), baseline.keys())
+        for name in observed:
+            for track, expected_track in zip(observed[name], baseline[name], strict=True):
+                for times, expected_times in zip(track, expected_track, strict=True):
+                    for value, expected_value in zip(times, expected_times, strict=True):
+                        self.assertLessEqual(abs(value - expected_value), Fraction(1, 48000))
+
+    @unittest.skipUnless(all(path.exists() for path in (
+        EVAN / "EVAN.drp", EVAN / "Individual Sequences" / f"{EDIT}.prproj", REFERENCES / f"{EDIT} .xml",
+    )), "Private V7 references unavailable")
+    def test_individual_multicam_edit_against_resolve_xml_and_v7_recordings(self):
+        source = read_resolve_project(EVAN / "EVAN.drp").project
+        edit = next(sequence for sequence in source.sequences if sequence.name.strip() == EDIT)
+        selected = select_editorial_sequence(source, edit.id)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "edit.prproj"
+            report = write_premiere_project(selected, path, allow_lossy=True)
+            self.assertTrue(report.succeeded, report.issues)
+            actual = read_premiere_project(path).project
+        self.assertEqual(len(actual.sequences), 2)
+        timeline = next(sequence for sequence in actual.sequences if sequence.is_editorial)
+        oracle = ET.parse(REFERENCES / f"{EDIT} .xml")
+        video = oracle.findall("sequence/media/video/track/clipitem")
+        expected = [tuple(Fraction(item.findtext(field)) for field in ("start", "end", "in", "out"))
+                    for item in video]
+        self.assertEqual([tuple(value * 24 for value in _timing(clip))
+                          for clip in timeline.tracks[0].clips], expected)
+        reference = read_premiere_project(EVAN / "Individual Sequences" / f"{EDIT}.prproj").project
+
+        def recordings(project):
+            names = {asset.id: asset.name for asset in project.assets}
+            return sorted((names[clip.media_id], _timing(clip))
+                          for sequence in project.sequences if sequence.is_editorial
+                          for track in sequence.tracks if track.kind == "audio" for clip in track.clips)
+
+        actual_audio = recordings(actual)
+        expected_audio = recordings(reference)
+        self.assertEqual(len(actual_audio), 8)
+        assets = {asset.id: asset.name for asset in actual.assets}
+        audio_tracks = [track for track in timeline.tracks if track.kind == "audio"]
+        self.assertEqual([len(track.clips) for track in audio_tracks], [4, 4])
+        self.assertTrue(all(assets[clip.media_id].startswith("LAV") for clip in audio_tracks[0].clips))
+        self.assertTrue(all(assets[clip.media_id].startswith("BOOM") for clip in audio_tracks[1].clips))
+        for (name, times), (expected_name, expected_times) in zip(actual_audio, expected_audio, strict=True):
+            self.assertEqual(name, expected_name)
+            for value, expected_value in zip(times, expected_times, strict=True):
+                self.assertLessEqual(abs(value - expected_value), Fraction(1, 48000))

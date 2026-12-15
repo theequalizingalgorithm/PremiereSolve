@@ -696,6 +696,8 @@ class ResolveReaderTests(unittest.TestCase):
         self.assertEqual(clip.kind.value, "nested_sequence")
         self.assertEqual(clip.nested_sequence_id, "nested")
         self.assertEqual(result.project.sequences[1].name, "Nested")
+        self.assertTrue(result.project.sequences[0].is_editorial)
+        self.assertFalse(result.project.sequences[1].is_editorial)
 
     def test_finds_zstd_bundled_with_frozen_app(self) -> None:
         from premieresolve.readers import resolve_markers

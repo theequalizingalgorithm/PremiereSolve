@@ -7,7 +7,7 @@ def select_editorial_sequence(project: Project, sequence_id: str) -> Project:
     """Keep one editorial sequence and its referenced nested/multicam sequences."""
     sequences = {sequence.id: sequence for sequence in project.sequences}
     selected = sequences.get(sequence_id)
-    if selected is None or selected.is_multicam:
+    if selected is None or not selected.is_editorial:
         raise ValueError(f"No editorial sequence with ID {sequence_id!r}")
     multicams = {source.id: source for source in project.multicam_sources}
     required: set[str] = set()

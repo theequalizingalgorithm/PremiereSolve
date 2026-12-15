@@ -111,7 +111,7 @@ class _StartupSplash:
 class PremiereSolveWindow:
     def __init__(self, root: tk.Tk, drop_files_type: str):
         self.root = root
-        self.root.title("PremiereSolve")
+        self.root.title(f"PremiereSolve {__version__} — Alpha")
         self.root.geometry("860x760")
         self.root.minsize(760, 660)
         self.root.configure(background=BACKGROUND)
@@ -429,13 +429,13 @@ class PremiereSolveWindow:
                 if project.native_format == "drp":
                     timeline_dir = package / "Timelines"
                     timeline_dir.mkdir()
-                    for sequence in (item for item in project.sequences if not item.is_multicam):
-                        path = timeline_dir / f"{_safe_name(sequence.name)}.prproj"
+                    for sequence in (item for item in project.sequences if item.is_editorial):
+                        path = _unique_file(timeline_dir / f"{_safe_name(sequence.name)}.prproj")
                         entry = {"sequence_name": sequence.name, "path": str(path)}
                         try:
                             selected = select_editorial_sequence(project, sequence.id)
                             entry["report"] = write_premiere_project(
-                                selected, _unique_file(path), source_warnings=warnings,
+                                selected, path, source_warnings=warnings,
                                 allow_lossy=True,
                             ).to_dict()
                         except (OSError, ValueError) as exc:
@@ -450,6 +450,7 @@ class PremiereSolveWindow:
                 main_report = report.to_dict()
                 timelines = []
             summary = {
+                "app_version": __version__,
                 "source": str(source),
                 "folder": str(folder),
                 "project": main_report,
@@ -490,7 +491,9 @@ class PremiereSolveWindow:
         self.open_button.configure(state="normal")
         self.report_text = json.dumps(summary, indent=2)
         project_report = summary["project"]
-        ok = bool(project_report.get("succeeded"))
+        ok = project_report.get("succeeded") and all(
+            entry["report"].get("succeeded") for entry in summary["timelines"]
+        )
         self.status.set(("Exported to " if ok else "Export finished with errors in ") + str(self.export_folder.name))
         self._write_output(_summary_lines(summary))
 

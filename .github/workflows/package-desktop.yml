@@ -35,6 +35,7 @@ jobs:
           - os: windows-latest
             artifact: PremiereSolve-windows-x64.zip
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     env:
       # Signing and notarization run only when the Apple secrets are configured.
       MACOS_SIGNING: ${{ secrets.MACOS_CERT_P12 != '' && 'true' || 'false' }}

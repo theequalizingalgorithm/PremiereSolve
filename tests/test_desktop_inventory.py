@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
+from premieresolve import __version__
 from premieresolve.desktop import PremiereSolveWindow, _safe_name, _summary_lines
 from premieresolve.formats import ProjectFormat
 from premieresolve.model import (
@@ -59,6 +60,7 @@ class DesktopExportTests(unittest.TestCase):
             self.assertEqual(timelines, ["Edit (2).prproj", "Edit.prproj"])
             self.assertTrue(Path(summary["report_path"]).is_file())
             written = json.loads(Path(summary["report_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(written["app_version"], __version__)
             self.assertEqual(len(written["timelines"]), 2)
             with gzip.open(package / "source.prproj", "rb") as stream:
                 root = ET.parse(stream).getroot()

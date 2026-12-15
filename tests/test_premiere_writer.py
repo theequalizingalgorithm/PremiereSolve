@@ -28,7 +28,7 @@ class PremiereWriterTests(unittest.TestCase):
                         "audio", "a", Time.at_rate(25, rate), Time.at_rate(75, rate),
                         source_in=Time.at_rate(50, rate), source_out=Time.at_rate(100, rate),
                     ),)),
-                ),
+                ), record_origin=Time.at_rate(90_000, rate),
             ),),
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -42,6 +42,19 @@ class PremiereWriterTests(unittest.TestCase):
             with gzip.open(path, "rb") as stream:
                 root = ET.parse(stream).getroot()
             ids = {e.get("ObjectID") for e in root if e.get("ObjectID")}
+            objects = {element.get("ObjectID"): element for element in root if element.get("ObjectID")}
+            groups = root.findall("Sequence/TrackGroups/TrackGroup/Second")
+            self.assertEqual([objects[group.get("ObjectRef")].tag for group in groups],
+                             ["VideoTrackGroup", "AudioTrackGroup", "DataTrackGroup"])
+            self.assertEqual(root.findtext("DataTrackGroup/TrackGroup/FrameRate"),
+                             root.findtext("VideoTrackGroup/TrackGroup/FrameRate"))
+            self.assertIsNotNone(root.find("Sequence/PersistentGroupContainer/LinkContainer"))
+            self.assertIsNotNone(root.find("AudioClipTrack/AudioTrack/Panner"))
+            self.assertEqual(root.findtext("AudioMixTrack/Track/ID"), "1")
+            self.assertEqual(root.findtext("AudioClipTrack/ClipTrack/Track/ID"), "2")
+            self.assertEqual(root.findtext("AudioTrackGroup/TrackGroup/NextTrackID"), "3")
+            self.assertGreater(int(root.findtext("Project/NextID")),
+                               max(int(node.text) for node in root.findall("MasterClip/Node/ID")))
             uids = {e.get("ObjectUID") for e in root if e.get("ObjectUID")}
             for element in root.iter():
                 if element.get("ObjectRef"):
@@ -50,6 +63,7 @@ class PremiereWriterTests(unittest.TestCase):
                     self.assertIn(element.get("ObjectURef"), uids)
             parsed = read_premiere_project(path).project
         self.assertEqual(len(parsed.sequences), 1)
+        self.assertEqual(parsed.sequences[0].zero_point.seconds, 3600)
         self.assertEqual(len(parsed.assets), 1)
         self.assertEqual(parsed.assets[0].path, "/shared/Camera A/clip.mov")
         self.assertEqual(parsed.assets[0].name, "Camera A")

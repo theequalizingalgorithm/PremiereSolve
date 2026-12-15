@@ -11,6 +11,7 @@ from premieresolve.model import (
     Sequence, Time, Track,
 )
 from premieresolve.writers.premiere import write_premiere_project
+from premieresolve.readers.premiere import read_premiere_project
 
 
 def _project(*, trim: bool = True, ambiguous: bool = False, coverage: bool = True) -> Project:
@@ -46,6 +47,44 @@ def _project(*, trim: bool = True, ambiguous: bool = False, coverage: bool = Tru
 
 
 class PremiereMulticamDraftTests(unittest.TestCase):
+    def test_audio_uses_its_own_angle_and_lane_and_preserves_recording_gaps(self) -> None:
+        project = _project()
+        edit, source = project.sequences
+        cut = Clip(
+            "sound", None, Time(Fraction(2)), Time(Fraction(3)),
+            source_in=Time(Fraction(1, 2)), source_out=Time(Fraction(3, 2)),
+            kind=ClipKind.MULTICAM, multicam_source_id="multi", selected_audio_lane=("B", 1),
+        )
+        route = Clip(
+            "route", "recording", Time(Fraction(3, 4)), Time(Fraction(2)),
+            source_in=Time(Fraction(1, 48000)), source_out=Time(Fraction(60001, 48000)),
+            selected_audio_channels=(0,),
+        )
+        lane = Track("lane", "audio", 0, clips=(route,), multicam_audio_lane=("B", 1))
+        edit = replace(edit, tracks=edit.tracks + (Track("sound", "audio", 0, clips=(cut,)),))
+        recording = MediaAsset("recording", "audio", "/audio.wav", audio_sample_rate=48000,
+                               audio_frame_count=24001, audio_channel_count=1)
+        with tempfile.TemporaryDirectory() as directory:
+            for ambiguous in (False, True):
+                lanes = (lane, replace(lane, id="other", index=1)) if ambiguous else (lane,)
+                updated = replace(project, assets=project.assets + (recording,), sequences=(
+                    edit, replace(source, tracks=source.tracks + lanes),
+                ))
+                path = Path(directory) / f"{ambiguous}.prproj"
+                report = write_premiere_project(updated, path, allow_lossy=True)
+                self.assertTrue(report.succeeded, report.issues)
+                clips = read_premiere_project(path).project.sequences[0].tracks[1].clips
+                if ambiguous:
+                    self.assertFalse(clips)
+                    self.assertIn("omitted-clip-detail", {issue.code for issue in report.issues})
+                else:
+                    self.assertIn("multicam-audio-expanded", {issue.code for issue in report.issues})
+                    self.assertEqual(len(clips), 1)
+                    self.assertEqual(clips[0].record_start.seconds, Fraction(9, 4))
+                    self.assertEqual(clips[0].record_end.seconds, Fraction(11, 4))
+                    self.assertEqual(clips[0].source_in.seconds, Fraction(1, 48000))
+                    self.assertEqual(clips[0].source_out.seconds, Fraction(24001, 48000))
+
     def test_explicit_multicam_video_writes_selected_track_and_warns(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "draft.prproj"

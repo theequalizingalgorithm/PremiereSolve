@@ -232,6 +232,7 @@ class Clip:
     markers: tuple[Marker, ...] = ()
     kind: ClipKind = ClipKind.MEDIA
     raw_native_data: bytes | None = None
+    selected_audio_lane: tuple[str, int] | None = None
 
     def __post_init__(self) -> None:
         if self.record_end.seconds <= self.record_start.seconds:
@@ -262,6 +263,7 @@ class Track:
     output_bus_id: str | None = None
     clips: tuple[Clip, ...] = ()
     transitions: tuple[Transition, ...] = ()
+    multicam_audio_lane: tuple[str, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,6 +280,11 @@ class Sequence:
     start_timecode: str | None = None
     zero_point: Time | None = None
     record_origin: Time | None = None
+    is_compound: bool = False
+
+    @property
+    def is_editorial(self) -> bool:
+        return not self.is_multicam and not self.is_compound
 
     def __post_init__(self) -> None:
         if self.frame_rate <= 0:

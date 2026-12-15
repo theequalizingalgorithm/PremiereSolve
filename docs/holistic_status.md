@@ -1,5 +1,8 @@
 # PremiereSolve holistic status and direction
 
+Historical snapshot. See the [December 15 conversion audit](resolve_to_premiere_audit.md)
+for the recovered writer analysis, updated output counts and current acceptance status.
+
 Date: 2026-12-14. Scope: every reader, writer, fixture and output we have, cross-referenced
 against what has been opened or validated by a person in Premiere or Resolve.
 

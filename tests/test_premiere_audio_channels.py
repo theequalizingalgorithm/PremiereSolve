@@ -34,15 +34,14 @@ class PremiereAudioChannelTests(unittest.TestCase):
             with gzip.open(path, "rb") as stream:
                 root = ET.parse(stream).getroot()
         by_id = {e.get("ObjectID"): e for e in root if e.get("ObjectID")}
-        contents = [e for e in root if e.tag == "SecondaryContent"]
-        self.assertEqual(len(contents), 1)
-        self.assertEqual(contents[0].findtext("ChannelIndex"), "0")
-        audio_clip = next(e for e in root if e.tag == "AudioClip" and e.find("Clip/Source") is not None
-                          and e.find("SecondaryContents") is not None)
+        subclip = by_id[root.find("AudioClipTrackItem/ClipTrackItem/SubClip").get("ObjectRef")]
+        audio_clip = by_id[subclip.find("Clip").get("ObjectRef")]
+        self.assertEqual(len(audio_clip.findall("SecondaryContents/SecondaryContentItem")), 1)
         item = audio_clip.find("SecondaryContents/SecondaryContentItem")
         self.assertIsNotNone(item)
-        self.assertIs(by_id[item.get("ObjectRef")], contents[0])
-        source_ref = contents[0].find("Content").get("ObjectRef")
+        content = by_id[item.get("ObjectRef")]
+        self.assertEqual(content.findtext("ChannelIndex"), "0")
+        source_ref = content.find("Content").get("ObjectRef")
         self.assertEqual(source_ref, audio_clip.find("Clip/Source").get("ObjectRef"))
 
 

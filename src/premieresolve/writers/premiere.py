@@ -6,6 +6,7 @@ independent structural draft, not a template-based or production-ready writer.
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
 from fractions import Fraction
 import gzip
 import json
@@ -29,6 +30,11 @@ _CLASSES = {
     "Sequence": ("6a15d903-8739-11d5-af2d-9b7855ad8974", "12", True),
     "VideoTrackGroup": ("9e9abf7a-0918-49c2-91ae-991b5dde77bb", "13", False),
     "AudioTrackGroup": ("9b9238b9-53a8-4cc3-b03f-b36246d052e6", "6", False),
+    "DataTrackGroup": ("b714b71d-6838-48dd-9b77-db19088ced7e", "1", False),
+    "ClipLoggingInfo": ("77ab7fdd-dcdf-465d-9906-7a330ca1e738", "10", False),
+    "ClipChannelGroupVectorSerializer": ("a3127a8c-95d4-456e-a7f5-171b3f922426", "1", False),
+    "ClipChannelVectorSerializer": ("333d203b-3a53-4195-8894-fc7523ff3dc7", "1", False),
+    "ClipChannelSerializer": ("5c89aa7a-89a6-4483-becd-f2b1def42316", "1", False),
     "VideoClipTrack": ("f68dcd81-8805-11d5-af2d-9bfa89d4ddd4", "1", True),
     "AudioClipTrack": ("097f6203-99ae-11d5-84f2-8cf14bde7040", "7", True),
     "VideoClipTrackItem": ("368b0406-29e3-4923-9fcd-094fbf9a1089", "8", False),
@@ -54,6 +60,7 @@ _CLASSES = {
     "Marker": ("a45508e0-3ff7-4d04-90a7-2e0dfff4c910", "3", False),
 }
 _VIDEO = "228cda18-3625-4d2d-951e-348879e4ed93"
+_DATA = "d8143ffe-eec4-4d2a-a909-d5f7bf094dc5"
 # Channel layouts as the validated V8 output writes them for mono and stereo recordings.
 _AUDIO_LAYOUTS = {
     1: '[{"channellabel":0}]',
@@ -79,6 +86,8 @@ class _Builder:
     def __init__(self) -> None:
         self.root = ET.Element("PremiereData", Version="3")
         self.next_id = 1
+        self.next_node_id = 1_000_001
+        self.audio_channels: dict[ET.Element, tuple[int, ...]] = {}
         self.quantized = 0
         self.frame_size = (1920, 1080)
         # Object versions from the writer profile; empty means the _CLASSES defaults.
@@ -188,19 +197,63 @@ class _Builder:
             _node(content, "ChannelIndex", channel)
             self.ref(contents, "SecondaryContentItem", content, Index=str(index))
 
+    def audio_mapping(self, master: ET.Element, channels: tuple[int, ...]) -> None:
+        groups = self.object("ClipChannelGroupVectorSerializer")
+        self.ref(master, "AudioClipChannelGroups", groups)
+        vectors = _versioned(groups, "ClipChannelVectors")
+        vector = self.object("ClipChannelVectorSerializer")
+        self.ref(vectors, "ClipChannelVectorItem", vector, Index="0")
+        entries = _versioned(vector, "ClipChannels")
+        for index in channels:
+            channel = self.object("ClipChannelSerializer")
+            _node(channel, "mSourceChannelIndex", index)
+            _node(channel, "SourceClipIndex", 0)
+            self.ref(entries, "ClipChannelItem", channel, Index=str(index))
+        _node(vector, "ChannelType", len(channels) - 1)
+
     def master(
-        self, name: str, target: ET.Element, kinds: set[str], duration: int
+        self, name: str, target: ET.Element, kinds: set[str], duration: int,
+        channel_count: int | None = None, frame_rate: Fraction | None = None,
+        audio_duration: int | None = None,
     ) -> tuple[ET.Element, dict[str, ET.Element]]:
         master = self.object("MasterClip")
+        _node(_versioned(master, "Node"), "ID", self.next_node_id)
+        self.next_node_id += 1
+        logging = self.object("ClipLoggingInfo")
+        _node(logging, "ClipName", name)
+        _node(logging, "MediaInPoint", 0)
+        _node(logging, "MediaOutPoint", duration)
+        if frame_rate:
+            _node(logging, "MediaFrameRate", self.ticks(Time(Fraction(1), frame_rate)))
+        self.ref(master, "LoggingInfo", logging)
+        channels = tuple(range(channel_count)) if channel_count in (1, 2) else ()
+        if channels:
+            chains = _versioned(master, "AudioComponentChains")
+            chain = self.object("AudioComponentChain")
+            _node(chain, "DefaultVol", "true")
+            _node(chain, "DefaultVolumeComponentID", 1)
+            if len(channels) == 2:
+                _node(chain, "DefaultChannelVolumeComponentID", 2)
+            _versioned(chain, "ComponentChain", 3)
+            _node(chain, "AudioChannelLayout", _AUDIO_LAYOUTS[len(channels)])
+            _node(chain, "ChannelType", len(channels) - 1)
+            self.ref(chains, "AudioComponentChain", chain, Index="0")
         clips = _versioned(master, "Clips")
         sources = {}
         for kind in ("Video", "Audio"):
             if kind not in kinds:
                 continue
-            source = self.source(kind, target, duration)
+            source = self.source(kind, target, (audio_duration or duration) if kind == "Audio" else duration)
             sources[kind] = source
             clip = self.source_clip(kind, source)
+            if kind == "Audio" and channels:
+                self.audio_channels[source] = channels
+                self.channel_selection(clip, source, channels)
+                _node(clip, "AudioChannelLayout", _AUDIO_LAYOUTS[len(channels)])
+                _node(clip, "Gain", 1)
             self.ref(clips, "Clip", clip, Index=str(len(clips)))
+        if channels:
+            self.audio_mapping(master, channels)
         _node(master, "Name", name)
         return master, sources
 
@@ -219,12 +272,12 @@ class _Builder:
             raise ValueError(f"Clip {clip.id!r} has an invalid or quantized-empty range")
         clip_source = self.source_clip(kind, source, source_start, source_end)
         if kind == "Audio":
-            # Gain and the channel layout Premiere writes on each audio clip (native reference).
-            mono = len(clip.selected_audio_channels) == 1
+            channels = clip.selected_audio_channels or self.audio_channels.get(source, ())
+            if channels:
+                self.channel_selection(clip_source, source, channels)
+            if len(channels) in _AUDIO_LAYOUTS:
+                _node(clip_source, "AudioChannelLayout", _AUDIO_LAYOUTS[len(channels)])
             _node(clip_source, "Gain", "1")
-            _node(clip_source, "AudioChannelLayout", _AUDIO_LAYOUTS[1 if mono else 2])
-        if kind == "Audio" and clip.selected_audio_channels:
-            self.channel_selection(clip_source, source, clip.selected_audio_channels)
         if selected_track_index is not None:
             core = clip_source.find("Clip")
             assert core is not None
@@ -252,14 +305,15 @@ class _Builder:
         self.ref(parent, "TrackItem", item, Index=str(index))
 
 
-def _add_audio_mixer(
-    builder: "_Builder", group: ET.Element, track_records: list[ET.Element], rate: Fraction,
+def _add_audio_track(
+    builder: _Builder, record: ET.Element, rate: Fraction, *, master: bool = False,
 ) -> None:
-    """Add the stereo master mix track that feeds an audio track group (as V8 writes it)."""
-    mixer = builder.object("AudioMixTrack")
-    core = _versioned(mixer, "AudioTrack", 12)
+    core = _versioned(record, "AudioTrack", 12)
     owner = _versioned(core, "ComponentOwner")
-    builder.ref(owner, "Components", builder.chain("Audio"))
+    chain = builder.chain("Audio")
+    _node(chain, "AudioChannelLayout", _AUDIO_LAYOUTS[2])
+    _node(chain, "ChannelType", 1)
+    builder.ref(owner, "Components", chain)
     panner = builder.object("DefaultPanProcessor")
     pan_core = _versioned(panner, "PanProcessor", 3)
     component = _versioned(pan_core, "AudioComponent", 3)
@@ -272,9 +326,17 @@ def _add_audio_mixer(
     _node(panner, "DefaultPannerInputChannelType", "1")
     builder.ref(core, "Panner", panner)
     _node(core, "ID", str(uuid.uuid4()))
-    _node(core, "SubType", "3")
-    _node(core, "Assign", "0")
+    if master:
+        _node(core, "SubType", "3")
+        _node(core, "Assign", "0")
     _node(core, "NextPannerID", "4294967279")
+
+
+def _add_audio_mixer(
+    builder: _Builder, group: ET.Element, track_records: list[ET.Element], rate: Fraction,
+) -> None:
+    mixer = builder.object("AudioMixTrack")
+    _add_audio_track(builder, mixer, rate, master=True)
     track = _versioned(mixer, "Track", 4)
     _node(track, "ID", "1")
     _node(track, "MediaType", _AUDIO)
@@ -346,7 +408,7 @@ def write_premiere_project(
         report.issues.append(ConversionIssue(
             IssueSeverity.UNSUPPORTED,
             "custom-audio-references-not-exported",
-            "Custom camera-audio source references and native sample offsets are not written.",
+            "Routed edits may use recording offsets, but reusable camera sync links are not written.",
         ))
     report.issues.extend(
         ConversionIssue(IssueSeverity.ERROR, issue.code, issue.message, issue.path)
@@ -374,7 +436,67 @@ def write_premiere_project(
     return report
 
 
+def _expand_multicam_audio(project: Project, report: ConversionReport) -> Project:
+    """Project explicit audio selections onto routed recordings without changing video cuts."""
+    sequences = {sequence.id: sequence for sequence in project.sequences}
+    sources = {source.id: sequences.get(source.sequence_id) for source in project.multicam_sources}
+    assets = {asset.id: asset for asset in project.assets}
+
+    def resolve(cut: Clip) -> tuple[Clip, ...]:
+        source = sources.get(cut.multicam_source_id)
+        if not source or not cut.selected_audio_lane or not cut.source_in or not cut.source_out:
+            return (cut,)
+        lanes = [track for track in source.tracks if track.kind == "audio"
+                 and track.multicam_audio_lane == cut.selected_audio_lane]
+        start, end = cut.source_in.seconds, cut.source_out.seconds
+        if len(lanes) != 1 or end - start != cut.record_end.seconds - cut.record_start.seconds:
+            return (cut,)
+        pieces = []
+        covered = Fraction(0)
+        previous = start
+        for route in sorted(lanes[0].clips, key=lambda clip: clip.record_start.seconds):
+            left = max(start, route.record_start.seconds)
+            right = min(end, route.record_end.seconds)
+            if right <= left:
+                continue
+            asset = assets.get(route.media_id)
+            if (not asset or not route.source_in or not route.source_out or left < previous
+                    or len(route.selected_audio_channels) != 1
+                    or route.source_out.seconds - route.source_in.seconds
+                    != route.record_end.seconds - route.record_start.seconds):
+                return (cut,)
+            offset = route.source_in.seconds + left - route.record_start.seconds
+            if asset.audio_frame_count and asset.audio_sample_rate:
+                right = min(right, left + Fraction(asset.audio_frame_count, asset.audio_sample_rate) - offset)
+            if right <= left:
+                continue
+            previous = right
+            covered += right - left
+            pieces.append(replace(
+                route, id=f"{cut.id}:{route.id}",
+                record_start=Time(cut.record_start.seconds + left - start),
+                record_end=Time(cut.record_start.seconds + right - start),
+                source_in=Time(offset), source_out=Time(offset + right - left),
+            ))
+        if not pieces:
+            return (cut,)
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "multicam-audio-expanded",
+            f"Audio selection {cut.selected_audio_lane!r} written as independent recording edits; "
+            f"{float(end - start - covered):.6f} seconds outside recording coverage. Verify sync.", cut.id,
+        ))
+        return tuple(pieces)
+
+    return replace(project, sequences=tuple(
+        replace(sequence, tracks=tuple(
+            replace(track, clips=tuple(piece for cut in track.clips for piece in resolve(cut)))
+            if track.kind == "audio" else track for track in sequence.tracks
+        )) for sequence in project.sequences
+    ))
+
+
 def _build_project(project: Project, destination: Path, report: ConversionReport) -> None:
+    project = _expand_multicam_audio(project, report)
     builder = _Builder()
     builder.class_versions = dict(select_writer_profile()[0].class_versions)
     project_object = builder.object("Project")
@@ -389,8 +511,13 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
     masters: dict[tuple[str, str], tuple[ET.Element, dict[str, ET.Element], str]] = {}
     for sequence in project.sequences:
         record = builder.object("Sequence")
-        _node(record, "Name", sequence.name)
+        properties = _versioned(_versioned(record, "Node"), "Properties")
+        origin = sequence.zero_point or sequence.record_origin
+        if origin is not None:
+            _node(properties, "MZ.ZeroPoint", builder.ticks(origin))
+        _versioned(_versioned(record, "PersistentGroupContainer"), "LinkContainer")
         _versioned(record, "TrackGroups")
+        _node(record, "Name", sequence.name)
         # Markers are not written: the native marker structure is unverified, so they are
         # reported as a loss instead (see the sequence-markers-not-written issue).
         sequences[sequence.id] = record
@@ -400,7 +527,9 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             (builder.ticks(clip.record_end) for track in sequence.tracks for clip in track.clips),
             default=0,
         )
-        master, sources = builder.master(sequence.name, sequences[sequence.id], {"Video", "Audio"}, duration)
+        master, sources = builder.master(
+            sequence.name, sequences[sequence.id], {"Video", "Audio"}, duration, 2, sequence.frame_rate,
+        )
         masters[("sequence", sequence.id)] = (master, sources, sequence.name)
         builder.ref(items, "Item", builder.item(sequence.name, master), Index=str(len(items)))
 
@@ -441,21 +570,26 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         elif not (PurePosixPath(asset.path).is_absolute() or PureWindowsPath(asset.path).is_absolute()):
             unlocated_media.append(asset.name)
         media = builder.object("Media")
+        kinds = usage[asset.id].copy()
+        if asset.audio_channel_count:
+            kinds.add("Audio")
+        if asset.video_frame_rate:
+            kinds.add("Video")
+        audio_duration = None
         duration = durations[asset.id]
         if asset.frame_count and asset.video_frame_rate:
             # The full media length, as Premiere stores it (V8: OriginalDuration).
             full = builder.ticks(Time(Fraction(asset.frame_count), asset.video_frame_rate))
             duration = max(duration, full)
         for kind in ("Video", "Audio"):
-            embedded_audio = kind == "Audio" and asset.audio_channel_count is not None
-            if kind not in usage[asset.id] and not embedded_audio:
+            if kind not in kinds:
                 continue
             stream = builder.object(f"{kind}Stream")
             stream_duration = duration
             if kind == "Audio" and asset.audio_frame_count and asset.audio_sample_rate:
-                stream_duration = max(duration, builder.ticks(
+                audio_duration = stream_duration = builder.ticks(
                     Time(Fraction(asset.audio_frame_count), Fraction(asset.audio_sample_rate))
-                ))
+                )
             _node(stream, "Duration", stream_duration)
             rate = asset.video_frame_rate if kind == "Video" else (
                 Fraction(asset.audio_sample_rate) if asset.audio_sample_rate else None
@@ -476,10 +610,14 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         _node(media, "ActualMediaFilePath", _premiere_media_path(asset.path))
         _node(media, "FilePath", _premiere_media_path(asset.path))
         _node(media, "Title", asset.name)
-        master, sources = builder.master(asset.name, media, usage[asset.id], duration)
+        master, sources = builder.master(
+            asset.name, media, kinds, (audio_duration or duration) if kinds == {"Audio"} else duration,
+            asset.audio_channel_count, asset.video_frame_rate, audio_duration,
+        )
         masters[("media", asset.id)] = (master, sources, asset.name)
         builder.ref(items, "Item", builder.item(asset.name, master), Index=str(len(items)))
 
+    _node(project_object, "NextID", builder.next_node_id)
     if unlocated_media:
         report.issues.append(ConversionIssue(
             IssueSeverity.LOSS, "media-path-not-located",
@@ -514,16 +652,16 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         assert groups is not None
         for kind, media_type in (("Video", _VIDEO), ("Audio", _AUDIO)):
             tracks = [track for track in sequence.tracks if track.kind.casefold() == kind.casefold()]
-            if not tracks and kind == "Audio":
-                continue
+            first_id = 2 if kind == "Audio" else 1
             group = builder.object(f"{kind}TrackGroup")
             group_core = _versioned(group, "TrackGroup")
             group_tracks = _versioned(group_core, "Tracks")
-            _node(group_core, "NextTrackID", len(tracks) + 1)
+            _node(group_core, "NextTrackID", len(tracks) + first_id)
             rate = sequence.frame_rate if kind == "Video" else Fraction(48_000)
             _node(group_core, "FrameRate", builder.ticks(Time(Fraction(1), rate)))
             if kind == "Video":
                 _node(group, "FrameRect", f"0,0,{sequence.width},{sequence.height}")
+                builder.ref(_versioned(group, "ComponentOwner"), "Components", builder.chain("Video"))
             group_ref = _versioned(groups, "TrackGroup")
             group_ref.set("Index", str(len(groups) - 1))
             _node(group_ref, "First", media_type)
@@ -535,13 +673,18 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                 builder.ref(group_tracks, "Track", record, Index=str(track_index))
                 clip_track = _versioned(record, "ClipTrack", 2)
                 track_core = _versioned(clip_track, "Track", 4)
-                _node(track_core, "ID", track_index + 1)
+                _node(track_core, "ID", track_index + first_id)
                 _node(track_core, "MediaType", media_type)
                 _node(track_core, "Index", track_index)
                 clip_items = _versioned(clip_track, "ClipItems", 3)
                 track_items = _versioned(clip_items, "TrackItems")
                 _node(clip_items, "MediaType", media_type)
                 _node(clip_items, "Index", track_index)
+                transitions = _versioned(clip_track, "TransitionItems", 3)
+                _node(transitions, "MediaType", media_type)
+                _node(transitions, "Index", track_index)
+                if kind == "Audio":
+                    _add_audio_track(builder, record, rate)
                 for clip in track.clips:
                     selected_track_index = None
                     if clip.kind is ClipKind.MULTICAM:
@@ -587,8 +730,16 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                     )
                     if selected_track_index is not None:
                         multicam_written += 1
-            if kind == "Audio" and track_records:
+            if kind == "Audio":
                 _add_audio_mixer(builder, group, track_records, Fraction(48_000))
+        data = builder.object("DataTrackGroup")
+        core = _versioned(data, "TrackGroup")
+        _node(core, "NextTrackID", 1)
+        _node(core, "FrameRate", builder.ticks(Time(Fraction(1), sequence.frame_rate)))
+        reference = _versioned(groups, "TrackGroup")
+        reference.set("Index", "2")
+        _node(reference, "First", _DATA)
+        builder.ref(reference, "Second", data)
 
     if inferred:
         report.issues.append(ConversionIssue(
@@ -633,7 +784,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
     for kind, count in omitted.items():
         explanation = (
             " Source sequence, selected angle-to-media mapping and source in/out "
-            "must all be known; multicam audio is not mapped."
+            "must all be known; audio requires a unique routed lane and recording coverage."
             if kind == "unmapped-multicam" else ""
         )
         report.issues.append(ConversionIssue(
@@ -692,15 +843,6 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         report.issues.append(ConversionIssue(
             IssueSeverity.UNSUPPORTED, "native-sequence-markers-experimental",
             "Sequence marker objects are experimental and have not been verified in Premiere.",
-        ))
-    origins = sum(
-        sequence.record_origin is not None and sequence.record_origin.seconds != 0
-        for sequence in project.sequences
-    )
-    if origins:
-        report.issues.append(ConversionIssue(
-            IssueSeverity.LOSS, "sequence-record-origin-not-exported",
-            f"Original timeline timecode origins for {origins} sequences are not written.",
         ))
     report.issues.append(ConversionIssue(
         IssueSeverity.UNSUPPORTED, "native-settings-and-routing-not-mapped",

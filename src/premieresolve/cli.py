@@ -63,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({
                     "sequences": [
                         {"id": sequence.id, "name": sequence.name}
-                        for sequence in result.project.sequences if not sequence.is_multicam
+                        for sequence in result.project.sequences if sequence.is_editorial
                     ],
                     "reader_warnings": result.warnings,
                 }, indent=2))

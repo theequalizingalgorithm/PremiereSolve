@@ -1,0 +1,128 @@
+# Resolve → Premiere conversion audit — 2026-12-15
+
+**Status: generated and structurally checked, not accepted in Premiere Pro.** The
+historical open/playback reports apply to specific files, not to this writer. No
+Adobe application or original recordings were available for this check. A successful
+report means the file was written; it does not certify an edit or a playable mix.
+
+## What runs now
+
+1. [Detection](../src/premieresolve/detect.py) and [inspection](../src/premieresolve/readers/archive_inspector.py)
+   identify the container. The [Resolve reader](../src/premieresolve/readers/resolve.py)
+   joins media-pool records, sequence metadata and track XML by ID. The audio and
+   marker readers handle separate binary fields; a readable archive alone does not
+   establish that these decoded correctly.
+2. The [model](../src/premieresolve/model.py) separates assets, sequences, tracks,
+   instances, multicam sources and rational times. The [validator](../src/premieresolve/validation.py)
+   checks model references. Inventory and relink operate on that model; filename
+   matches are candidates, not proof of identity. No original media is embedded.
+3. The [desktop worker](../src/premieresolve/desktop.py) writes the full DRP conversion,
+   one file per editorial timeline, and a JSON report. [Selection](../src/premieresolve/converters/sequence_selection.py)
+   follows nested and multicam dependencies. Compound and multicam sources are not
+   standalone editorial exports. The [CLI](../src/premieresolve/cli.py) writes one
+   requested output per invocation and requires explicit lossy opt-in.
+4. The [native writer](../src/premieresolve/writers/premiere.py) creates a gzip XML
+   object graph using class IDs, a version profile and bundled settings. The target
+   is Premiere 26 (VideoStream 22, as in MTG), not the source Resolve version.
+   Historical V7/V8 use VideoStream 23. No customer project template is loaded.
+   [Premiere readback](../src/premieresolve/readers/premiere.py) is a partial parser,
+   not Adobe's loader. FCP7 XML is a separate, limited writer, not a PRPROJ fallback.
+5. Packaging scripts and the desktop workflow build platform-specific bundles.
+   Existing packaged binaries predate these changes. Rebuild on the target OS;
+   private projects and recovered historical snapshots are not runtime dependencies.
+
+## Which examples matter
+
+| Evidence | What succeeded or failed | What it does not prove |
+|---|---|---|
+| EVAN V7 and GEORGE V8 | Prior user reports of working native multicam, audio and relink. Full and individual projects are available. | General-purpose conversion, arbitrary channel layouts or current output opening. |
+| Recovered V7/V8 scripts | Reused a V6 object graph, replaced media/editorial objects and pruned stale references. V8 handled fractional trims and per-clip dispatch. | V6 is missing. The scripts assume specific source rates, geometry, angle counts and two mono links. Their microphone sorting is not a selector decoder. |
+| V45 Boomers | Premiere reported “PROJECT IS DAMAGED” despite 14,190 track items and structural checks. | No single root cause was isolated. The failed binary is absent; this comparison uses the preserved source and notes. |
+| V46 repair | Tried changing initialization, media identity and overlapping lanes. | No confirmed open. Moving edits or copying another project's settings is not a verified repair. |
+| Native MTG | 199 Premiere sequences provide independent class and track structure examples. | It is not a matching export of the Boomers edit. Its machine state, proxies and effects are not universal defaults. |
+| Resolve XML | EVAN timing oracle and a separate interchange example alongside Boomers. | The nearby XML is not the Boomers edit. Importing Resolve's own XML does not validate this app's native or XML writer. |
+| V27 editorial and later reverse snapshots | Useful evidence about source identity and channel selection in the opposite direction. | Not standalone DRP → PRPROJ writers. No reverse native writer is added here. |
+
+## Changes and measurements
+
+All 209 sequences across the two full checkpoints and MTG reference have video,
+audio and data groups. The previous writer omitted data, sometimes omitted audio,
+and reused the mixer's track ID for the first audio track. The writer now creates
+all three groups, distinct track IDs, mixer connections, per-track panners,
+transition containers, a persistent link container, master logging and node IDs,
+mono/stereo master channel mappings, and a sequence zero point when known.
+Empty containers do not recreate transitions or linked selections.
+
+The reader now keeps an audio cut's own angle and group-zero lane selector separate
+from the selected video angle. For a unique routed source lane and a 1× trim, the
+writer intersects the cut with recording coverage, preserves sample offsets and
+reports uncovered time. It leaves the source sequence and multicam video intact.
+This produces editable recording clips, **not** a switchable multicam audio bus.
+Unsupported selectors, ambiguous lanes and missing coverage are not filled using
+the active camera or microphone names.
+
+| Full project | Sequences | Used media | Video items | Audio before → now | Historical audio | Individual projects |
+|---|---:|---:|---:|---:|---:|---:|
+| GEORGE | 4 | 4 | 99 | 104 → 108 | 102 (V8) | 3 |
+| EVAN | 6 | 12 | 152 | 150 → 159 | 160 (V7) | 5 |
+| Boomers | 4 | 64 | 3,736 | 9,026 → 9,026 | 10,454 (failed V45) | 1 |
+
+Counts include dependency sequences. All 12 outputs reopened in the local reader
+with unique object identities and no dangling numeric or UUID references. On the
+three full files, no same-track overlap or out-point beyond the writer's declared
+source duration was found. Declared durations are not independent media probes.
+
+- GEORGE: all 99 video ranges match V8 within one 48 kHz sample. In the Moment has
+  two source tracks with two selectors each in opposite orders. Splitting both
+  produces 12 rather than six audio placements. Check for doubled sound and pan.
+- EVAN multicam edit: seven video placements and trims match the Resolve XML exactly.
+  Eight audio edits now replace zero. Recording names and bounds match V7 within
+  one 48 kHz sample **ignoring order**. The decoded order is LAV then BOOM, unlike
+  V7's name sort. Check this in Resolve and Premiere. The PULL timeline specifies
+  one lane, not the two manufactured by V7. Its selected source has about 276.57 s
+  outside coverage; silence needs editorial review.
+- Boomers: one editorial timeline and three compounds, not four editorial exports.
+  The full report flags 56 omitted generators and one inferred source range.
+  Multi-channel recordings, mixing, markers, title content, transitions, effects,
+  disabled tracks, bins and unused media still need review. Do not treat V45's
+  higher item count as a target independent of the actual routing.
+- Standalone EVAN DRT: the editorial sequence declares 0 × 0. The reader refuses it
+  rather than borrowing the multicam's geometry. Use the matching DRP and select
+  the edit. This does not demonstrate general standalone DRT support.
+
+## Boomers desktop regression — primary acceptance case
+
+The XML beside the DRP spans 18,835 frames at 24 fps and shares no file names
+with the decoded media pool. Boomers' main timeline extends to frame 463,284 at
+24000/1001 fps. Do not compare these as two exports of the same edit.
+
+Run `PYTHONPATH=src python -m unittest discover -s tests -p test_native_references.py -k boomers -v`.
+The test invokes the desktop export worker without a graphical display and reads
+both outputs back. It compares sequence geometry, frame rate, zero point, track
+order, non-generator clip kinds, media or nested sequence names, record ranges
+and known source trims to the decoded DRP model at Premiere tick precision.
+The full project contains four sequences; the standalone edit contains three,
+including the two referenced compounds. The main edit has 30 decoded tracks.
+This does not independently verify the Resolve decoder, audio playback or Adobe's loader.
+
+## Reproduction and release gate
+
+Run `PYTHONPATH=src python -m unittest discover -s tests -v` from the checkout.
+[Reference tests](../tests/test_native_references.py) skip when the private files
+are absent. Synthetic tests exercise ambiguous audio, gaps, exact sample trims,
+master IDs, track groups and timecode. Keep fixture files and reports private.
+
+1. On a copy, open the **full 92 Boomers project** in Premiere Pro 26 first. Record
+   exact build, OS, error text and whether the failure precedes the relink prompt.
+   Compare the standalone Timeline 1 output next. If both are rejected, compare
+   a blank sequence, a single video clip, a mono WAV and a
+   nested cut separately in that same build before changing more schema fields.
+2. Relink originals. Compare first and last frames, cuts, sync and waveforms at
+   audio-angle changes. Solo each microphone independently. Switch video without
+   changing audio, and drag the multicam source into a new sequence.
+3. Check all full and individual projects for expected bins, sequences, dependencies,
+   track order, timecode, routing, missing media and omissions listed in the report.
+   Save as a new file, close and reopen. Use EVAN as a known-opening control.
+4. Do not promote the writer based on XML validity, item counts or local readback.
+   Reconcile every material difference against the original edit and record native
+   acceptance separately for each supported build and scenario.
