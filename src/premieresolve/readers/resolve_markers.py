@@ -153,8 +153,7 @@ def _decompress(data: bytes) -> bytes:
         raise ValueError("Zstandard decompression failed or exceeded size limit") from exc
 
 
-def _decompress_with_library(data: bytes) -> bytes:
-    """Fallback when the zstandard package is absent: load a system or bundled libzstd."""
+def _library_decoder():
     candidates = _zstd_library_candidates()
     if not candidates:
         raise ValueError("Zstandard library is unavailable")
@@ -171,10 +170,18 @@ def _decompress_with_library(data: bytes) -> bytes:
     is_error.argtypes = (ctypes.c_size_t,)
     is_error.restype = ctypes.c_uint
     output = ctypes.create_string_buffer(_MAX_MARKER_BYTES)
-    result = decompress(output, len(output), data, len(data))
-    if is_error(result):
-        raise ValueError("Zstandard decompression failed or exceeded size limit")
-    return output.raw[:result]
+
+    def decode(data: bytes) -> bytes:
+        result = decompress(output, len(output), data, len(data))
+        if is_error(result):
+            raise ValueError("Zstandard decompression failed or exceeded size limit")
+        return output[:result]
+
+    return decode
+
+
+def _decompress_with_library(data: bytes) -> bytes:
+    return _library_decoder()(data)
 
 
 def _fields(data: bytes) -> list[tuple[int, int, int | bytes]]:

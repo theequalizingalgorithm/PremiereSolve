@@ -90,6 +90,7 @@ class PremiereSolveWindow:
         self.destination = tk.StringVar()
         self.media_folder = tk.StringVar()
         self.media_roots: list[str] = []
+        self.lut_overrides: dict[str, str] = {}
         self.media_menu = tk.Menu(self.root, tearoff=False)
         self.status = tk.StringVar(value="Choose a project to start.")
         self.result_queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -98,6 +99,8 @@ class PremiereSolveWindow:
         self.export_folder: Path | None = None
         self._resize_timer = None
         self._progress_timer = None
+        self._stage = 0.0
+        self._fill = 0.0
         self._format = None
         self._build_layout(drop_files_type)
         self._poll_timer = None
@@ -134,6 +137,7 @@ class PremiereSolveWindow:
         self.export_button = GlassButton(self.canvas, "Export project  →", self._start_export,
                                          accent=True, state="disabled")
         self.inventory_button = GlassButton(self.canvas, "Media inventory", self._start_inventory)
+        self.lut_button = GlassButton(self.canvas, "Link LUTs", self._start_luts, state="disabled")
         self.open_button = GlassButton(self.canvas, "Open folder", self._open_export_folder, state="disabled")
         self.fields = []
         for value in (self.destination, self.media_folder):
@@ -227,6 +231,7 @@ class PremiereSolveWindow:
         self._text(58, 471, "", 14, MUTED, width=width - 330, tags="status")
         self._update_status()
         self._text(58, 558, "Activity", 18, bold=True)
+        self.lut_button.place_on(image, width - 490, 540, 114, 36)
         self.inventory_button.place_on(image, width - 360, 540, 164, 36)
         self.open_button.place_on(image, width - 184, 540, 128, 36)
         self._text(58, 602, "Export details and media reports will appear here.", 14, MUTED, tags="empty")
@@ -262,9 +267,16 @@ class PremiereSolveWindow:
     def _progress(self):
         self.canvas.delete("progress")
         if self.busy:
-            span = self.canvas.winfo_width() - 208
-            left = 56 + round(span * (1 - math.cos(time.monotonic() * 3)) / 2)
-            self.canvas.create_line(left, 434, left + 96, 434, width=2, fill=CYAN, tags="progress")
+            span = max(100, self.canvas.winfo_width() - 112)
+            self._fill += (self._stage - self._fill) * 0.12
+            edge = 56 + span * self._fill
+            for end, color, thickness in ((56 + span, "#314766", 9), (edge, "#42bcd6", 7)):
+                self.canvas.create_line(56, 432, end, 432, width=thickness, capstyle="round",
+                                        fill=color, tags="progress")
+            pulse = (1 - math.cos(time.monotonic() * 3)) / 2
+            left = edge + (56 + span - edge) * pulse * 0.82
+            self.canvas.create_line(left, 432, left + (56 + span - edge) * 0.18, 432,
+                                    width=5, capstyle="round", fill=CYAN, tags="progress")
             self._progress_timer = self.root.after(24, self._progress)
 
     def _on_drop(self, event: object) -> None:
@@ -283,6 +295,8 @@ class PremiereSolveWindow:
     def _set_input(self, path: Path) -> None:
         if self.busy:
             return
+        self.lut_overrides.clear()
+        self.lut_button.configure(state="disabled")
         self._format = None
         self.export_folder = None
         self.report_text = ""
@@ -308,6 +322,7 @@ class PremiereSolveWindow:
         if detected is ProjectFormat.PREMIERE:
             self.status.set("Ready to export FCP 7 XML.")
         else:
+            self.lut_button.configure(state="normal")
             self.status.set("Ready to export a Premiere Pro project.")
 
     def _browse_destination(self) -> None:
@@ -316,7 +331,7 @@ class PremiereSolveWindow:
             self.destination.set(folder)
 
     def _browse_media(self) -> None:
-        folder = filedialog.askdirectory(title="Choose folder containing missing media")
+        folder = filedialog.askdirectory(title="Choose a media or LUT folder")
         if folder and folder not in self.media_roots:
             self.media_roots.append(folder)
             self._update_media_folders()
@@ -361,10 +376,10 @@ class PremiereSolveWindow:
             self._show_result("error", "Choose an existing destination folder.")
             return
         self._set_busy(True)
-        self.status.set("Exporting...")
+        self.status.set("Reading project…")
         threading.Thread(
             target=self._export_worker,
-            args=(source, destination, tuple(self.media_roots)),
+            args=(source, destination, tuple(self.media_roots), self._queue_progress, self.lut_overrides.copy()),
             daemon=True,
         ).start()
 
@@ -379,13 +394,106 @@ class PremiereSolveWindow:
         self.status.set("Reading media identities and timeline usage...")
         threading.Thread(target=self._inventory_worker, args=(source,), daemon=True).start()
 
+    def _start_luts(self):
+        if self.busy:
+            return
+        self._set_busy(True)
+        self.status.set("Reading active grades and locating LUTs…")
+        threading.Thread(target=self._lut_worker, daemon=True, args=(
+            Path(self.input_path.get()), tuple(map(Path, self.media_roots)), self.lut_overrides.copy(),
+        )).start()
+
+    def _lut_worker(self, source, folders, overrides):
+        from premieresolve.converters.luts import grade_items, link_luts
+
+        try:
+            project, _ = _read_source_project(source)
+            _, report = link_luts(project, source, folders, overrides)
+            assets = {asset.id: asset.name for asset in project.assets}
+            rows = [(clip.id, f"{seq.name}  V{track.index + 1}  ·  frame {round(clip.record_start.in_rate(seq.frame_rate))}"
+                     f"  ·  {assets.get(clip.media_id, clip.kind.value)}  ·  {', '.join(clip.lut_names)}")
+                    for seq, track, clip in grade_items(project)]
+            self.result_queue.put(("luts", (rows, report)))
+        except Exception as exc:
+            self.result_queue.put(("error", f"Could not inspect grades: {exc}"))
+
+    def _show_luts(self, rows, report):
+        if not rows:
+            self.status.set("No active clip grades detected.")
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Link LUTs · PremiereSolve")
+        dialog.geometry("850x520")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        self.status.set("LUT assignments apply to the next export.")
+        tabs = ttk.Notebook(dialog)
+        tabs.pack(fill="both", expand=True, padx=14, pady=10)
+        clip_ids = {key for key, _ in rows}
+        sources = [(entry["name"], f"{entry['name']}  ·  {entry['clips']} clips  ·  {entry['status']}  "
+                    f"{entry['path'] or ''}") for entry in report if entry["name"] not in clip_ids]
+
+        def page(title, items, hint):
+            frame = ttk.Frame(tabs)
+            tabs.add(frame, text=title)
+            ttk.Label(frame, text=hint, wraplength=760).pack(anchor="w", pady=8)
+            search = tk.StringVar()
+            ttk.Label(frame, text="Filter by name, timeline or frame").pack(anchor="w")
+            ttk.Entry(frame, textvariable=search).pack(fill="x", pady=5)
+            buttons = ttk.Frame(frame)
+            buttons.pack(side="bottom", fill="x", pady=8)
+            listing = tk.Listbox(frame, selectmode="extended", exportselection=False)
+            scroll = ttk.Scrollbar(frame, command=listing.yview)
+            scroll.pack(side="right", fill="y")
+            listing.configure(yscrollcommand=scroll.set)
+            listing.pack(fill="both", expand=True)
+            visible = []
+
+            def refresh(*args):
+                visible.clear()
+                listing.delete(0, "end")
+                query = search.get().casefold()
+                for key, label in items:
+                    if query in label.casefold():
+                        visible.append(key)
+                        prefix = f"[{Path(self.lut_overrides[key]).name}]  " if key in self.lut_overrides else ""
+                        listing.insert("end", prefix + label)
+
+            def assign(clear=False):
+                selected = [visible[index] for index in listing.curselection()]
+                if not selected:
+                    return
+                path = None if clear else filedialog.askopenfilename(parent=dialog, title="Choose a 3D LUT",
+                                                                     filetypes=[("3D LUT", "*.cube *.CUBE")])
+                if not clear and not path:
+                    return
+                for key in selected:
+                    if clear:
+                        self.lut_overrides.pop(key, None)
+                    else:
+                        self.lut_overrides[key] = path
+                refresh()
+
+            search.trace_add("write", refresh)
+            ttk.Button(buttons, text="Choose cube…", command=assign).pack(side="left")
+            ttk.Button(buttons, text="Clear override", command=lambda: assign(True)).pack(side="left")
+            ttk.Button(buttons, text="Done", command=dialog.destroy).pack(side="right")
+            refresh()
+
+        page("Source LUTs", sources, "Choose a replacement for all uses of a LUT. Detection results are from the last scan.")
+        page("Finished grades", rows, "Select one or more clips. A cube exported from Resolve replaces the input LUT; it is not stacked on top.")
+
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
+        self._fill = 0.0
+        self._stage = 0.05 if busy else 0.0
         if self._poll_timer is not None:
             self.root.after_cancel(self._poll_timer)
         self._poll_timer = self.root.after(100, self._poll_results) if busy else None
         state = "disabled" if busy else "normal"
         self.export_button.configure(state="disabled" if busy or not self._format else "normal")
+        self.lut_button.configure(state="normal" if not busy and self._format in (
+            ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE) else "disabled")
         for control in (self.inventory_button, self.browse_button, self.folder_button,
                         self.media_button, self.fields[0]):
             control.configure(state=state)
@@ -408,9 +516,14 @@ class PremiereSolveWindow:
         except Exception:
             self.result_queue.put(("error", _error_message("media inventory", source, traceback.format_exc())))
 
-    def _export_worker(self, source: Path, destination: Path, media_folder: str | tuple[str, ...]) -> None:
+    def _queue_progress(self, fraction: float, label: str) -> None:
+        self.result_queue.put(("progress", (fraction, label)))
+
+    def _export_worker(self, source: Path, destination: Path, media_folder: str | tuple[str, ...],
+                       progress=None, lut_overrides=None) -> None:
         try:
             from premieresolve.converters.relink import media_availability, relink_missing_media
+            from premieresolve.converters.luts import link_luts
             from premieresolve.converters.sequence_selection import select_editorial_sequence
             from premieresolve.writers.fcp7 import write_fcp7_xml
             from premieresolve.writers.premiere import write_premiere_project
@@ -427,8 +540,13 @@ class PremiereSolveWindow:
                 else:
                     warnings += (f"Media folder not found: {folder}. This folder was skipped.",)
             if available:
+                if progress:
+                    progress(0.22, "Searching media folders…")
                 project, relink_warnings = relink_missing_media(project, *available)
                 warnings += relink_warnings
+            project, lut_report = link_luts(project, source, available, lut_overrides or {})
+            if progress:
+                progress(0.38, "Writing project…")
             if project.native_format in {"drp", "drt"}:
                 package = _unique_directory(destination / source.stem)
                 package.mkdir(parents=True)
@@ -440,7 +558,10 @@ class PremiereSolveWindow:
                 if project.native_format == "drp":
                     timeline_dir = package / "Timelines"
                     timeline_dir.mkdir()
-                    for sequence in (item for item in project.sequences if item.is_editorial):
+                    edits = [item for item in project.sequences if item.is_editorial]
+                    for index, sequence in enumerate(edits):
+                        if progress:
+                            progress(0.65 + 0.3 * index / len(edits), f"Writing timeline {index + 1} of {len(edits)}…")
                         path = _unique_file(timeline_dir / f"{_safe_name(sequence.name)}.prproj")
                         entry = {"sequence_name": sequence.name, "path": str(path)}
                         try:
@@ -460,12 +581,21 @@ class PremiereSolveWindow:
                 report = write_fcp7_xml(project, output, source_warnings=warnings, allow_lossy=True)
                 main_report = report.to_dict()
                 timelines = []
+            if progress:
+                progress(0.96, "Checking media and saving report…")
             summary = {
                 "app_version": __version__,
                 "source": str(source),
                 "folder": str(folder),
                 "project": main_report,
                 "media_availability": media_availability(project),
+                "luts": lut_report,
+                "timeline_markers": [
+                    {"sequence": sequence.name, "frame": round(marker.time.in_rate(sequence.frame_rate)),
+                     "name": marker.name, "color": marker.color, "note": marker.comment,
+                     "duration_frames": round(marker.duration.in_rate(sequence.frame_rate)) if marker.duration else 0}
+                    for sequence in project.sequences for marker in sequence.markers
+                ],
                 "timelines": timelines,
             }
             report_path = _unique_file(folder / f"{source.stem}.report.json")
@@ -484,10 +614,18 @@ class PremiereSolveWindow:
         except queue.Empty:
             self._poll_timer = self.root.after(100, self._poll_results)
             return
+        if kind == "progress":
+            self._stage, label = payload
+            self.status.set(label)
+            self._poll_timer = self.root.after(10, self._poll_results)
+            return
         self._set_busy(False)
         self._show_result(kind, payload)
 
     def _show_result(self, kind: str, payload: object) -> None:
+        if kind == "luts":
+            self._show_luts(*payload)
+            return
         if kind == "error":
             self.status.set("Export failed. See the message below.")
             self._write_output([("error", str(payload))])
@@ -539,6 +677,11 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
         state = "written" if report.get("succeeded") else "failed"
         lines.append(("muted", f"  {timeline['sequence_name']}: {state}  ({timeline['path']})"))
     media = summary.get("media_availability", {})
+    if summary.get("luts"):
+        lines.append(("heading", "Color · LUT assignments"))
+        for entry in summary["luts"][:20]:
+            lines.append(("muted" if entry["status"] == "linked" else "unsupported",
+                          f"{entry['name']} · {entry['clips']} clip(s) · {entry['status']}"))
     if media.get("total"):
         lines.append(("heading", f"Media found on this computer: {media['found']} of {media['total']}"))
         for asset in media["unavailable"][:20]:

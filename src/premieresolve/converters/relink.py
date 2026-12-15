@@ -45,6 +45,13 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
         if not any(folder.is_relative_to(root) for root in roots):
             roots = [root for root in roots if not root.is_relative_to(folder)]
             roots.append(folder)
+    missing = {}
+    for asset in project.assets:
+        if not _available(asset.path):
+            missing[asset.id] = PureWindowsPath(asset.path or asset.name).name
+    if not missing:
+        return project, ()
+    wanted = {_name_key(name) for name in missing.values()}
     index: dict[str, list[Path]] = {}
     count = 0
     unreadable = 0
@@ -57,6 +64,9 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
     for directory, dirnames, filenames in directories:
         dirnames[:] = [name for name in dirnames if name not in _SKIPPED_DIRECTORIES]
         for filename in filenames:
+            key = _name_key(filename)
+            if key not in wanted:
+                continue
             path = Path(directory) / filename
             try:
                 if not path.is_file():
@@ -66,8 +76,8 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
                 continue
             count += 1
             if count > _MAX_MEDIA_FILES:
-                raise ValueError(f"Media folder contains more than {_MAX_MEDIA_FILES} files")
-            index.setdefault(_name_key(filename), []).append(path)
+                raise ValueError(f"Media folders contain more than {_MAX_MEDIA_FILES} matching files")
+            index.setdefault(key, []).append(path)
     warnings: list[str] = []
     if unreadable:
         warnings.append(
@@ -76,14 +86,10 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
         )
     assets = []
     for asset in project.assets:
-        if _available(asset.path):
+        if asset.id not in missing:
             assets.append(asset)
             continue
-        filename = (
-            PureWindowsPath(asset.path).name
-            if asset.path and "\\" in asset.path
-            else Path(asset.path).name if asset.path else Path(asset.name).name
-        )
+        filename = missing[asset.id]
         candidates = index.get(_name_key(filename), [])
         exact = [path for path in candidates if path.name == filename]
         matches = exact or candidates

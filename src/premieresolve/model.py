@@ -235,6 +235,9 @@ class Clip:
     raw_native_data: bytes | None = None
     selected_audio_lane: tuple[str, int] | None = None
     enabled: bool = True
+    lut_names: tuple[str, ...] = ()
+    grade_version: str | None = None
+    lut_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.record_end.seconds <= self.record_start.seconds:

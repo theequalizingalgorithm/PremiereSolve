@@ -27,6 +27,10 @@ class PremiereWriterTests(unittest.TestCase):
         self.assertEqual(root.findtext("MasterClip[IsAdjustmentLayer]/IsAdjustmentLayer"), "true")
         self.assertEqual(root.findtext("VideoClip[AdjustmentLayer]/AdjustmentLayer"), "true")
         self.assertEqual(root.findtext("VideoClipTrackItem/ClipTrackItem/IsMuted"), "true")
+        chain_ref = root.find("VideoClipTrackItem/ClipTrackItem/ComponentOwner/Components").get("ObjectRef")
+        chain = root.find(f"VideoComponentChain[@ObjectID='{chain_ref}']")
+        self.assertEqual(chain.findtext("DefaultMotion"), "true")
+        self.assertEqual(chain.findtext("DefaultOpacity"), "true")
         self.assertEqual(root.findtext("VideoStream/FrameRect"), "0,0,3840,2160")
         result = actual.sequences[0].tracks[0].clips[0]
         self.assertFalse(result.enabled)

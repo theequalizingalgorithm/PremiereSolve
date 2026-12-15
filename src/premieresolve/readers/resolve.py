@@ -14,7 +14,7 @@ from premieresolve.detect import detect_format
 from premieresolve.formats import ProjectFormat, UnsupportedFormatError
 from premieresolve.model import (
     AudioSourceReference, Clip, ClipKind, MediaAsset, MulticamAngle, MulticamSource, Project,
-    ProjectBin, Sequence, Time, Track,
+    EffectParameter, Keyframe, ProjectBin, Sequence, Time, Track, Transform,
 )
 from premieresolve.readers.resolve_audio import (
     decode_selector_address, read_audio_info_channel_count, read_audio_info_frame_count,
@@ -23,6 +23,7 @@ from premieresolve.readers.resolve_audio import (
     read_keyed_dictionary, read_media_pool_path,
 )
 from premieresolve.readers.resolve_markers import _decompress, _fields, read_timeline_markers
+from premieresolve.readers.resolve_grades import GradeReader
 from premieresolve.versions import read_resolve_version
 
 _MAX_XML_BYTES = 128 * 1024 * 1024
@@ -41,6 +42,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
     if kind not in {ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE}:
         raise UnsupportedFormatError("Input is not a Resolve project or timeline")
     warnings = ["Resolve timeline timecode labels are not decoded."]
+    grades = GradeReader()
     documents: list[ET.Element] = []
     project_xml: bytes | None = None
     with zipfile.ZipFile(source) as archive:
@@ -342,6 +344,9 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                                 "generator item has no valid timing; omitted."
                             ))
                             continue
+                        if generated_kind == ClipKind.ADJUSTMENT:
+                            generator = _with_motion(generator, item, rate, warnings)
+                            generator = grades.read(generator, item)
                         if origin is not None:
                             generator = _shift_to_origin(generator, origin, rate, name, warnings)
                         lanes.setdefault(0, []).append(generator)
@@ -358,6 +363,9 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                     )
                     if clip is None:
                         continue
+                    if item.tag == "Sm2TiVideoClip":
+                        clip = _with_motion(clip, item, rate, warnings)
+                        clip = grades.read(clip, item)
                     if _parse_int(item.findtext("Flags"), 0) & 2:
                         clip = replace(clip, enabled=False)
                     routes = None
@@ -427,6 +435,8 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                 record_origin=None if origin is None else Time.at_rate(origin, rate),
             )
         )
+    if grades.failed:
+        warnings.append(SourceOmission(f"Could not decode {grades.failed} active grade records; check LUTs in Resolve."))
     if marker_blobs:
         warnings.append(
             "Resolve timeline markers belonging to unreadable sequences were not decoded."
@@ -632,6 +642,69 @@ def _read_multicam_angle(text: str | None) -> str:
     if not name.strip():
         raise ValueError("selected angle name is empty")
     return name
+
+
+def _motion_values(data: bytes, origin: Fraction, rate: Fraction) -> EffectParameter:
+    if len(data) == 11 and data[:3] == b"\x0a\x09\x11":
+        values = [(0, struct.unpack_from("<d", data, 3)[0])]
+    else:
+        if len(data) < 20 or int.from_bytes(data[:4], "big", signed=True) != 4 - len(data):
+            raise ValueError("unknown motion data")
+        values = []
+        offset = 4
+        while offset < len(data):
+            frame, mode, value = struct.unpack_from("<iId", data, offset)
+            if mode not in (0x000c0000, 0x000d0000) or (values and frame <= values[-1][0]):
+                raise ValueError("unsupported motion keys")
+            offset += 64 if mode == 0x000d0000 else 16
+            if offset > len(data):
+                raise ValueError("truncated motion keys")
+            values.append((frame, value))
+    if any(not math.isfinite(value) or abs(value) > 100 for _, value in values):
+        raise ValueError("invalid motion value")
+    keys = tuple(Keyframe(Time.at_rate(frame - origin, rate), value)
+                 for frame, value in values) if len(values) > 1 else ()
+    return EffectParameter("", values[0][1], keys)
+
+
+def _with_motion(clip: Clip, item: ET.Element, rate: Fraction, warnings: list[str]) -> Clip:
+    text = item.findtext("EffectFiltersBA")
+    if not text:
+        return clip
+    try:
+        data = bytes.fromhex(text)
+        if len(data) < 9 or struct.unpack_from(">II", data) != (2, len(data) - 8) or data[8] not in (128, 129):
+            raise ValueError("unknown effect envelope")
+        payload = _decompress(data[9:]) if data[8] == 129 else data[9:]
+        origin = _parse_frame_position(item.findtext("In") or "0")
+        params = {}
+        for number, wire, block in _fields(payload):
+            if (number, wire) != (1, 2):
+                raise ValueError("unknown effect block")
+            fields = _fields(block)
+            if (1, 0, 4) not in fields:
+                warnings.append(SourceOmission(f"{clip.id}: non-motion filter not transferred."))
+                continue
+            for field, kind, raw in fields:
+                if (field, kind) != (9, 2) or not raw:
+                    continue
+                parts = _fields(raw)
+                if len(parts) != 2 or parts[0][:2] != (1, 0) or parts[0][2] not in (40, 41, 42, 43):
+                    continue
+                if parts[1][:2] not in ((3, 2), (10, 2)):
+                    raise ValueError("unknown motion parameter")
+                params[parts[0][2]] = _motion_values(parts[1][2], origin, rate)
+        if not params:
+            return clip
+        def axis(identifier, name, default):
+            return replace(params[identifier], name=name) if identifier in params else EffectParameter(name, default)
+        return replace(clip, transform=Transform(
+            position=(axis(40, "Resolve X", 0), axis(41, "Resolve Y", 0)),
+            scale=(axis(42, "Resolve Zoom X", 1), axis(43, "Resolve Zoom Y", 1)),
+        ))
+    except (ValueError, struct.error) as exc:
+        warnings.append(SourceOmission(f"{clip.id}: could not map Resolve motion: {exc}."))
+        return clip
 
 
 def _read_generator(item: ET.Element, rate: Fraction, kind: ClipKind) -> Clip | None:
@@ -912,29 +985,24 @@ def _read_clip(
 def _read_video_info(info: ET.Element) -> tuple[int, int, Fraction, int] | None:
     """Return (width, height, frame rate, frame count) from a BtVideoInfo record, or None.
 
-    Resolve stores the frame width in the geometry resolution (bytes 4 to 8, big-endian)
-    and the frame size as width * height * 4 + 16384 bytes. The rate is a little-endian
-    double, and the frame count is the time record's NumFrames.
+    Use explicit geometry rather than inferring pixel dimensions from storage size.
     """
     try:
         geometry = read_keyed_dictionary(bytes.fromhex(info.findtext("Geometry") or ""))
         time_record = read_keyed_dictionary(bytes.fromhex(info.findtext("Time") or ""))
         resolution = geometry.get("Resolution")
-        frame_size = geometry.get("FrameSize")
         rate_bytes = time_record.get("FrameRate")
         frames = time_record.get("NumFrames")
-        if not (isinstance(resolution, bytes) and len(resolution) >= 8):
+        if not isinstance(resolution, bytes):
             return None
-        if not (isinstance(frame_size, int) and isinstance(rate_bytes, bytes) and isinstance(frames, int)):
+        if not (isinstance(rate_bytes, bytes) and isinstance(frames, int)):
             return None
-        width = int.from_bytes(resolution[4:8], "big")
+        width, height = _decode_resolution(resolution.hex())
         rate = _decode_rate(rate_bytes[:8].hex())
     except (ValueError, TypeError):
         return None
-    payload = frame_size - 16384
-    if width <= 0 or payload <= 0 or payload % (4 * width) or frames <= 0:
+    if frames <= 0:
         return None
-    height = payload // (4 * width)
     return width, height, rate, frames
 
 

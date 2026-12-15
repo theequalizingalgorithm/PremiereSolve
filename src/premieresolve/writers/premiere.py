@@ -17,6 +17,7 @@ from premieresolve.readers.premiere import MARKER_COLORS, TICKS_PER_SECOND
 from premieresolve.versions import select_writer_profile
 from premieresolve.validation import validate_project
 from premieresolve.writers.premiere_settings import PROJECT_SETTINGS_OBJECTS, PROJECT_SETTINGS_REFS
+from premieresolve.writers.lumetri import add_lumetri
 
 
 _CLASSES = {
@@ -56,6 +57,9 @@ _CLASSES = {
     "VideoStream": ("a36e4719-3ec6-4a0c-ab11-8b4aab377aa5", "23", False),
     "AudioStream": ("0b5cf52f-2b85-4863-890b-8844b64ecfe9", "8", False),
     "VideoComponentChain": ("0970e08a-f58f-4108-b29a-1a717b8e12e2", "3", False),
+    "VideoFilterComponent": ("d10da199-beea-4dd1-b941-ed3a78766d50", "9", False),
+    "PointComponentParam": ("ca81d347-309b-44d2-acc7-1c572efb973c", "4", False),
+    "VideoComponentParam": ("fe47129e-6c94-4fc0-95d5-c056a517aaf3", "10", False),
     "AudioComponentChain": ("3cb131d1-d3c0-47ae-a19a-bdf75ea11674", "4", False),
     "Markers": ("bee50706-b524-416c-9f03-b596ce5f6866", "4", False),
     "Marker": ("a45508e0-3ff7-4d04-90a7-2e0dfff4c910", "3", False),
@@ -99,6 +103,12 @@ class _Builder:
         self.audio_channels: dict[ET.Element, tuple[int, ...]] = {}
         self.quantized = 0
         self.frame_size = (1920, 1080)
+        self.video_sizes = {}
+        self.marker_collections = {}
+        self.motion_count = 0
+        self.lut_count = 0
+        self.missing_luts = Counter()
+        self.grade_count = 0
         # Object versions from the writer profile; empty means the _CLASSES defaults.
         self.class_versions: dict[str, str] = {}
 
@@ -143,8 +153,9 @@ class _Builder:
         _versioned(component, "Components")
         return chain
 
-    def sequence_markers(self, sequence: ET.Element, markers: tuple[Marker, ...]) -> None:
+    def sequence_markers(self, sequence: ET.Element, markers: tuple[Marker, ...], rate: Fraction) -> None:
         collection = self.object("Markers")
+        self.marker_collections[sequence] = collection
         self.ref(_versioned(sequence, "MarkerOwner"), "Markers", collection)
         entries = _versioned(collection, "Markers")
         records = sorted(((str(uuid.uuid4()), marker) for marker in markers), key=lambda x: x[0])
@@ -165,7 +176,7 @@ class _Builder:
                     "mKey": f"keywordExtDVAv1_{uuid.uuid4()}",
                     "mValue": json.dumps({"color": MARKER_COLORS[marker.color]}),
                 }]
-            if marker.duration is not None:
+            if marker.duration is not None and marker.duration.in_rate(rate) > 1:
                 data["mDuration"] = {"ticks": self.ticks(marker.duration)}
             if marker.comment is not None:
                 data["mComment"] = marker.comment
@@ -173,7 +184,7 @@ class _Builder:
                 data["mLocation"] = marker.location
             if marker.target is not None:
                 data["mTarget"] = marker.target
-            _node(record, "DVAMarker", json.dumps({"DVAMarker": data}, ensure_ascii=False))
+            _node(record, "DVAMarker", json.dumps({"DVAMarker": data}, ensure_ascii=False, separators=(",", ":")))
         _node(collection, "ByGUID", "byGUID")
         _node(collection, "LastMetadataState", "00000000-0000-0000-0000-000000000000")
         _node(collection, "LastContentState", "00000000-0000-0000-0000-000000000000")
@@ -181,6 +192,8 @@ class _Builder:
     def source(self, kind: str, target: ET.Element, duration: int) -> ET.Element:
         sequence = target.tag == "Sequence"
         source = self.object(f"{kind}{'Sequence' if sequence else 'Media'}Source")
+        if kind == "Video" and target in self.marker_collections:
+            self.marker_collections[source] = self.marker_collections[target]
         core = _versioned(source, "SequenceSource" if sequence else "MediaSource", 4)
         _versioned(core, "Content", 10)
         self.ref(core, "Sequence" if sequence else "Media", target)
@@ -192,6 +205,8 @@ class _Builder:
     ) -> ET.Element:
         clip = self.object(f"{kind}Clip")
         core = _versioned(clip, "Clip", 18)
+        if source in self.marker_collections:
+            self.ref(_versioned(core, "MarkerOwner"), "Markers", self.marker_collections[source])
         self.ref(core, "Source", source)
         _node(core, "ClipID", str(uuid.uuid4()))
         _node(core, "InUse", "true")
@@ -308,7 +323,22 @@ class _Builder:
         item = self.object(f"{kind}ClipTrackItem")
         item_core = _versioned(item, "ClipTrackItem", 8)
         owner = _versioned(item_core, "ComponentOwner")
-        self.ref(owner, "Components", self.chain(kind))
+        size = self.video_sizes.get(source, self.frame_size)
+        chain = self.video_chain(clip, size, source_start) if kind == "Video" else self.chain(kind)
+        if kind == "Video":
+            if clip.grade_version:
+                self.grade_count += 1
+            if clip.lut_paths:
+                core = chain.find("ComponentChain")
+                effects = core.find("Components")
+                if effects is None:
+                    effects = _versioned(core, "Components")
+                for effect_id, path in enumerate(clip.lut_paths, 3):
+                    add_lumetri(self, effects, path, effect_id)
+                    self.lut_count += 1
+            else:
+                self.missing_luts.update(clip.lut_names)
+        self.ref(owner, "Components", chain)
         timeline = _versioned(item_core, "TrackItem", 4)
         _node(timeline, "Start", start)
         _node(timeline, "End", end)
@@ -316,13 +346,99 @@ class _Builder:
         if not clip.enabled:
             _node(item_core, "IsMuted", "true")
         if kind == "Video":
-            width, height = self.frame_size
+            width, height = size
             _node(item, "ToneMapSettings", '{"peak":-1,"version":2}')
             _node(item, "FrameRect", f"0,0,{width},{height}")
             _node(item, "PixelAspectRatio", "1,1")
         else:
             _node(item, "ID", str(uuid.uuid4()))
         self.ref(parent, "TrackItem", item, Index=str(index))
+
+    def video_chain(self, clip: Clip, size: tuple[int, int], source_start: int) -> ET.Element:
+        chain = self.object("VideoComponentChain")
+        transform = clip.transform
+        mapped = bool(transform and tuple(axis.name for axis in transform.scale) ==
+                      ("Resolve Zoom X", "Resolve Zoom Y") and len(transform.position) == 2)
+        fit = min(self.frame_size[0] / size[0], self.frame_size[1] / size[1]) * 100
+        default = not mapped and fit == 100
+        if default:
+            _node(chain, "DefaultMotion", "true")
+        _node(chain, "DefaultOpacity", "true")
+        if default:
+            _node(chain, "DefaultMotionComponentID", 1)
+        _node(chain, "DefaultOpacityComponentID", 2)
+        core = _versioned(chain, "ComponentChain", 3)
+        if default:
+            return chain
+        motion = self.object("VideoFilterComponent")
+        self.ref(_versioned(core, "Components"), "Component", motion, Index="0")
+        component = _versioned(motion, "Component", 7)
+        params = _versioned(component, "Params")
+        position = anchor = "0.5:0.5"
+        scale = width = fit
+        animated = {}
+        uniform = True
+        if mapped:
+            self.motion_count += 1
+            horizontal, vertical = transform.position
+            zoom_x, zoom_y = transform.scale
+            position = f"{0.5 + horizontal.value}:{0.5 - vertical.value}"
+            scale, width = zoom_y.value * fit, zoom_x.value * fit
+            uniform = scale == width and zoom_x.keyframes == zoom_y.keyframes
+            for index, axis in ((2, zoom_y), (3, zoom_x)):
+                if axis.keyframes and (index == 2 or not uniform):
+                    animated[index] = [(source_start + self.ticks(key.time), key.value * fit) for key in axis.keyframes]
+            positions = sorted({key.time.seconds for axis in transform.position for key in axis.keyframes})
+            if positions:
+                animated[1] = [(source_start + self.ticks(Time(moment)),
+                                f"{0.5 + _axis_value(horizontal, moment)}:{0.5 - _axis_value(vertical, moment)}")
+                               for moment in positions]
+        for index, (name, value) in enumerate((
+            ("Position", position), ("Scale", scale), ("Scale Width", width), (" ", str(uniform).lower()),
+            ("Rotation", 0), ("Anchor Point", anchor), ("Anti-flicker Filter", 0),
+            ("Crop Left", 0), ("Crop Top", 0), ("Crop Right", 0), ("Crop Bottom", 0),
+        ), 1):
+            point = index in (1, 6)
+            param = self.object("PointComponentParam" if point else "VideoComponentParam")
+            if index == 4:
+                param.set("ClassID", "cc12343e-f113-4d3b-ae05-b287db77d461")
+            if index == 7:
+                param.set("ClassID", "a4ff2d6e-7ac2-44f8-9d52-17d9ca50e542")
+            self.ref(params, "Param", param, Index=str(index - 1))
+            _node(param, "ParameterID", index)
+            if index in (2, 3):
+                _node(param, "UpperUIBound", 200)
+            if index == 5:
+                _node(param, "ParameterControlType", 3)
+            if index in animated:
+                _node(param, "IsTimeVarying", "true")
+            _node(param, "Name", name)
+            suffix = ",0,0,0,0,0,0" + (",5,4,0,0,0,0" if point else "")
+            _node(param, "StartKeyframe", f"-91445760000000000,{value}{suffix}")
+            if index in animated:
+                _node(param, "Keyframes", "".join(f"{tick},{number}{suffix};" for tick, number in animated[index]))
+            if not point and index != 4:
+                _node(param, "UpperBound", {2: 10000, 3: 10000, 5: 32767, 7: 1}.get(index, 100))
+                _node(param, "LowerBound", -32768 if index == 5 else 0)
+        _node(component, "ID", 1)
+        _node(component, "DisplayName", "Motion")
+        _node(component, "Intrinsic", "true")
+        _node(motion, "PremiereFilterPrivateData", "AQA=", Encoding="base64",
+              BinaryHash="3805854c-243a-c4be-bd40-a8a40000000e")
+        _node(motion, "VideoFilterType", 2)
+        _node(motion, "MatchName", "AE.ADBE Motion")
+        return chain
+
+
+def _axis_value(axis, moment: Fraction) -> float:
+    keys = axis.keyframes
+    if not keys or moment <= keys[0].time.seconds:
+        return axis.value
+    for left, right in zip(keys, keys[1:]):
+        if moment <= right.time.seconds:
+            ratio = (moment - left.time.seconds) / (right.time.seconds - left.time.seconds)
+            return left.value + float(ratio) * (right.value - left.value)
+    return keys[-1].value
 
 
 def _mixer_component(builder: _Builder, parent: ET.Element, rate: Fraction,
@@ -622,7 +738,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         if origin is not None:
             _node(properties, "MZ.ZeroPoint", builder.ticks(origin))
         if sequence.markers:
-            builder.sequence_markers(record, sequence.markers)
+            builder.sequence_markers(record, sequence.markers, sequence.frame_rate)
         _versioned(_versioned(record, "PersistentGroupContainer"), "LinkContainer")
         _versioned(record, "TrackGroups")
         _node(record, "Name", sequence.name)
@@ -637,6 +753,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             sequence.name, sequences[sequence.id], {"Video", "Audio"}, duration, 2, sequence.frame_rate,
         )
         masters[("sequence", sequence.id)] = (master, sources, sequence.name)
+        builder.video_sizes[sources["Video"]] = (sequence.width, sequence.height)
         if sequence.is_multicam:
             properties = _versioned(master.find("Node"), "Properties")
             _node(properties, "Source.Monitor.Multicam.Enabled", "true")
@@ -728,6 +845,8 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             asset.audio_channel_count, asset.video_frame_rate, audio_duration,
         )
         masters[("media", asset.id)] = (master, sources, asset.name)
+        if "Video" in sources and asset.width and asset.height:
+            builder.video_sizes[sources["Video"]] = (asset.width, asset.height)
         for container in destinations.get(("asset", asset.id), [items]):
             builder.ref(container, "Item", builder.item(asset.name, master), Index=str(len(container)))
 
@@ -738,8 +857,8 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             masters[("adjustment", sequence.id)] = _adjustment_master(builder, sequence, items)
             report.issues.append(ConversionIssue(
                 IssueSeverity.LOSS, "adjustment-effects-not-mapped",
-                f"{sequence.name!r}: wrote {count} adjustment layers with timing only; "
-                "Resolve grades and effects were not transferred.", sequence.id,
+                f"{sequence.name!r}: wrote {count} adjustment layers. Check motion against Resolve; "
+                "grades and other effects are not transferred.", sequence.id,
             ))
     _node(project_object, "NextID", builder.next_node_id)
     if unlocated_media:
@@ -945,6 +1064,27 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             IssueSeverity.WARNING, "time-quantized",
             f"{builder.quantized} time values were rounded to Premiere ticks.",
         ))
+    for name, count in builder.missing_luts.items():
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "missing-lut", f"{name}: not applied to {count} clip(s). Use Link LUTs and export again.",
+        ))
+    if builder.grade_count:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.UNSUPPORTED, "resolve-node-grades",
+            f"{builder.grade_count} active grade(s): only linked cubes transfer, not Resolve node operations. "
+            "Use Link LUTs to replace a clip's input LUT with a finished grade cube.",
+        ))
+    if builder.lut_count:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.WARNING, "lumetri-luts", f"Wrote {builder.lut_count} Lumetri input LUT effect(s). "
+            "Keep cube files in place and verify the result in Premiere.",
+        ))
+    if builder.motion_count:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.WARNING, "motion-review",
+            f"Mapped position and zoom on {builder.motion_count} clips. Check framing, adjustment "
+            "layer playback and linearized keyframes in Premiere.",
+        ))
     marker_count = sum(len(sequence.markers) for sequence in project.sequences)
     if marker_count:
         report.issues.append(ConversionIssue(
@@ -983,12 +1123,11 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         "Open the project in Premiere to verify playback, settings, effects and audio routing. "
         "Writing the file does not verify Premiere compatibility.",
     ))
-    payload = ET.tostring(builder.root, encoding="utf-8", xml_declaration=True)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open("xb") as stream:
         try:
             with gzip.GzipFile(fileobj=stream, mode="wb", mtime=0) as compressed:
-                compressed.write(payload)
+                ET.ElementTree(builder.root).write(compressed, encoding="utf-8", xml_declaration=True)
             stream.flush()
             os.fsync(stream.fileno())
         except OSError:

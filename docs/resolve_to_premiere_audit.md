@@ -100,6 +100,19 @@ source duration was found. Declared durations are not independent media probes.
 
 ## Boomers desktop regression — primary acceptance case
 
+The editor confirmed Premiere playback and general editability, and GEORGE
+multicam switching. The tested export still lacked editable Motion controls,
+displayed zoomed footage, showed no timeline markers, and contained adjustment
+layers without their treatment. Media relinked successfully after searching.
+
+The subsequent local writer maps source geometry, fit, and observed Resolve
+position/zoom records. Tests check GEORGE's 50% scale and Boomers' 76 adjustment
+transforms (63 animated), not Premiere rendering. Compare framing, vertical
+position, adjustment-layer compositing and interpolation in Premiere. Check all
+nine Boomers markers against the report's timeline-relative frame numbers;
+one-frame markers are emitted as point markers. A successful internal readback
+alone did not establish visibility in the previous release.
+
 The editor confirmed the 0.3.1 full export opens in Premiere but reported incorrect
 camera choices, partial relinking and missing layers. The returned full project
 contained 64 media items and no muted edits. The DRP stores stacked camera edits,

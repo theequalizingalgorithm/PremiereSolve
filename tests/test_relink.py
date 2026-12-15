@@ -1,12 +1,24 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from premieresolve.converters.relink import media_availability, relink_missing_media
 from premieresolve.model import MediaAsset, Project
 
 
 class RelinkTests(unittest.TestCase):
+    def test_only_matching_files_use_search_budget(self):
+        project = Project("p", "project", assets=(MediaAsset("shot", "shot.mov"),))
+        with tempfile.TemporaryDirectory() as directory, patch("premieresolve.converters.relink._MAX_MEDIA_FILES", 1):
+            for filename in ("other.mov", "shot.mov", "notes.txt"):
+                (Path(directory) / filename).touch()
+            linked, _ = relink_missing_media(project, directory)
+            self.assertEqual(linked.assets[0].path, str((Path(directory) / "shot.mov").resolve()))
+            with patch("premieresolve.converters.relink.os.walk") as walk:
+                relink_missing_media(linked, directory)
+                walk.assert_not_called()
+
     def test_multiple_roots_are_searched_together_without_double_counting_subfolders(self):
         project = Project("p", "project", assets=(
             MediaAsset("shot", "shot.mov", "/old/shot.mov"),

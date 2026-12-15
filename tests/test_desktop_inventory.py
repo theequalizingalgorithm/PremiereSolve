@@ -50,7 +50,11 @@ class DesktopExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch("premieresolve.desktop._read_source_project", return_value=(_batch_project(), ())):
             destination = Path(directory)
-            window._export_worker(Path("/shared/source.drp"), destination, "")
+            stages = []
+            window._export_worker(Path("/shared/source.drp"), destination, "",
+                                  lambda fraction, label: stages.append((fraction, label)))
+            self.assertEqual(stages, sorted(stages))
+            self.assertEqual(len(stages), 4)
             kind, summary = window.result_queue.get_nowait()
             package = destination / "source"
             self.assertEqual(kind, "export")
@@ -160,6 +164,33 @@ class DesktopSummaryTests(unittest.TestCase):
 
 
 class DesktopWindowTests(unittest.TestCase):
+    def test_lut_window_assignments_and_project_reset(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"No graphical display: {exc}")
+        self.addCleanup(root.destroy)
+        window = self._window(root)
+        with patch("premieresolve.desktop.detect_format", return_value=ProjectFormat.RESOLVE_PROJECT):
+            window._set_input(Path("first.drp"))
+            window._show_luts([("clip", "frame 20")], [
+                {"name": "show.cube", "clips": 1, "status": "missing", "path": None},
+            ])
+            dialog = next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+            tabs = dialog.winfo_children()[0]
+            for index, key in enumerate(("show.cube", "clip")):
+                tabs.select(index)
+                frame = tabs.winfo_children()[index]
+                listing = next(child for child in frame.winfo_children() if isinstance(child, tk.Listbox))
+                buttons = next(child for child in frame.winfo_children() if isinstance(child, ttk.Frame))
+                listing.selection_set(0)
+                with patch("premieresolve.desktop.filedialog.askopenfilename", return_value="/new.cube"):
+                    buttons.winfo_children()[0].invoke()
+                self.assertEqual(window.lut_overrides[key], "/new.cube")
+            dialog.destroy()
+            window._set_input(Path("second.drp"))
+            self.assertFalse(window.lut_overrides)
+
     def test_click_animation_and_busy_controls(self) -> None:
         try:
             root = tk.Tk()

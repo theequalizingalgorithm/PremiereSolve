@@ -91,6 +91,29 @@ for measured differences from the V7/V8 projects and a Premiere acceptance check
   offsets are decoded and used for routed edits. Reusable source sync relationships
   and exact mix behavior are not reproduced.
 
+## Link LUTs and finished grades
+
+Open a Resolve project and choose **Link LUTs**. The desktop app reads the active
+local grade version of each supported video or adjustment clip. It searches for
+3D `.cube` files beside the project, in its `LUTs` subfolder, in folders added
+with **Add folder**, and in common Adobe and Resolve LUT locations. It does not
+scan the whole computer. Check filename matches before exporting.
+
+- **Source LUTs**: select a name and choose a cube to replace all its uses, even
+  if the file was renamed. Duplicate matches, malformed files and missing files
+  are not applied automatically. The project still exports without them.
+- **Finished grades**: generate a 3D cube from a finished grade in Resolve, then
+  filter by timeline, frame or filename and select the desired clips. Assigning
+  a finished cube replaces the detected input LUT for those cuts only. Include
+  the input transform in the finished cube if the grade depends on it.
+- **Clear override** restores automatic matching. Assignments last until another
+  project is opened. Export again after changing a link.
+
+The writer references the selected files in clip-level Lumetri Color effects.
+Keep those files accessible. The JSON report lists matches and unresolved names.
+Verify Input LUT and playback in Premiere. This does not run Resolve's node graph,
+transfer masks or tracking, or guarantee the same input and working color spaces.
+
 ## Run the inspector
 
 Requires Python 3.11 or newer. The first slice uses only the Python standard

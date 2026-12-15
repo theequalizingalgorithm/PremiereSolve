@@ -42,6 +42,12 @@ class NativeReferenceTests(unittest.TestCase):
             kinds = [clip.kind for track in edit.tracks for clip in track.clips]
             self.assertEqual(kinds.count(ClipKind.ADJUSTMENT), 76)
             self.assertEqual(len(edit.markers), 9)
+            self.assertEqual(len(summary["timeline_markers"]), 9)
+            self.assertEqual(sorted(entry["clips"] for entry in summary["luts"]), [617, 2178])
+            layers = [clip for track in edit.tracks for clip in track.clips if clip.kind == ClipKind.ADJUSTMENT]
+            self.assertEqual(sum(bool(clip.transform) for clip in layers), 76)
+            self.assertEqual(sum(bool(clip.transform.scale[0].keyframes) for clip in layers), 63)
+            self.assertIn((3840, 2160), {(asset.width, asset.height) for asset in source.assets})
             self.assertEqual(sum(not clip.enabled for track in edit.tracks if track.kind == "video"
                                  for clip in track.clips), 1066)
             self.assertEqual(kinds.count(ClipKind.TITLE), 1)
@@ -74,7 +80,7 @@ class NativeReferenceTests(unittest.TestCase):
 
         original, exported = names(expected), names(actual)
         def markers(sequence):
-            return [(item.name, item.time.seconds, item.duration.seconds if item.duration else None,
+            return [(item.name, item.time.seconds, item.duration.in_rate(sequence.frame_rate) if item.duration else 1,
                      item.comment, item.color) for item in sequence.markers]
 
         for before, after in zip(expected.sequences, actual.sequences, strict=True):
@@ -89,6 +95,14 @@ class NativeReferenceTests(unittest.TestCase):
                 for cut, item in zip(clips, written.clips, strict=True):
                     self.assertEqual(cut.kind, item.kind)
                     self.assertEqual(cut.enabled, item.enabled)
+                    if cut.transform:
+                        self.assertIsNotNone(item.transform)
+                    if cut.kind == ClipKind.ADJUSTMENT and cut.transform:
+                        zoom = cut.transform.scale[1]
+                        scale = item.transform.scale[0]
+                        self.assertAlmostEqual(scale.value, zoom.value * 100)
+                        self.assertEqual([(key.time.seconds, key.value) for key in scale.keyframes],
+                                         [(key.time.seconds, key.value * 100) for key in zoom.keyframes])
                     if cut.selected_audio_channels:
                         self.assertEqual(cut.selected_audio_channels, item.selected_audio_channels)
                     if cut.kind is not ClipKind.ADJUSTMENT:
@@ -111,6 +125,11 @@ class NativeReferenceTests(unittest.TestCase):
             self.assertTrue(report.succeeded, report.issues)
             actual = read_premiere_project(path).project
         reference = read_premiere_project(REFERENCES / "GEORGE_V8_conversion/GEORGE_V8_FULL.prproj").project
+        angles = [clip for sequence in actual.sequences if sequence.is_multicam
+                  for track in sequence.tracks if track.kind == "video" for clip in track.clips if clip.media_id]
+        self.assertTrue(angles)
+        for clip in angles:
+            self.assertEqual(clip.transform.scale[0].value, 50)
 
         def placements(project):
             return {sequence.name.strip(): [[_timing(clip) for clip in track.clips]
