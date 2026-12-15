@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import math
 import platform
 from pathlib import Path
 import queue
@@ -9,6 +10,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, ttk
 import traceback
@@ -18,39 +20,12 @@ from premieresolve.detect import detect_format
 from premieresolve.formats import ProjectFormat, UnsupportedFormatError
 from premieresolve.model import Project
 
-# Palette taken from the PremiereSolve logo: black field, off-white type, blue and cyan
-# gradients, and the pink accent. Tk cannot draw true translucency, so the "glass" look is
-# built from layered gradients, light edges and rounded panels in these colors.
-BACKGROUND = "#05080f"
-BACKGROUND_TOP = "#0a2a57"
-GLASS = "#13213a"
-GLASS_DEEP = "#0b1526"
-GLASS_EDGE = "#2c4f7c"
-FIELD = "#0e1a2e"
-TEXT = "#eef2f7"
-MUTED = "#8fa0bb"
-BLUE = "#0078d8"
-BLUE_DEEP = "#0048c0"
-CYAN = "#00c0f0"
-PINK = "#f03078"
-
-
-def _blend(top: str, bottom: str, amount: float) -> str:
-    a = [int(top[i:i + 2], 16) for i in (1, 3, 5)]
-    b = [int(bottom[i:i + 2], 16) for i in (1, 3, 5)]
-    mixed = [round(x + (y - x) * amount) for x, y in zip(a, b)]
-    return "#%02x%02x%02x" % tuple(mixed)
-
-
-def _rounded_card(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float, radius: float) -> None:
-    """Draw a rounded glass panel with a light top edge."""
-    points = [
-        x1 + radius, y1, x2 - radius, y1, x2, y1, x2, y1 + radius,
-        x2, y2 - radius, x2, y2, x2 - radius, y2, x1 + radius, y2,
-        x1, y2, x1, y2 - radius, x1, y1 + radius, x1, y1,
-    ]
-    canvas.create_polygon(points, smooth=True, fill=GLASS, outline=GLASS_EDGE, width=1, tags="glass")
-    canvas.create_line(x1 + radius, y1 + 1, x2 - radius, y1 + 1, fill="#3d6aa3", tags="glass")
+BACKGROUND = "#0b1125"
+TEXT = "#f4f8ff"
+MUTED = "#b0c1db"
+CYAN = "#8eeaff"
+PINK = "#ff9db9"
+FONT = "Helvetica Neue" if sys.platform == "darwin" else "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
 
 
 def main() -> int:
@@ -111,204 +86,190 @@ class _StartupSplash:
 class PremiereSolveWindow:
     def __init__(self, root: tk.Tk, drop_files_type: str):
         self.root = root
-        self.root.title(f"PremiereSolve {__version__} — Alpha")
-        self.root.geometry("860x760")
-        self.root.minsize(760, 660)
+        self.root.title(f"PremiereSolve {__version__}")
+        self.root.geometry("960x760")
+        self.root.minsize(760, 704)
         self.root.configure(background=BACKGROUND)
         self.input_path = tk.StringVar()
         self.destination = tk.StringVar()
         self.media_folder = tk.StringVar()
-        self.status = tk.StringVar(value="Drop a project here, choose a destination, then export.")
+        self.status = tk.StringVar(value="Choose a project to start.")
         self.result_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self.busy = False
         self.report_text = ""
         self.export_folder: Path | None = None
-        self._logo: tk.PhotoImage | None = None
-        self._icon: tk.PhotoImage | None = None
-
-        self._configure_style()
-        self._load_branding()
+        self._resize_timer = None
+        self._progress_timer = None
+        self._format = None
         self._build_layout(drop_files_type)
-        self.root.after(100, self._poll_results)
+        self._poll_timer = None
+        self.canvas.bind("<Destroy>", self._cancel_timers)
+
+    def _cancel_timers(self, event):
+        for timer in (self._poll_timer, self._progress_timer, self._resize_timer):
+            if timer is not None:
+                self.root.after_cancel(timer)
 
     def run(self) -> None:
         self.root.mainloop()
 
-    def _configure_style(self) -> None:
+    def _build_layout(self, drop_files_type: str) -> None:
+        from PIL import Image, ImageChops, ImageTk
+        from premieresolve.glass import GlassButton
+
         style = ttk.Style(self.root)
         style.theme_use("clam")
-        style.configure(".", background=GLASS, foreground=TEXT, font=("TkDefaultFont", 11))
-        style.configure("Glass.TFrame", background=GLASS)
-        style.configure("Title.TLabel", background=GLASS, foreground=TEXT,
-                        font=("TkDefaultFont", 22, "bold"))
-        style.configure("Glass.TLabel", background=GLASS, foreground=TEXT)
-        style.configure("Muted.TLabel", background=GLASS, foreground=MUTED)
-        style.configure("Status.TLabel", background=GLASS, foreground=CYAN)
-        style.configure("Drop.TLabel", background=GLASS_DEEP, foreground=MUTED,
-                        font=("TkDefaultFont", 13), padding=18)
-        style.configure("TEntry", fieldbackground=FIELD, foreground=TEXT, bordercolor=GLASS_EDGE,
-                        lightcolor=GLASS_EDGE, darkcolor=GLASS_EDGE, insertcolor=TEXT, padding=8)
-        style.configure("TButton", background=FIELD, foreground=TEXT, bordercolor=GLASS_EDGE,
-                        lightcolor=GLASS_EDGE, darkcolor=GLASS_EDGE, padding=(14, 8), relief="flat")
-        style.map("TButton", background=[("active", GLASS_EDGE), ("disabled", GLASS)],
-                  foreground=[("disabled", MUTED)])
-        style.configure("Accent.TButton", background=BLUE, foreground="#ffffff",
-                        bordercolor=CYAN, lightcolor=CYAN, darkcolor=BLUE_DEEP, padding=(24, 10))
-        style.map("Accent.TButton", background=[("active", CYAN), ("disabled", FIELD)],
-                  foreground=[("disabled", MUTED)])
-        style.configure("Link.TButton", background=GLASS, foreground=CYAN, bordercolor=GLASS,
-                        lightcolor=GLASS, darkcolor=GLASS, padding=(6, 6))
-        style.map("Link.TButton", foreground=[("active", TEXT)], background=[("active", GLASS)])
-        style.configure("Vertical.TScrollbar", background=GLASS_EDGE, troughcolor=GLASS_DEEP,
-                        bordercolor=GLASS_DEEP, arrowcolor=TEXT)
-
-    def _load_branding(self) -> None:
-        logo_path = _resource_path("assets/premieresolve-logo.png")
-        icon_path = _resource_path("assets/premieresolve-icon.png")
-        if logo_path.is_file():
-            try:
-                self._logo = tk.PhotoImage(file=str(logo_path))
-                factor = max(1, (self._logo.width() + 139) // 140)
-                self._logo = self._logo.subsample(factor, factor)
-            except tk.TclError:
-                self._logo = None
-        if icon_path.is_file():
-            try:
-                self._icon = tk.PhotoImage(file=str(icon_path))
-                factor = max(1, (self._icon.width() + 127) // 128)
-                self._icon = self._icon.subsample(factor, factor)
-                self.root.iconphoto(True, self._icon)
-            except tk.TclError:
-                self._icon = None
-
-    def _build_layout(self, drop_files_type: str) -> None:
+        style.layout("Glass.TButton", [("Button.label", {"sticky": "nswe"})])
+        style.configure("Glass.TButton", anchor="center", background=BACKGROUND,
+                        foreground=TEXT, font=(FONT, -14, "bold"), padding=0, borderwidth=0)
+        style.map("Glass.TButton", foreground=[("disabled", "#a3b8d7")])
+        style.configure("Vertical.TScrollbar", background="#48638b", troughcolor="#162442",
+                        bordercolor="#162442", arrowcolor=TEXT, arrowsize=12)
         self.canvas = tk.Canvas(self.root, highlightthickness=0, background=BACKGROUND, bd=0)
         self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Configure>", self._redraw)
-
-        self.header = ttk.Frame(self.canvas, style="Glass.TFrame", padding=(26, 18))
-        self.header.columnconfigure(1, weight=1)
-        if self._logo is not None:
-            tk.Label(self.header, image=self._logo, background=GLASS, borderwidth=0).grid(
-                row=0, column=0, rowspan=2, sticky="w", padx=(0, 18)
-            )
-        ttk.Label(self.header, text="PremiereSolve", style="Title.TLabel").grid(row=0, column=1, sticky="sw")
-        ttk.Label(self.header, text="Resolve and Premiere project translation", style="Muted.TLabel").grid(
-            row=1, column=1, sticky="nw", pady=(2, 0)
-        )
-
-        self.drop_card = ttk.Frame(self.canvas, style="Glass.TFrame", padding=0)
-        self.drop_label = ttk.Label(
-            self.drop_card,
-            text="Drop a .drp, .drt or .prproj here, or click to choose one",
-            style="Drop.TLabel", anchor="center", cursor="hand2",
-        )
-        self.drop_label.pack(fill="both", expand=True, padx=2, pady=2)
-        self.drop_label.bind("<Button-1>", lambda _event: self._browse_input())
-        self.drop_label.drop_target_register(drop_files_type)
-        self.drop_label.dnd_bind("<<Drop>>", self._on_drop)
-
-        self.settings_card = ttk.Frame(self.canvas, style="Glass.TFrame", padding=(22, 18))
-        self.settings_card.columnconfigure(1, weight=1)
-        ttk.Label(self.settings_card, text="Project", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Entry(self.settings_card, textvariable=self.input_path, state="readonly").grid(
-            row=0, column=1, sticky="ew", padx=12
-        )
-        ttk.Label(self.settings_card, text="Destination", style="Muted.TLabel").grid(
-            row=1, column=0, sticky="w", pady=(12, 0)
-        )
-        ttk.Entry(self.settings_card, textvariable=self.destination).grid(
-            row=1, column=1, sticky="ew", padx=12, pady=(12, 0)
-        )
-        ttk.Button(self.settings_card, text="Choose folder", command=self._browse_destination).grid(
-            row=1, column=2, pady=(12, 0)
-        )
-        ttk.Label(self.settings_card, text="Media folder", style="Muted.TLabel").grid(
-            row=2, column=0, sticky="w", pady=(12, 0)
-        )
-        ttk.Entry(self.settings_card, textvariable=self.media_folder).grid(
-            row=2, column=1, sticky="ew", padx=12, pady=(12, 0)
-        )
-        ttk.Button(self.settings_card, text="Choose folder", command=self._browse_media).grid(
-            row=2, column=2, pady=(12, 0)
-        )
-
-        self.actions_card = ttk.Frame(self.canvas, style="Glass.TFrame", padding=(22, 12))
-        self.actions_card.columnconfigure(1, weight=1)
-        self.export_button = ttk.Button(
-            self.actions_card, text="Export", style="Accent.TButton",
-            command=self._start_export, state="disabled",
-        )
-        self.export_button.grid(row=0, column=0, sticky="w")
-        ttk.Label(self.actions_card, textvariable=self.status, style="Status.TLabel").grid(
-            row=0, column=1, sticky="w", padx=16
-        )
-        self.inventory_button = ttk.Button(
-            self.actions_card, text="Media inventory", style="Link.TButton", command=self._start_inventory
-        )
-        self.inventory_button.grid(row=0, column=2, sticky="e")
-        self.open_button = ttk.Button(
-            self.actions_card, text="Open folder", style="Link.TButton",
-            command=self._open_export_folder, state="disabled",
-        )
-        self.open_button.grid(row=0, column=3, sticky="e", padx=(8, 0))
-
-        self.results_card = ttk.Frame(self.canvas, style="Glass.TFrame", padding=(16, 14))
-        self.results_card.rowconfigure(0, weight=1)
-        self.results_card.columnconfigure(0, weight=1)
-        self.output = tk.Text(
-            self.results_card, wrap="word", height=12, state="disabled", background=GLASS_DEEP,
-            foreground=TEXT, insertbackground=TEXT, relief="flat", padx=16, pady=14,
-            highlightthickness=0, borderwidth=0, font=("TkDefaultFont", 11),
-        )
-        self.output.grid(row=0, column=0, sticky="nsew")
-        self.output.tag_configure("heading", foreground=CYAN, font=("TkDefaultFont", 12, "bold"))
+        with Image.open(_resource_path("assets/premieresolve-icon.png")) as icon:
+            mark = icon.convert("RGBA")
+            red, green, blue, alpha = mark.split()
+            brightness = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+            mark.putalpha(ImageChops.darker(alpha, brightness.point(lambda value: (value - 22) * 5)))
+            mark = mark.crop(mark.getbbox())
+            mark.thumbnail((42, 42), Image.Resampling.LANCZOS)
+            self._icon = ImageTk.PhotoImage(mark)
+            self.root.iconphoto(True, self._icon)
+        self.browse_button = GlassButton(self.canvas, "Choose project", self._browse_input)
+        self.folder_button = GlassButton(self.canvas, "Browse", self._browse_destination)
+        self.media_button = GlassButton(self.canvas, "Browse", self._browse_media)
+        self.export_button = GlassButton(self.canvas, "Export project  →", self._start_export,
+                                         accent=True, state="disabled")
+        self.inventory_button = GlassButton(self.canvas, "Media inventory", self._start_inventory)
+        self.open_button = GlassButton(self.canvas, "Open folder", self._open_export_folder, state="disabled")
+        self.fields = []
+        for value in (self.destination, self.media_folder):
+            entry = tk.Entry(self.canvas, textvariable=value, font=(FONT, -14), bg="#111c35",
+                             fg=TEXT, disabledbackground="#111c35", disabledforeground=MUTED,
+                             insertbackground=CYAN, relief="flat", bd=0,
+                             selectbackground="#3366aa", highlightthickness=0)
+            entry.bind("<FocusIn>", self._field_focus)
+            entry.bind("<FocusOut>", self._field_focus)
+            self.fields.append(entry)
+        self.results_card = tk.Frame(self.canvas, background="#162442")
+        self.output = tk.Text(self.results_card, wrap="word", state="disabled", background="#162442",
+                              foreground=TEXT, relief="flat", padx=12, pady=8, spacing3=4,
+                              highlightthickness=0, borderwidth=0, font=(FONT, -14))
+        self.output.tag_configure("heading", foreground=CYAN, font=(FONT, -15, "bold"), spacing1=6)
         self.output.tag_configure("loss", foreground=TEXT)
         self.output.tag_configure("unsupported", foreground=PINK)
-        self.output.tag_configure("error", foreground=PINK, font=("TkDefaultFont", 11, "bold"))
+        self.output.tag_configure("error", foreground=PINK, font=(FONT, -14, "bold"))
         self.output.tag_configure("muted", foreground=MUTED)
         scrollbar = ttk.Scrollbar(self.results_card, command=self.output.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns")
+        scrollbar.pack(side="right", fill="y")
+        self.output.pack(side="left", fill="both", expand=True)
         self.output.configure(yscrollcommand=scrollbar.set)
+        if hasattr(self.canvas, "drop_target_register") and self.root.tk.call("info", "commands", "tkdnd::drop_target"):
+            self.canvas.drop_target_register(drop_files_type)
+            self.canvas.dnd_bind("<<Drop>>", self._on_drop)
+            self.browse_button.drop_target_register(drop_files_type)
+            self.browse_button.dnd_bind("<<Drop>>", self._on_drop)
+        self.canvas.bind("<Configure>", self._resize)
+        self.canvas.bind("<Motion>", self._hover)
+        self.canvas.bind("<ButtonRelease-1>", self._choose_from_banner)
+        self.status.trace_add("write", self._update_status)
+        self.root.bind("<Command-o>" if sys.platform == "darwin" else "<Control-o>",
+                       lambda event: self._browse_input() if not self.busy else None)
 
-        self._cards = {
-            "header": self.canvas.create_window(0, 0, window=self.header, anchor="nw"),
-            "drop": self.canvas.create_window(0, 0, window=self.drop_card, anchor="nw"),
-            "settings": self.canvas.create_window(0, 0, window=self.settings_card, anchor="nw"),
-            "actions": self.canvas.create_window(0, 0, window=self.actions_card, anchor="nw"),
-            "results": self.canvas.create_window(0, 0, window=self.results_card, anchor="nw"),
-        }
-        self._redraw()
+    def _inside_banner(self, event):
+        return not self.busy and 32 <= event.x <= self.canvas.winfo_width() - 32 and 84 <= event.y <= 282
 
-    def _redraw(self, _event: object = None) -> None:
-        """Paint the gradient backdrop and the rounded glass cards, then place the controls."""
-        canvas = self.canvas
-        width, height = max(canvas.winfo_width(), 200), max(canvas.winfo_height(), 200)
-        canvas.delete("glass")
-        bands = 48
-        for index in range(bands):
-            color = _blend(BACKGROUND_TOP, BACKGROUND, index / (bands - 1))
-            top = height * index // bands
-            bottom = height * (index + 1) // bands + 1
-            canvas.create_rectangle(0, top, width, bottom, fill=color, outline=color, tags="glass")
-        margin, gap, radius = 24, 14, 22
-        y = margin
-        header_h = 116
-        drop_h = 104
-        settings_h = 150
-        actions_h = 66
-        frames = [("header", header_h), ("drop", drop_h), ("settings", settings_h), ("actions", actions_h)]
-        for name, card_h in frames:
-            _rounded_card(canvas, margin, y, width - margin, y + card_h, radius)
-            canvas.coords(self._cards[name], margin + 1, y + 1)
-            canvas.itemconfigure(self._cards[name], width=width - 2 * margin - 2, height=card_h - 2)
-            y += card_h + gap
-        results_h = max(120, height - y - margin)
-        _rounded_card(canvas, margin, y, width - margin, y + results_h, radius)
-        canvas.coords(self._cards["results"], margin + 1, y + 1)
-        canvas.itemconfigure(self._cards["results"], width=width - 2 * margin - 2, height=results_h - 2)
-        for name in self._cards:
-            canvas.tag_raise(self._cards[name])
+    def _hover(self, event):
+        self.canvas.configure(cursor="hand2" if self._inside_banner(event) else "arrow")
+
+    def _choose_from_banner(self, event):
+        if self._inside_banner(event):
+            self._browse_input()
+
+    def _field_focus(self, event):
+        self.canvas.delete("focus")
+        if event.type == tk.EventType.FocusIn:
+            row = self.fields.index(event.widget)
+            self.canvas.create_line(210, 359 + row * 54, self.canvas.winfo_width() - 184,
+                                    359 + row * 54, fill=CYAN, tags="focus")
+
+    def _resize(self, event):
+        if self._resize_timer is not None:
+            self.root.after_cancel(self._resize_timer)
+        self._resize_timer = self.root.after(45 if hasattr(self, "_backdrop") else 0, self._redraw)
+
+    def _text(self, left, top, text, size=14, color=TEXT, bold=False, **options):
+        return self.canvas.create_text(left, top, text=text, fill=color, anchor="w",
+                                       font=(FONT, -size, "bold" if bold else "normal"), **options)
+
+    def _redraw(self):
+        from PIL import ImageTk
+        from premieresolve.glass import backdrop
+
+        self._resize_timer = None
+        width, height = max(760, self.canvas.winfo_width()), max(704, self.canvas.winfo_height())
+        image = backdrop(width, height)
+        self._backdrop = ImageTk.PhotoImage(image)
+        self.canvas.delete("all")
+        self.canvas.create_image(0, 0, image=self._backdrop, anchor="nw")
+        self.canvas.create_image(54, 42, image=self._icon)
+        title = self._text(86, 42, "PremiereSolve", 23, bold=True)
+        self._text(self.canvas.bbox(title)[2] + 12, 44, f"v{__version__}", 13, MUTED)
+        self.canvas.create_oval(width - 190, 38, width - 182, 46, fill="#65ecc0", outline="")
+        self._text(width - 172, 42, "Local processing", 14, MUTED)
+        self._banner(width)
+        self.browse_button.place_on(image, 62, 214, 165, 42)
+        for row, (label, button) in enumerate((("Destination", self.folder_button), ("Media folder", self.media_button))):
+            top = 320 + row * 54
+            self._text(58, top + (20 if not row else 12), label, 15, bold=True)
+            if row:
+                self._text(58, top + 31, "Optional", 12, MUTED)
+            self.fields[row].place(x=210, y=top + 7, width=width - 394, height=26)
+            button.place_on(image, width - 156, top, 100, 40)
+        self.export_button.place_on(image, width - 252, 448, 196, 46)
+        self._text(58, 471, "", 14, MUTED, width=width - 330, tags="status")
+        self._update_status()
+        self._text(58, 558, "Activity", 18, bold=True)
+        self.inventory_button.place_on(image, width - 360, 540, 164, 36)
+        self.open_button.place_on(image, width - 184, 540, 128, 36)
+        self._text(58, 602, "Export details and media reports will appear here.", 14, MUTED, tags="empty")
+        if self.output.get("1.0", "end-1c"):
+            self._show_output()
+
+    def _banner(self, width):
+        from tkinter import font
+
+        self.canvas.delete("banner")
+        path = self.input_path.get()
+        label = Path(path).name if path else "Drop a project here"
+        size = 26 if path else 32
+        face = font.Font(root=self.root, family=FONT, size=-size, weight="bold")
+        while len(label) > 8 and face.measure(label) > width - 185:
+            label = label[:-2] + "…"
+        title = "SOURCE PROJECT" if not self._format else (
+            "PREMIERE PRO   →   FCP 7 XML" if self._format is ProjectFormat.PREMIERE
+            else "DAVINCI RESOLVE   →   PREMIERE PRO")
+        self._text(64, 116, title, 12, CYAN, True, tags="banner")
+        self._text(62, 154, label, size, bold=True, tags="banner")
+        subtitle = str(Path(path).parent) if path else "DaVinci Resolve (.drp, .drt)   ·   Premiere Pro (.prproj)"
+        self._text(64, 188, subtitle if len(subtitle) <= 65 else "…" + subtitle[-64:], 14, MUTED, tags="banner")
+        self.browse_button.configure(text="Change project" if path else "Choose project")
+
+    def _update_status(self, *args):
+        self.canvas.itemconfigure("status", text=self.status.get())
+
+    def _show_output(self):
+        self.canvas.itemconfigure("empty", state="hidden")
+        self.results_card.place(x=54, y=586, relwidth=1, width=-108, relheight=1, height=-628)
+
+    def _progress(self):
+        self.canvas.delete("progress")
+        if self.busy:
+            span = self.canvas.winfo_width() - 208
+            left = 56 + round(span * (1 - math.cos(time.monotonic() * 3)) / 2)
+            self.canvas.create_line(left, 434, left + 96, 434, width=2, fill=CYAN, tags="progress")
+            self._progress_timer = self.root.after(24, self._progress)
 
     def _on_drop(self, event: object) -> None:
         paths = self.root.tk.splitlist(getattr(event, "data", ""))
@@ -324,22 +285,34 @@ class PremiereSolveWindow:
             self._set_input(Path(filename))
 
     def _set_input(self, path: Path) -> None:
+        if self.busy:
+            return
+        self._format = None
+        self.export_folder = None
+        self.report_text = ""
+        self.output.configure(state="normal")
+        self.output.delete("1.0", "end")
+        self.output.configure(state="disabled")
+        self.results_card.place_forget()
+        self.canvas.itemconfigure("empty", state="normal")
+        self.open_button.configure(state="disabled")
         self.input_path.set(str(path))
         try:
             detected = detect_format(path)
         except (OSError, ValueError) as exc:
             self.export_button.configure(state="disabled")
             self.status.set(f"Could not identify input: {exc}")
+            self._banner(max(760, self.canvas.winfo_width()))
             return
         if not self.destination.get():
             self.destination.set(str(path.parent))
-        if self.busy:
-            return
+        self._format = detected
+        self._banner(max(760, self.canvas.winfo_width()))
         self.export_button.configure(state="normal")
         if detected is ProjectFormat.PREMIERE:
-            self.status.set("Premiere project detected. Export creates an FCP7 XML interchange file.")
+            self.status.set("Ready to export FCP 7 XML.")
         else:
-            self.status.set("Resolve project detected. Export creates a Premiere project package.")
+            self.status.set("Ready to export a Premiere Pro project.")
 
     def _browse_destination(self) -> None:
         folder = filedialog.askdirectory(title="Choose where to create the export")
@@ -383,9 +356,18 @@ class PremiereSolveWindow:
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
+        if self._poll_timer is not None:
+            self.root.after_cancel(self._poll_timer)
+        self._poll_timer = self.root.after(100, self._poll_results) if busy else None
         state = "disabled" if busy else "normal"
-        self.export_button.configure(state=state)
-        self.inventory_button.configure(state=state)
+        self.export_button.configure(state="disabled" if busy or not self._format else "normal")
+        for control in (self.inventory_button, self.browse_button, self.folder_button,
+                        self.media_button, *self.fields):
+            control.configure(state=state)
+        if self._progress_timer is not None:
+            self.root.after_cancel(self._progress_timer)
+            self._progress_timer = None
+        self._progress()
 
     def _inventory_worker(self, source: Path) -> None:
         try:
@@ -466,14 +448,14 @@ class PremiereSolveWindow:
             self.result_queue.put(("error", _error_message("export", source, traceback.format_exc())))
 
     def _poll_results(self) -> None:
+        self._poll_timer = None
         try:
             kind, payload = self.result_queue.get_nowait()
         except queue.Empty:
-            self.root.after(100, self._poll_results)
+            self._poll_timer = self.root.after(100, self._poll_results)
             return
         self._set_busy(False)
         self._show_result(kind, payload)
-        self.root.after(100, self._poll_results)
 
     def _show_result(self, kind: str, payload: object) -> None:
         if kind == "error":
@@ -498,6 +480,7 @@ class PremiereSolveWindow:
         self._write_output(_summary_lines(summary))
 
     def _write_output(self, lines: list[tuple[str, str]]) -> None:
+        self._show_output()
         self.output.configure(state="normal")
         self.output.delete("1.0", "end")
         for tag, text in lines:

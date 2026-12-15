@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "premieresolve"
-version = "0.2.3"
+version = "0.3.0"
 description = "Offline native project translator for Premiere Pro and DaVinci Resolve"
 requires-python = ">=3.11"
 license = { text = "Proprietary" }
 dependencies = []
 
 [project.optional-dependencies]
-desktop = ["tkinterdnd2>=0.4.2", "zstandard>=0.22"]
+desktop = ["tkinterdnd2>=0.4.2", "zstandard>=0.22", "Pillow>=10"]
 build = ["pyinstaller>=6.10"]
 
 [project.scripts]

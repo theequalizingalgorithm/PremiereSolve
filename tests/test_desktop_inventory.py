@@ -147,6 +147,38 @@ class DesktopSummaryTests(unittest.TestCase):
 
 
 class DesktopWindowTests(unittest.TestCase):
+    def test_click_animation_and_busy_controls(self) -> None:
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"No graphical display: {exc}")
+        self.addCleanup(root.destroy)
+        window = self._window(root)
+        root.geometry("760x704")
+        root.update()
+        button = window.browse_button
+        with patch("premieresolve.desktop.filedialog.askopenfilename", return_value="") as choose:
+            button.event_generate("<Enter>", x=20, y=20)
+            button.event_generate("<ButtonPress-1>", x=20, y=20)
+            button.event_generate("<ButtonRelease-1>", x=20, y=20)
+            choose.assert_called_once()
+            self.assertGreater(button.level, 1)
+            window._set_busy(True)
+            button.invoke()
+            choose.assert_called_once()
+        window._set_input(Path("ignored.drp"))
+        self.assertFalse(window.input_path.get())
+        self.assertTrue(window.canvas.find_withtag("progress"))
+        window._set_busy(False)
+        self.assertFalse(window.canvas.find_withtag("progress"))
+        self.assertTrue(window.export_button.instate(["disabled"]))
+        window._write_output([("heading", "Previous project")])
+        root.update()
+        self.assertGreater(window.results_card.winfo_height(), 60)
+        with patch("premieresolve.desktop.detect_format", return_value=ProjectFormat.RESOLVE_PROJECT):
+            window._set_input(Path("next.drp"))
+        self.assertFalse(window.output.get("1.0", "end-1c"))
+
     def _window(self, root: tk.Tk) -> PremiereSolveWindow:
         with patch.object(tk.Label, "drop_target_register", create=True), \
                 patch.object(tk.Label, "dnd_bind", create=True):
