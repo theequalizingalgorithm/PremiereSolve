@@ -468,7 +468,7 @@ def _write_nested_clip(
         return
     item = ET.SubElement(track_node, "clipitem", {"id": f"clip-{_xml_id(clip.id)}"})
     _text(item, "name", target.name)
-    _text(item, "enabled", "TRUE")
+    _text(item, "enabled", "TRUE" if clip.enabled else "FALSE")
     _text(item, "duration", str(source_out - source_in))
     _write_rate(ET.SubElement(item, "rate"), _rate(target.frame_rate))
     _text(item, "start", str(start))
@@ -584,7 +584,7 @@ def _write_clip(
         {"id": f"clip-{_xml_id(clip.id)}"},
     )
     _text(item, "name", asset.name)
-    _text(item, "enabled", "TRUE")
+    _text(item, "enabled", "TRUE" if clip.enabled else "FALSE")
     _text(item, "duration", str(source_out - source_in))
     _write_rate(ET.SubElement(item, "rate"), _rate(source_rate))
     _text(item, "start", str(start))

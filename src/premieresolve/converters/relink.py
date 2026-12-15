@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import unicodedata
 
 from premieresolve.model import Project
 
@@ -13,11 +14,37 @@ _SKIPPED_DIRECTORIES = frozenset({
 })
 
 
-def relink_missing_media(project: Project, media_folder: str | Path) -> tuple[Project, tuple[str, ...]]:
-    """Find missing media by exact filename, without modifying original projects or media."""
-    folder = Path(media_folder).expanduser()
-    if not folder.is_dir():
-        raise ValueError(f"Media folder does not exist: {folder}")
+def _name_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _available(path: str | None) -> bool:
+    try:
+        return bool(path and Path(path).is_absolute() and Path(path).is_file())
+    except (OSError, ValueError):
+        return False
+
+
+def media_availability(project: Project) -> dict[str, object]:
+    uses = {clip.media_id for sequence in project.sequences for track in sequence.tracks
+            for clip in track.clips if clip.media_id}
+    unavailable = [{"name": asset.name, "path": asset.path, "used_in_timeline": asset.id in uses}
+                   for asset in project.assets if not _available(asset.path)]
+    unavailable.sort(key=lambda item: not item["used_in_timeline"])
+    return {"total": len(project.assets), "found": len(project.assets) - len(unavailable),
+            "unavailable": unavailable}
+
+
+def relink_missing_media(project: Project, media_folder: str | Path, *additional_folders: str | Path) -> tuple[Project, tuple[str, ...]]:
+    """Prefer exact filenames, falling back to unambiguous Unicode and case matches."""
+    roots: list[Path] = []
+    for supplied in (media_folder, *additional_folders):
+        folder = Path(supplied).expanduser().resolve()
+        if not folder.is_dir():
+            raise ValueError(f"Media folder does not exist: {folder}")
+        if not any(folder.is_relative_to(root) for root in roots):
+            roots = [root for root in roots if not root.is_relative_to(folder)]
+            roots.append(folder)
     index: dict[str, list[Path]] = {}
     count = 0
     unreadable = 0
@@ -26,7 +53,8 @@ def relink_missing_media(project: Project, media_folder: str | Path) -> tuple[Pr
         nonlocal unreadable
         unreadable += 1
 
-    for directory, dirnames, filenames in os.walk(folder, onerror=record_error, followlinks=False):
+    directories = (entry for root in roots for entry in os.walk(root, onerror=record_error, followlinks=False))
+    for directory, dirnames, filenames in directories:
         dirnames[:] = [name for name in dirnames if name not in _SKIPPED_DIRECTORIES]
         for filename in filenames:
             path = Path(directory) / filename
@@ -39,7 +67,7 @@ def relink_missing_media(project: Project, media_folder: str | Path) -> tuple[Pr
             count += 1
             if count > _MAX_MEDIA_FILES:
                 raise ValueError(f"Media folder contains more than {_MAX_MEDIA_FILES} files")
-            index.setdefault(filename, []).append(path)
+            index.setdefault(_name_key(filename), []).append(path)
     warnings: list[str] = []
     if unreadable:
         warnings.append(
@@ -48,7 +76,7 @@ def relink_missing_media(project: Project, media_folder: str | Path) -> tuple[Pr
         )
     assets = []
     for asset in project.assets:
-        if asset.path and Path(asset.path).is_absolute() and Path(asset.path).is_file():
+        if _available(asset.path):
             assets.append(asset)
             continue
         filename = (
@@ -56,9 +84,11 @@ def relink_missing_media(project: Project, media_folder: str | Path) -> tuple[Pr
             if asset.path and "\\" in asset.path
             else Path(asset.path).name if asset.path else Path(asset.name).name
         )
-        matches = index.get(filename, [])
+        candidates = index.get(_name_key(filename), [])
+        exact = [path for path in candidates if path.name == filename]
+        matches = exact or candidates
         match = matches[0] if len(matches) == 1 else None
-        method = "filename"
+        method = "filename" if exact else "case/Unicode-normalized filename"
         if len(matches) > 1 and asset.path:
             source_parts = (
                 PureWindowsPath(asset.path).parts
@@ -66,13 +96,13 @@ def relink_missing_media(project: Project, media_folder: str | Path) -> tuple[Pr
                 else PurePosixPath(asset.path).parts
             )
             scores = [
-                _matching_suffix_length(source_parts, path.relative_to(folder).parts)
+                _matching_suffix_length(source_parts, path.parts)
                 for path in matches
             ]
             best = max(scores)
             if best >= 2 and scores.count(best) == 1:
                 match = matches[scores.index(best)]
-                method = "folder and filename"
+                method = f"folder and {method}"
         if match is not None:
             new_path = str(match.resolve())
             assets.append(replace(asset, path=new_path))
@@ -96,7 +126,7 @@ def relink_missing_media(project: Project, media_folder: str | Path) -> tuple[Pr
 def _matching_suffix_length(left: tuple[str, ...], right: tuple[str, ...]) -> int:
     count = 0
     for left_part, right_part in zip(reversed(left), reversed(right)):
-        if left_part != right_part:
+        if _name_key(left_part.rstrip(" ")) != _name_key(right_part.rstrip(" ")):
             break
         count += 1
     return count

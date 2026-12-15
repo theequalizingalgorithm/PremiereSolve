@@ -2,11 +2,62 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from premieresolve.converters.relink import relink_missing_media
+from premieresolve.converters.relink import media_availability, relink_missing_media
 from premieresolve.model import MediaAsset, Project
 
 
 class RelinkTests(unittest.TestCase):
+    def test_multiple_roots_are_searched_together_without_double_counting_subfolders(self):
+        project = Project("p", "project", assets=(
+            MediaAsset("shot", "shot.mov", "/old/shot.mov"),
+            MediaAsset("sound", "sound.wav", "/old/sound.wav"),
+            MediaAsset("duplicate", "clip.mov", "/old/clip.mov"),
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            camera = Path(directory) / "Camera"
+            nested = camera / "Day 1"
+            nested.mkdir(parents=True)
+            audio = Path(directory) / "Audio"
+            audio.mkdir()
+            for path in (nested / "shot.mov", audio / "sound.wav", camera / "clip.mov", audio / "clip.mov"):
+                path.touch()
+            for roots in ((nested, camera, audio), (audio, camera, nested)):
+                result, warnings = relink_missing_media(project, *roots)
+                self.assertEqual(result.assets[0].path, str((nested / "shot.mov").resolve()))
+                self.assertEqual(result.assets[1].path, str((audio / "sound.wav").resolve()))
+                self.assertEqual(result.assets[2].path, "/old/clip.mov")
+                self.assertIn("multiple files", warnings[-1])
+
+    def test_moved_media_preserves_real_spelling_and_reports_unavailable_paths(self):
+        project = Project("p", "project", assets=(
+            MediaAsset("camera", "Interview", "/old/Shoot  /Café.MOV"),
+            MediaAsset("missing", "missing.wav", "/old/missing.wav"),
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            for folder in ("Shoot", "Backup"):
+                media = Path(directory) / folder / "Cafe\u0301.mov"
+                media.parent.mkdir()
+                media.touch()
+            result, warnings = relink_missing_media(project, directory)
+            self.assertEqual(result.assets[0].path, str((Path(directory) / "Shoot" / media.name).resolve()))
+            self.assertIn("normalized", warnings[0])
+            self.assertEqual(media_availability(result), {
+                "total": 2, "found": 1, "unavailable": [
+                    {"name": "missing.wav", "path": "/old/missing.wav", "used_in_timeline": False},
+                ],
+            })
+
+    def test_normalized_duplicate_names_stay_unlinked(self):
+        project = Project("p", "project", assets=(MediaAsset("camera", "Clip.mov"),))
+        with tempfile.TemporaryDirectory() as directory:
+            for folder, filename in (("one", "CLIP.MOV"), ("two", "clip.mov")):
+                media = Path(directory) / folder / filename
+                media.parent.mkdir()
+                media.touch()
+            result, warnings = relink_missing_media(project, directory)
+        self.assertIsNone(result.assets[0].path)
+        self.assertIn("multiple files", warnings[0])
+
     def test_finds_unique_missing_media_without_changing_original_project(self) -> None:
         project = Project(
             "p", "project", assets=(MediaAsset("a", "camera.mov", r"C:\old\camera.mov"),)

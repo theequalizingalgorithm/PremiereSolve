@@ -11,6 +11,28 @@ from premieresolve.writers.premiere import write_premiere_project
 
 
 class PremiereWriterTests(unittest.TestCase):
+    def test_adjustment_layer_uses_synthetic_media_and_preserves_disabled_state(self):
+        layer = Clip("layer", None, Time(2), Time(5), kind=ClipKind.ADJUSTMENT, enabled=False)
+        project = Project("project", "Edit", sequences=(Sequence(
+            "edit", "Cut", Fraction(24), 3840, 2160, tracks=(Track("top", "video", 0, clips=(layer,)),),
+        ),))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "edit.prproj"
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertTrue(report.succeeded, report.issues)
+            self.assertIn("adjustment-effects-not-mapped", {issue.code for issue in report.issues})
+            with gzip.open(path) as stream:
+                root = ET.parse(stream).getroot()
+            actual = read_premiere_project(path).project
+        self.assertEqual(root.findtext("MasterClip[IsAdjustmentLayer]/IsAdjustmentLayer"), "true")
+        self.assertEqual(root.findtext("VideoClip[AdjustmentLayer]/AdjustmentLayer"), "true")
+        self.assertEqual(root.findtext("VideoClipTrackItem/ClipTrackItem/IsMuted"), "true")
+        self.assertEqual(root.findtext("VideoStream/FrameRect"), "0,0,3840,2160")
+        result = actual.sequences[0].tracks[0].clips[0]
+        self.assertFalse(result.enabled)
+        self.assertEqual(result.kind, ClipKind.ADJUSTMENT)
+        self.assertEqual(result.source_out.seconds, 3)
+
     def test_discrete_audio_group_and_track_mixer(self) -> None:
         rate = Fraction(24)
         clip = Clip("cut", "wav", Time(0), Time(1), Time(0), Time(1), selected_audio_channels=(7,))

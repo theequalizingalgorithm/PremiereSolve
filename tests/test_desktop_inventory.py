@@ -127,6 +127,19 @@ class DesktopExportTests(unittest.TestCase):
 
 
 class DesktopSummaryTests(unittest.TestCase):
+    def test_missing_files_are_distinguished_from_unused_pool_assets(self):
+        summary = {"folder": "/out", "project": {"succeeded": True}, "media_availability": {
+            "total": 3, "found": 1, "unavailable": [
+                {"name": "Camera", "path": "/old/shot.mov", "used_in_timeline": True},
+                {"name": "spare.wav", "path": None, "used_in_timeline": False},
+            ],
+        }}
+        text = "\n".join(line for _, line in _summary_lines(summary))
+        self.assertIn("1 of 3", text)
+        self.assertIn("Timeline · Not found: /old/shot.mov", text)
+        self.assertIn("Pool only · Not found: spare.wav", text)
+        self.assertNotIn("No discrepancies", text)
+
     def test_summary_lists_written_files_and_each_item_to_review(self) -> None:
         summary = {
             "folder": "/out/source",
@@ -156,6 +169,12 @@ class DesktopWindowTests(unittest.TestCase):
         window = self._window(root)
         root.geometry("760x704")
         root.update()
+        with patch("premieresolve.desktop.filedialog.askdirectory", side_effect=["/Shoot ", "/Audio", "/Audio"]):
+            for _ in range(3):
+                window.media_button.invoke()
+        self.assertEqual(window.media_roots, ["/Shoot ", "/Audio"])
+        window._remove_media("/Audio")
+        self.assertEqual(window.media_folder.get(), "/Shoot ")
         button = window.browse_button
         with patch("premieresolve.desktop.filedialog.askopenfilename", return_value="") as choose:
             button.event_generate("<Enter>", x=20, y=20)

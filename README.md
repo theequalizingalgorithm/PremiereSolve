@@ -68,14 +68,17 @@ for measured differences from the V7/V8 projects and a Premiere acceptance check
   PRPROJ export recreates source bins, including empty folders, and places
   exported media and sequences in their decoded bins. Unused media-pool items
   are omitted. The report identifies up to 20 clips with inferred source ranges.
-- Experimentally read the observed Resolve timeline-marker blob format,
-  including names, notes, colors and durations. Marker positions are relative
+- Export decoded Resolve timeline markers as Premiere sequence comments,
+  including names, notes, approximate colors and durations. Marker positions are relative
   to the timeline start; alignment with clips must be verified even when a
   timeline origin has been interpreted. Marker custom data is retained in the model but is
   not exported; clip markers are not decoded.
   Decoding compressed timeline markers requires a locally available Zstandard
   library; missing libraries and unsupported blobs are reported.
-- Optionally search a selected media folder for missing files by exact filename.
+- In the desktop app, use **Add folder** once for each local footage or audio folder.
+  Subfolders are included. Click the media field to remove a folder. Existing
+  accessible paths are preserved. Missing files are matched across all selected
+  folders by exact filename, then by normalized Unicode and case if needed.
   Duplicate filenames can be distinguished by a uniquely matching trailing
   folder path. Ambiguous matches are left unresolved; all matches are reported
   for manual verification. Relative media paths must be relinked before clips can

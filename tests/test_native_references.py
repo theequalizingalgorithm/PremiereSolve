@@ -36,10 +36,14 @@ class NativeReferenceTests(unittest.TestCase):
             self.assertEqual(kind, "export", summary)
             self.assertEqual([item["sequence_name"] for item in summary["timelines"]], ["Timeline 1"])
             source = read_resolve_project(BOOMERS).project
+            self.assertEqual(sum(bool(asset.path) for asset in source.assets), 78)
             edit = next(sequence for sequence in source.sequences if sequence.is_editorial)
             self.assertEqual((edit.frame_rate, len(edit.tracks)), (Fraction(24000, 1001), 30))
             kinds = [clip.kind for track in edit.tracks for clip in track.clips]
             self.assertEqual(kinds.count(ClipKind.ADJUSTMENT), 76)
+            self.assertEqual(len(edit.markers), 9)
+            self.assertEqual(sum(not clip.enabled for track in edit.tracks if track.kind == "video"
+                                 for clip in track.clips), 1066)
             self.assertEqual(kinds.count(ClipKind.TITLE), 1)
             self.assertEqual(sum(bool(clip.selected_audio_channels) for sequence in source.sequences
                                  for track in sequence.tracks for clip in track.clips), 7594)
@@ -49,7 +53,10 @@ class NativeReferenceTests(unittest.TestCase):
                 self.assertTrue(report["succeeded"])
                 self.assertTrue(report["has_losses"])
                 self.assertIn("clip-kind-not-exported", {issue["code"] for issue in report["issues"]})
+                self.assertIn("compound-content-not-written", {issue["code"] for issue in report["issues"]})
                 actual = read_premiere_project(report["output_path"]).project
+                self.assertCountEqual([asset.name for asset in expected.assets],
+                                      [asset.name for asset in actual.assets])
                 self.assertCountEqual([folder.name for folder in expected.bins],
                                       [folder.name for folder in actual.bins if folder.parent_id])
                 def sequence_bins(project):
@@ -66,20 +73,27 @@ class NativeReferenceTests(unittest.TestCase):
             return {item.id: item.name for item in (*project.assets, *project.sequences)}
 
         original, exported = names(expected), names(actual)
+        def markers(sequence):
+            return [(item.name, item.time.seconds, item.duration.seconds if item.duration else None,
+                     item.comment, item.color) for item in sequence.markers]
+
         for before, after in zip(expected.sequences, actual.sequences, strict=True):
+            self.assertCountEqual(markers(before), markers(after))
             self.assertEqual((before.name, before.frame_rate, before.width, before.height),
                              (after.name, after.frame_rate, after.width, after.height))
             self.assertEqual(before.record_origin.seconds, after.zero_point.seconds)
             for track, written in zip(before.tracks, after.tracks, strict=True):
                 self.assertEqual((track.kind, track.index), (written.kind, written.index))
-                omitted = {ClipKind.GENERATOR, ClipKind.ADJUSTMENT, ClipKind.TITLE}
+                omitted = {ClipKind.GENERATOR, ClipKind.TITLE}
                 clips = (clip for clip in track.clips if clip.kind not in omitted)
                 for cut, item in zip(clips, written.clips, strict=True):
                     self.assertEqual(cut.kind, item.kind)
+                    self.assertEqual(cut.enabled, item.enabled)
                     if cut.selected_audio_channels:
                         self.assertEqual(cut.selected_audio_channels, item.selected_audio_channels)
-                    self.assertEqual(original[cut.media_id or cut.nested_sequence_id],
-                                     exported[item.media_id or item.nested_sequence_id])
+                    if cut.kind is not ClipKind.ADJUSTMENT:
+                        self.assertEqual(original[cut.media_id or cut.nested_sequence_id],
+                                         exported[item.media_id or item.nested_sequence_id])
                     for field in ("record_start", "record_end", "source_in", "source_out"):
                         value = getattr(cut, field)
                         if value is not None:

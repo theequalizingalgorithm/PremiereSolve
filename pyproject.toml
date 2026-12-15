@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "premieresolve"
-version = "0.3.1"
+version = "0.3.2"
 description = "Offline native project translator for Premiere Pro and DaVinci Resolve"
 requires-python = ">=3.11"
 license = { text = "Proprietary" }

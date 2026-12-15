@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 
 from premieresolve.converters.report import ConversionIssue, ConversionReport, IssueSeverity, SourceOmission
 from premieresolve.model import Clip, ClipKind, Marker, MediaAsset, Project, Sequence, Time
-from premieresolve.readers.premiere import TICKS_PER_SECOND
+from premieresolve.readers.premiere import MARKER_COLORS, TICKS_PER_SECOND
 from premieresolve.versions import select_writer_profile
 from premieresolve.validation import validate_project
 from premieresolve.writers.premiere_settings import PROJECT_SETTINGS_OBJECTS, PROJECT_SETTINGS_REFS
@@ -160,6 +160,11 @@ class _Builder:
                 "mStartTime": {"ticks": self.ticks(marker.time)},
                 "mType": marker.native_type or "Comment",
             }
+            if marker.color in MARKER_COLORS:
+                data["mCuePointList"] = [{
+                    "mKey": f"keywordExtDVAv1_{uuid.uuid4()}",
+                    "mValue": json.dumps({"color": MARKER_COLORS[marker.color]}),
+                }]
             if marker.duration is not None:
                 data["mDuration"] = {"ticks": self.ticks(marker.duration)}
             if marker.comment is not None:
@@ -281,6 +286,8 @@ class _Builder:
         if end <= start or source_end <= source_start:
             raise ValueError(f"Clip {clip.id!r} has an invalid or quantized-empty range")
         clip_source = self.source_clip(kind, source, source_start, source_end)
+        if clip.kind is ClipKind.ADJUSTMENT:
+            _node(clip_source, "AdjustmentLayer", "true")
         if kind == "Audio":
             channels = clip.selected_audio_channels or self.audio_channels.get(source, ())
             if channels:
@@ -306,6 +313,8 @@ class _Builder:
         _node(timeline, "Start", start)
         _node(timeline, "End", end)
         self.ref(item_core, "SubClip", subclip)
+        if not clip.enabled:
+            _node(item_core, "IsMuted", "true")
         if kind == "Video":
             width, height = self.frame_size
             _node(item, "ToneMapSettings", '{"peak":-1,"version":2}')
@@ -515,7 +524,7 @@ def _expand_multicam_audio(project: Project, report: ConversionReport) -> Projec
             previous = right
             covered += right - left
             pieces.append(replace(
-                route, id=f"{cut.id}:{route.id}",
+                route, id=f"{cut.id}:{route.id}", enabled=cut.enabled and route.enabled,
                 record_start=Time(cut.record_start.seconds + left - start),
                 record_end=Time(cut.record_start.seconds + right - start),
                 source_in=Time(offset), source_out=Time(offset + right - left),
@@ -568,6 +577,29 @@ def _bin_destinations(builder: _Builder, project: Project, root_items: ET.Elemen
     return destinations
 
 
+def _adjustment_master(builder: _Builder, sequence: Sequence, items: ET.Element):
+    duration = 43_200 * TICKS_PER_SECOND
+    stream = builder.object("VideoStream")
+    _node(stream, "CodecType", 1431194446)
+    _node(stream, "IsStill", "true")
+    _node(stream, "IsContinuousTime", "true")
+    _node(stream, "FrameRate", builder.ticks(Time(Fraction(1), sequence.frame_rate)))
+    _node(stream, "Duration", duration)
+    _node(stream, "FrameRect", f"0,0,{sequence.width},{sequence.height}")
+    media = builder.object("Media")
+    builder.ref(media, "VideoStream", stream)
+    _node(media, "FilePath", 1112293707)
+    _node(media, "ImplementationID", "42008e7a-de6f-4270-96de-7e287abb9b4b")
+    _node(media, "Infinite", "true")
+    _node(media, "Title", "Black Video")
+    _node(media, "ActualMediaFilePath", 1112293707)
+    name = "Adjustment Layer"
+    master, sources = builder.master(name, media, {"Video"}, duration, frame_rate=sequence.frame_rate)
+    _node(master, "IsAdjustmentLayer", "true")
+    builder.ref(items, "Item", builder.item(name, master), Index=str(len(items)))
+    return master, sources, name
+
+
 def _build_project(project: Project, destination: Path, report: ConversionReport) -> None:
     project = _expand_multicam_audio(project, report)
     builder = _Builder()
@@ -589,11 +621,11 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         origin = sequence.zero_point or sequence.record_origin
         if origin is not None:
             _node(properties, "MZ.ZeroPoint", builder.ticks(origin))
+        if sequence.markers:
+            builder.sequence_markers(record, sequence.markers)
         _versioned(_versioned(record, "PersistentGroupContainer"), "LinkContainer")
         _versioned(record, "TrackGroups")
         _node(record, "Name", sequence.name)
-        # Markers are not written: the native marker structure is unverified, so they are
-        # reported as a loss instead (see the sequence-markers-not-written issue).
         sequences[sequence.id] = record
 
     for sequence in project.sequences:
@@ -605,6 +637,9 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             sequence.name, sequences[sequence.id], {"Video", "Audio"}, duration, 2, sequence.frame_rate,
         )
         masters[("sequence", sequence.id)] = (master, sources, sequence.name)
+        if sequence.is_multicam:
+            properties = _versioned(master.find("Node"), "Properties")
+            _node(properties, "Source.Monitor.Multicam.Enabled", "true")
         for container in destinations.get(("sequence", sequence.id), [items]):
             builder.ref(container, "Item", builder.item(sequence.name, master), Index=str(len(container)))
 
@@ -621,6 +656,15 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                     + clip.record_end.seconds - clip.record_start.seconds
                 )
                 durations[clip.media_id] = max(durations.get(clip.media_id, 0), builder.ticks(out))
+    for asset in project.assets:
+        if asset.id in usage or not asset.path:
+            continue
+        if asset.video_frame_rate and asset.frame_count:
+            usage[asset.id] = {"Video"}
+            durations[asset.id] = builder.ticks(Time(Fraction(asset.frame_count), asset.video_frame_rate))
+        elif asset.audio_sample_rate and asset.audio_frame_count and asset.audio_channel_count:
+            usage[asset.id] = {"Audio"}
+            durations[asset.id] = builder.ticks(Time(Fraction(asset.audio_frame_count), Fraction(asset.audio_sample_rate)))
     unused_assets = [asset for asset in project.assets if asset.id not in usage]
     if unused_assets:
         report.issues.append(ConversionIssue(
@@ -687,6 +731,16 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         for container in destinations.get(("asset", asset.id), [items]):
             builder.ref(container, "Item", builder.item(asset.name, master), Index=str(len(container)))
 
+    for sequence in project.sequences:
+        count = sum(clip.kind is ClipKind.ADJUSTMENT for track in sequence.tracks
+                    if track.kind.casefold() == "video" for clip in track.clips)
+        if count:
+            masters[("adjustment", sequence.id)] = _adjustment_master(builder, sequence, items)
+            report.issues.append(ConversionIssue(
+                IssueSeverity.LOSS, "adjustment-effects-not-mapped",
+                f"{sequence.name!r}: wrote {count} adjustment layers with timing only; "
+                "Resolve grades and effects were not transferred.", sequence.id,
+            ))
     _node(project_object, "NextID", builder.next_node_id)
     if unlocated_media:
         report.issues.append(ConversionIssue(
@@ -718,6 +772,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
     multicam_gaps = 0
     for sequence in project.sequences:
         builder.frame_size = (sequence.width, sequence.height)
+        written_items = 0
         groups = sequences[sequence.id].find("TrackGroups")
         assert groups is not None
         for kind, media_type in (("Video", _VIDEO), ("Audio", _AUDIO)):
@@ -764,7 +819,11 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                                                    or clip.selected_audio_channels[0] not in available):
                             omit("unresolved-multichannel", sequence, track.id, clip)
                             continue
-                    if clip.kind is ClipKind.MULTICAM:
+                    if clip.kind is ClipKind.ADJUSTMENT and kind == "Video":
+                        source_key = ("adjustment", sequence.id)
+                        clip = replace(clip, source_in=Time(0),
+                                       source_out=Time(clip.record_end.seconds - clip.record_start.seconds))
+                    elif clip.kind is ClipKind.MULTICAM:
                         mapping = _multicam_video_source(project, clip) if kind == "Video" else None
                         if mapping is None:
                             omit("unmapped-multicam", sequence, track.id, clip)
@@ -773,15 +832,13 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                         selected_track_index = mapping[1]
                         if mapping[2]:
                             multicam_gaps += 1
+                    elif clip.kind is ClipKind.MEDIA and clip.media_id:
+                        source_key = ("media", clip.media_id)
+                    elif clip.kind is ClipKind.NESTED_SEQUENCE and clip.nested_sequence_id:
+                        source_key = ("sequence", clip.nested_sequence_id)
                     else:
-                        source_id = (
-                            clip.media_id if clip.kind is ClipKind.MEDIA else clip.nested_sequence_id
-                        )
-                        source_key = (
-                            ("media" if clip.kind is ClipKind.MEDIA else "sequence", source_id)
-                            if source_id is not None else None
-                        )
-                    if clip.kind not in {ClipKind.MEDIA, ClipKind.NESTED_SEQUENCE, ClipKind.MULTICAM} or source_key not in masters:
+                        source_key = None
+                    if source_key not in masters:
                         omit(clip.kind.value, sequence, track.id, clip)
                         continue
                     assert source_key is not None
@@ -804,10 +861,17 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                         track_items, clip, kind, name, master, source, len(track_items),
                         selected_track_index,
                     )
+                    written_items += 1
                     if selected_track_index is not None:
                         multicam_written += 1
             if kind == "Audio":
                 _add_audio_mixer(builder, group, track_records, Fraction(48_000))
+        if sequence.is_compound and not written_items and any(track.clips for track in sequence.tracks):
+            report.issues.append(ConversionIssue(
+                IssueSeverity.LOSS, "compound-content-not-written",
+                f"{sequence.name!r} is empty in Premiere because none of its contents could be written. "
+                "Recreate its contents inside the nested sequence.", sequence.id,
+            ))
         data = builder.object("DataTrackGroup")
         core = _versioned(data, "TrackGroup")
         _node(core, "NextTrackID", 1)
@@ -884,12 +948,12 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
     marker_count = sum(len(sequence.markers) for sequence in project.sequences)
     if marker_count:
         report.issues.append(ConversionIssue(
-            IssueSeverity.LOSS, "sequence-markers-not-written",
-            f"{marker_count} sequence marker(s) were not written; their native structure is not "
-            "yet verified. Re-create them in Premiere from the source timeline.",
+            IssueSeverity.WARNING, "sequence-markers-written",
+            f"Wrote {marker_count} timeline marker(s). Check alignment in Premiere; colors are approximate.",
         ))
     marker_colors = sum(
-        marker.color is not None for sequence in project.sequences for marker in sequence.markers
+        marker.color is not None and marker.color not in MARKER_COLORS
+        for sequence in project.sequences for marker in sequence.markers
     )
     marker_custom_data = sum(
         marker.custom_data is not None

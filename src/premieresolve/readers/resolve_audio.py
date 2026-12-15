@@ -164,6 +164,11 @@ def _numeric_key(value: str) -> int:
 
 
 def read_audio_pool_path(text: str) -> str:
+    return read_media_pool_path(text)
+
+
+def read_media_pool_path(text: str) -> str:
+    """Read the shared BtVideoInfo/Clip and BtAudioInfo/Clip path fields."""
     payload = _audio_payload(text)
     try:
         directory = _field_bytes(payload, 1).decode("utf-8")

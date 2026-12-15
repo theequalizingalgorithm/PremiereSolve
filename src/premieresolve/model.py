@@ -234,6 +234,7 @@ class Clip:
     kind: ClipKind = ClipKind.MEDIA
     raw_native_data: bytes | None = None
     selected_audio_lane: tuple[str, int] | None = None
+    enabled: bool = True
 
     def __post_init__(self) -> None:
         if self.record_end.seconds <= self.record_start.seconds:

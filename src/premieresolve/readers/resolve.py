@@ -20,7 +20,7 @@ from premieresolve.readers.resolve_audio import (
     decode_selector_address, read_audio_info_channel_count, read_audio_info_frame_count,
     read_audio_info_sample_rate,
     read_audio_pool_path, read_audio_selector_words, read_custom_audio_groups,
-    read_keyed_dictionary,
+    read_keyed_dictionary, read_media_pool_path,
 )
 from premieresolve.readers.resolve_markers import _decompress, _fields, read_timeline_markers
 from premieresolve.versions import read_resolve_version
@@ -358,6 +358,8 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                     )
                     if clip is None:
                         continue
+                    if _parse_int(item.findtext("Flags"), 0) & 2:
+                        clip = replace(clip, enabled=False)
                     routes = None
                     if item.tag == "Sm2TiAudioClip":
                         routes = _read_audio_routes(
@@ -458,10 +460,24 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                 updated_clips.append(clip)
             updated_tracks.append(replace(track, clips=tuple(updated_clips)))
         sequences[sequence_index] = replace(sequence, tracks=tuple(updated_tracks))
+    for source_id, record in source_records.items():
+        if record.tag != "Sm2MpVideoClip" or assets[source_id].path:
+            continue
+        try:
+            candidates = {read_media_pool_path(text) for info in record.iter("BtVideoInfo")
+                          if (text := info.findtext("Clip"))}
+        except ValueError:
+            continue
+        if len(candidates) == 1:
+            assets[source_id] = replace(assets[source_id], path=candidates.pop())
     missing_pool_paths = sum(
         not assets[source_id].path for source_id in source_names
     )
     if missing_pool_paths:
+        used = {clip.media_id for sequence in sequences for track in sequence.tracks for clip in track.clips}
+        for source_id, asset in assets.items():
+            if source_id in used and not asset.path:
+                warnings.append(f"Media {asset.name!r} retains its media-pool identity but requires relinking.")
         warnings.append(
             f"{missing_pool_paths} media-pool items have no decoded source path; "
             "relink candidates by name require verification, and their usage may be unknown."
@@ -638,6 +654,7 @@ def _read_generator(item: ET.Element, rate: Fraction, kind: ClipKind) -> Clip | 
         record_start=Time.at_rate(start, rate),
         record_end=Time.at_rate(start + duration, rate),
         kind=kind,
+        enabled=not bool(_parse_int(item.findtext("Flags"), 0) & 2),
         raw_native_data=ET.tostring(item, encoding="utf-8"),
     )
 
@@ -844,12 +861,7 @@ def _read_clip(
             "with an unsupported source or missing media path."
         ))
         return None
-    if not media_path:
-        warnings.append(
-            f"Timeline {sequence_name!r}: clip {item.findtext('Name') or clip_id!r} "
-            "retains its media-pool identity but requires relinking."
-        )
-    elif not (Path(media_path).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", media_path)):
+    if media_path and not (Path(media_path).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", media_path)):
         warnings.append(
             f"Timeline {sequence_name!r}: media path {media_path!r} is relative and requires relinking."
         )

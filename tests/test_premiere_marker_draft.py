@@ -1,5 +1,6 @@
 from fractions import Fraction
 import gzip
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from premieresolve.writers.premiere import write_premiere_project
 
 
 class PremiereMarkerDraftTests(unittest.TestCase):
-    def test_sequence_markers_are_reported_not_written(self) -> None:
+    def test_sequence_marker_native_reference_and_payload(self) -> None:
         rate = Fraction(25)
         marker = Marker(
             Time.at_rate(30, rate), name="Scene", comment="Slate", color="Red",
@@ -36,10 +37,18 @@ class PremiereMarkerDraftTests(unittest.TestCase):
             with gzip.open(path, "rb") as stream:
                 root = ET.parse(stream).getroot()
             sequence = next(node for node in root.findall("Sequence") if node.get("ObjectUID"))
-            self.assertIsNone(sequence.find("MarkerOwner"))
-            self.assertEqual(read_premiere_project(path).project.sequences[0].markers, ())
-        self.assertIn("sequence-markers-not-written", {issue.code for issue in report.issues})
-        self.assertIn("sequence-marker-color-not-mapped", {issue.code for issue in report.issues})
+            objects = {node.get("ObjectID"): node for node in root}
+            collection = objects[sequence.find("MarkerOwner/Markers").get("ObjectRef")]
+            entry = collection.find("Markers/Marker")
+            record = objects[entry.find("Second").get("ObjectRef")]
+            data = json.loads(record.findtext("DVAMarker"))["DVAMarker"]
+            self.assertEqual(entry.findtext("First"), data["mMarkerID"])
+            self.assertEqual(data["mType"], "Comment")
+            restored, = read_premiere_project(path).project.sequences[0].markers
+            self.assertEqual((restored.name, restored.comment, restored.color), ("Scene", "Slate", "Red"))
+            self.assertEqual(restored.time.seconds, marker.time.seconds)
+            self.assertEqual(restored.duration.seconds, marker.duration.seconds)
+        self.assertNotIn("sequence-marker-color-not-mapped", {issue.code for issue in report.issues})
         self.assertIn("sequence-marker-custom-data-not-mapped", {issue.code for issue in report.issues})
 
 

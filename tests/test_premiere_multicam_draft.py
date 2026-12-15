@@ -96,6 +96,7 @@ class PremiereMulticamDraftTests(unittest.TestCase):
         multicam = [clip for clip in clips if clip is not None and clip.findtext("IsMulticam") == "true"]
         self.assertEqual(len(multicam), 1)
         self.assertEqual(multicam[0].findtext("SelectedTrackIndex"), "0")
+        self.assertEqual(root.findtext("MasterClip/Node/Properties/Source.Monitor.Multicam.Enabled"), "true")
         self.assertIn("multicam-video-review", {issue.code for issue in report.issues})
 
     def test_missing_trim_or_ambiguous_angle_is_omitted_and_reported(self) -> None:

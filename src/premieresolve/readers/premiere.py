@@ -493,6 +493,35 @@ def _read_sync_groups(
     return groups
 
 
+MARKER_COLORS = {
+    'Blue': 0xFF362CD2, 'Cyan': 0xFF2BA1D0, 'Green': 0xFF40BA55,
+    'Yellow': 0xFFFFD700, 'Red': 0xFFE53935, 'Pink': 0xFFFF80B5,
+    'Purple': 0xFF9650CE, 'Fuchsia': 0xFFFF00FF, 'Rose': 0xFFFF4070,
+    'Lavender': 0xFFBFA6FF, 'Sky': 0xFF87CEEB, 'Mint': 0xFF7FEAC0,
+    'Lemon': 0xFFD6F419, 'Sand': 0xFFE4CA95, 'Cocoa': 0xFF986747,
+    'Cream': 0xFFFFFDD0,
+}
+
+
+def _marker_color(data: dict) -> str | None:
+    if data.get("mColor") is not None:
+        return str(data["mColor"])
+    cues = data.get("mCuePointList")
+    if not isinstance(cues, list):
+        return None
+    for cue in cues:
+        if not isinstance(cue, dict) or not str(cue.get("mKey")).startswith("keywordExtDVAv1_"):
+            continue
+        try:
+            value = json.loads(cue.get("mValue"))
+        except (TypeError, ValueError):
+            continue
+        if isinstance(value, dict) and isinstance(value.get("color"), int):
+            return next((name for name, code in MARKER_COLORS.items() if code == value["color"]),
+                        str(value["color"]))
+    return None
+
+
 def _read_markers(
     owner: ET.Element,
     graph: _ObjectGraph,
@@ -529,9 +558,7 @@ def _read_markers(
             Marker(
                 time=Time(Fraction(start_ticks), Fraction(TICKS_PER_SECOND)),
                 name=str(data.get("mName", "")),
-                color=(
-                    None if data.get("mColor") is None else str(data["mColor"])
-                ),
+                color=_marker_color(data),
                 duration=duration,
                 comment=(
                     None if data.get("mComment") is None else str(data["mComment"])
@@ -776,6 +803,9 @@ def _read_track_clips(
             )
         elif nested_sequence_id is not None:
             clip_kind = ClipKind.NESTED_SEQUENCE
+        elif source_clip is not None and source_clip.findtext("AdjustmentLayer") in {"true", "1"}:
+            clip_kind = ClipKind.ADJUSTMENT
+            media_id = None
         else:
             clip_kind = ClipKind.MEDIA if media_id is not None else _generator_kind(name)
         if core is None:
@@ -814,6 +844,7 @@ def _read_track_clips(
         clips.append(
             Clip(
                 id=clip_id,
+                enabled=clip_track.findtext("IsMuted") not in {"true", "1"},
                 media_id=media_id,
                 record_start=record_start,
                 record_end=record_end,

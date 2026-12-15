@@ -89,6 +89,8 @@ class PremiereSolveWindow:
         self.input_path = tk.StringVar()
         self.destination = tk.StringVar()
         self.media_folder = tk.StringVar()
+        self.media_roots: list[str] = []
+        self.media_menu = tk.Menu(self.root, tearoff=False)
         self.status = tk.StringVar(value="Choose a project to start.")
         self.result_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self.busy = False
@@ -128,7 +130,7 @@ class PremiereSolveWindow:
             self.root.iconphoto(True, self._icon)
         self.browse_button = GlassButton(self.canvas, "Choose project", self._browse_input)
         self.folder_button = GlassButton(self.canvas, "Browse", self._browse_destination)
-        self.media_button = GlassButton(self.canvas, "Browse", self._browse_media)
+        self.media_button = GlassButton(self.canvas, "Add folder", self._browse_media)
         self.export_button = GlassButton(self.canvas, "Export project  →", self._start_export,
                                          accent=True, state="disabled")
         self.inventory_button = GlassButton(self.canvas, "Media inventory", self._start_inventory)
@@ -142,6 +144,9 @@ class PremiereSolveWindow:
             entry.bind("<FocusIn>", self._field_focus)
             entry.bind("<FocusOut>", self._field_focus)
             self.fields.append(entry)
+        self.fields[1].configure(state="readonly", readonlybackground="#111c35", cursor="hand2")
+        self.fields[1].bind("<Button-1>", self._media_menu)
+        self.fields[1].bind("<Return>", self._media_menu)
         self.results_card = tk.Frame(self.canvas, background="#162442")
         self.output = tk.Text(self.results_card, wrap="word", state="disabled", background="#162442",
                               foreground=TEXT, relief="flat", padx=12, pady=8, spacing3=4,
@@ -210,11 +215,12 @@ class PremiereSolveWindow:
         self._text(width - 172, 42, "Local processing", 14, MUTED)
         self._banner(width)
         self.browse_button.place_on(image, 62, 214, 165, 42)
-        for row, (label, button) in enumerate((("Destination", self.folder_button), ("Media folder", self.media_button))):
+        for row, (label, button) in enumerate((("Destination", self.folder_button), ("Media folders", self.media_button))):
             top = 320 + row * 54
             self._text(58, top + (20 if not row else 12), label, 15, bold=True)
             if row:
-                self._text(58, top + 31, "Optional", 12, MUTED)
+                self._text(58, top + 31, "", 12, MUTED, tags="media_hint")
+                self._text_media_hint()
             self.fields[row].place(x=210, y=top + 7, width=width - 394, height=26)
             button.place_on(image, width - 156, top, 100, 40)
         self.export_button.place_on(image, width - 252, 448, 196, 46)
@@ -311,8 +317,37 @@ class PremiereSolveWindow:
 
     def _browse_media(self) -> None:
         folder = filedialog.askdirectory(title="Choose folder containing missing media")
-        if folder:
-            self.media_folder.set(folder)
+        if folder and folder not in self.media_roots:
+            self.media_roots.append(folder)
+            self._update_media_folders()
+
+    def _update_media_folders(self) -> None:
+        count = len(self.media_roots)
+        self.media_folder.set(f"{count} folders selected" if count > 1 else "".join(self.media_roots))
+        self._text_media_hint()
+
+    def _text_media_hint(self) -> None:
+        self.canvas.itemconfigure("media_hint", text="Click to manage" if self.media_roots else "Optional")
+
+    def _media_menu(self, event):
+        if self.busy:
+            return "break"
+        menu = self.media_menu
+        menu.delete(0, "end")
+        menu.add_command(label="Add folder…", command=self._browse_media)
+        if self.media_roots:
+            menu.add_separator()
+            for folder in self.media_roots:
+                menu.add_command(label=f"Remove: {folder}", command=lambda path=folder: self._remove_media(path))
+        try:
+            menu.tk_popup(event.widget.winfo_rootx(), event.widget.winfo_rooty() + event.widget.winfo_height())
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _remove_media(self, folder: str) -> None:
+        self.media_roots.remove(folder)
+        self._update_media_folders()
 
     def _start_export(self) -> None:
         if self.busy:
@@ -329,7 +364,7 @@ class PremiereSolveWindow:
         self.status.set("Exporting...")
         threading.Thread(
             target=self._export_worker,
-            args=(source, destination, self.media_folder.get().strip()),
+            args=(source, destination, tuple(self.media_roots)),
             daemon=True,
         ).start()
 
@@ -352,8 +387,9 @@ class PremiereSolveWindow:
         state = "disabled" if busy else "normal"
         self.export_button.configure(state="disabled" if busy or not self._format else "normal")
         for control in (self.inventory_button, self.browse_button, self.folder_button,
-                        self.media_button, *self.fields):
+                        self.media_button, self.fields[0]):
             control.configure(state=state)
+        self.fields[1].configure(state="disabled" if busy else "readonly")
         if self._progress_timer is not None:
             self.root.after_cancel(self._progress_timer)
             self._progress_timer = None
@@ -372,24 +408,27 @@ class PremiereSolveWindow:
         except Exception:
             self.result_queue.put(("error", _error_message("media inventory", source, traceback.format_exc())))
 
-    def _export_worker(self, source: Path, destination: Path, media_folder: str) -> None:
+    def _export_worker(self, source: Path, destination: Path, media_folder: str | tuple[str, ...]) -> None:
         try:
-            from premieresolve.converters.relink import relink_missing_media
+            from premieresolve.converters.relink import media_availability, relink_missing_media
             from premieresolve.converters.sequence_selection import select_editorial_sequence
             from premieresolve.writers.fcp7 import write_fcp7_xml
             from premieresolve.writers.premiere import write_premiere_project
 
             project, warnings = _read_source_project(source)
-            if media_folder:
-                folder = Path(media_folder).expanduser()
+            roots = (media_folder,) if isinstance(media_folder, str) else media_folder
+            available = []
+            for selected_root in roots:
+                if not selected_root:
+                    continue
+                folder = Path(selected_root).expanduser()
                 if folder.is_dir():
-                    project, relink_warnings = relink_missing_media(project, folder)
-                    warnings += relink_warnings
+                    available.append(folder)
                 else:
-                    warnings += (
-                        f"Media folder not found: {folder}. No media was searched; choose an "
-                        "existing folder or relink in Premiere.",
-                    )
+                    warnings += (f"Media folder not found: {folder}. This folder was skipped.",)
+            if available:
+                project, relink_warnings = relink_missing_media(project, *available)
+                warnings += relink_warnings
             if project.native_format in {"drp", "drt"}:
                 package = _unique_directory(destination / source.stem)
                 package.mkdir(parents=True)
@@ -426,6 +465,7 @@ class PremiereSolveWindow:
                 "source": str(source),
                 "folder": str(folder),
                 "project": main_report,
+                "media_availability": media_availability(project),
                 "timelines": timelines,
             }
             report_path = _unique_file(folder / f"{source.stem}.report.json")
@@ -498,8 +538,16 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
         report = timeline.get("report", {})
         state = "written" if report.get("succeeded") else "failed"
         lines.append(("muted", f"  {timeline['sequence_name']}: {state}  ({timeline['path']})"))
+    media = summary.get("media_availability", {})
+    if media.get("total"):
+        lines.append(("heading", f"Media found on this computer: {media['found']} of {media['total']}"))
+        for asset in media["unavailable"][:20]:
+            usage = "Timeline" if asset["used_in_timeline"] else "Pool only"
+            lines.append(("unsupported", f"{usage} · Not found: {asset['path'] or asset['name']}"))
+        if len(media["unavailable"]) > 20:
+            lines.append(("muted", "See the full report for the remaining unavailable files."))
     issues = project.get("issues", [])
-    if not issues:
+    if not issues and not media.get("unavailable"):
         lines.append(("muted", "No discrepancies were reported."))
     details = {"omitted-clip-detail", "time-quantized", "sequence-marker-color-not-mapped",
                "sequence-marker-custom-data-not-mapped"}

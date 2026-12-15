@@ -100,6 +100,16 @@ source duration was found. Declared durations are not independent media probes.
 
 ## Boomers desktop regression — primary acceptance case
 
+The editor confirmed the 0.3.1 full export opens in Premiere but reported incorrect
+camera choices, partial relinking and missing layers. The returned full project
+contained 64 media items and no muted edits. The DRP stores stacked camera edits,
+not explicit multicam sources. Interpret item flag `0x02` as disabled (1,066 video
+and 7,827 audio items); compare playback against Resolve before accepting this mapping.
+The updated writer retains 78 media identities, including 13 video paths recovered
+from the pool, and writes 76 adjustment layers without grades or effects.
+Compound Clip 1 contains two audio edits. Compound Clip 2 contains only a Solid Color
+generator and still exports empty; relinking footage cannot restore it.
+
 The XML beside the DRP spans 18,835 frames at 24 fps and shares no file names
 with the decoded media pool. Boomers' main timeline extends to frame 463,284 at
 24000/1001 fps. Do not compare these as two exports of the same edit.

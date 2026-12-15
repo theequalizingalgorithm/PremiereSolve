@@ -159,6 +159,24 @@ class ResolveReaderTests(unittest.TestCase):
         self.assertEqual(result.project.sequences[0].tracks[0].clips[0].media_id, "media")
         self.assertTrue(any("audio-pool paths" in warning for warning in result.warnings))
 
+    def test_video_pool_path_fallback_and_disabled_clip(self) -> None:
+        blob = _audio_path_fixture("/shared/video", "camera.mov")
+        project = _PROJECT.replace(b"</Root>", (
+            f'<Sm2MpVideoClip DbId="media"><Name>camera.mov</Name><Video><BtVideoInfo>'
+            f'<Clip>{blob}</Clip></BtVideoInfo></Video></Sm2MpVideoClip></Root>'
+        ).encode())
+        timeline = _TIMELINE.replace(b"<MediaFilePath>/media/camera.mov</MediaFilePath>", b"<Flags>2</Flags>")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "project.drp"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("project.xml", project)
+                archive.writestr("SeqContainer/timeline.xml", timeline)
+            result = read_resolve_project(path)
+        self.assertEqual(result.project.assets[0].path, "/shared/video/camera.mov")
+        track = result.project.sequences[0].tracks[0]
+        self.assertTrue(track.enabled)
+        self.assertFalse(track.clips[0].enabled)
+
     def test_missing_path_retains_clip_and_media_identity_for_relink(self) -> None:
         from premieresolve.writers.premiere import write_premiere_project
 
