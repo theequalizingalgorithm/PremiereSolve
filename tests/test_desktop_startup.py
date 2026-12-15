@@ -9,6 +9,26 @@ from scripts import build_desktop
 
 
 class DesktopStartupTests(unittest.TestCase):
+    def test_logo_and_native_icons_have_transparent_surrounds(self) -> None:
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Desktop dependencies not installed")
+        for name in ("premieresolve-icon.png", "premieresolve-logo.png", "premieresolve.icns", "premieresolve.ico"):
+            with self.subTest(asset=name), Image.open(build_desktop.ROOT / "assets" / name) as image:
+                if image.format == "ICO":
+                    frames = [image.ico.getimage(size) for size in image.ico.sizes()]
+                elif image.format == "ICNS":
+                    frames = [image.icns.getimage(size) for size in image.icns.itersizes()]
+                else:
+                    frames = [image]
+                for frame in frames:
+                    alpha = frame.getchannel("A")
+                    for column in (0, frame.width - 1):
+                        for row in (0, frame.height - 1):
+                            self.assertLessEqual(alpha.getpixel((column, row)), 2)
+                    self.assertEqual(alpha.getpixel((frame.width // 2, frame.height // 2)), 255)
+
     def test_splash_is_visible_until_closed(self) -> None:
         try:
             root = tk.Tk()

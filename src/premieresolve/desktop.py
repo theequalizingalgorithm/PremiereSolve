@@ -59,19 +59,15 @@ class _StartupSplash:
     def __init__(self, root: tk.Tk):
         self.window = tk.Toplevel(root)
         self.window.overrideredirect(True)
-        self.window.configure(background=BACKGROUND)
+        background = BACKGROUND
+        if self.window.tk.call("tk", "windowingsystem") == "aqua":
+            self.window.attributes("-transparent", True)
+            background = "systemTransparent"
+        elif sys.platform == "win32":
+            self.window.attributes("-transparentcolor", background)
+        self.window.configure(background=background)
         self.image = tk.PhotoImage(file=str(_resource_path("assets/premieresolve-logo.png")))
-        scale = max(1, (self.image.width() + 759) // 760, (self.image.height() + 319) // 320)
-        self.image = self.image.subsample(scale, scale)
-        tk.Label(self.window, image=self.image, borderwidth=0, background=BACKGROUND).pack()
-        tk.Label(
-            self.window,
-            text="Starting PremiereSolve...",
-            foreground=TEXT,
-            background=BACKGROUND,
-            font=("TkDefaultFont", 11),
-            pady=12,
-        ).pack()
+        tk.Label(self.window, image=self.image, borderwidth=0, background=background).pack()
         self.window.update_idletasks()
         width, height = self.window.winfo_reqwidth(), self.window.winfo_reqheight()
         x = max(0, (self.window.winfo_screenwidth() - width) // 2)
@@ -114,7 +110,7 @@ class PremiereSolveWindow:
         self.root.mainloop()
 
     def _build_layout(self, drop_files_type: str) -> None:
-        from PIL import Image, ImageChops, ImageTk
+        from PIL import Image, ImageTk
         from premieresolve.glass import GlassButton
 
         style = ttk.Style(self.root)
@@ -128,13 +124,7 @@ class PremiereSolveWindow:
         self.canvas = tk.Canvas(self.root, highlightthickness=0, background=BACKGROUND, bd=0)
         self.canvas.pack(fill="both", expand=True)
         with Image.open(_resource_path("assets/premieresolve-icon.png")) as icon:
-            mark = icon.convert("RGBA")
-            red, green, blue, alpha = mark.split()
-            brightness = ImageChops.lighter(ImageChops.lighter(red, green), blue)
-            mark.putalpha(ImageChops.darker(alpha, brightness.point(lambda value: (value - 22) * 5)))
-            mark = mark.crop(mark.getbbox())
-            mark.thumbnail((42, 42), Image.Resampling.LANCZOS)
-            self._icon = ImageTk.PhotoImage(mark)
+            self._icon = ImageTk.PhotoImage(icon.resize((46, 46), Image.Resampling.LANCZOS))
             self.root.iconphoto(True, self._icon)
         self.browse_button = GlassButton(self.canvas, "Choose project", self._browse_input)
         self.folder_button = GlassButton(self.canvas, "Browse", self._browse_destination)

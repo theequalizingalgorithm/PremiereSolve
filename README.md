@@ -208,7 +208,7 @@ fixtures separate from distributable source.
 
 The supplied PremiereSolve artwork appears while the desktop starts. The
 verified-play icon is used for application bundles and the desktop window.
-Native icon assets can be regenerated with `python scripts/generate_app_icons.py`.
+With the desktop dependencies installed, run `python scripts/generate_app_icons.py` to regenerate the native icons and splash from the transparent 1024 × 1024 `assets/premieresolve-icon.png`.
 
 ## Research notes
 
