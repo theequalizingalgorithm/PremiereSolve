@@ -45,6 +45,10 @@ _CLASSES = {
     "AudioMixTrack": ("4b1d8400-e89e-11d5-abc4-a1a13b1e80a0", "4", False),
     "AudioTrackInlet": ("be3af080-e8c6-11d5-abc4-a1c6d5dee670", "4", False),
     "DefaultPanProcessor": ("33a94282-ee2c-11d5-abc4-c1cd7f9e3c10", "2", False),
+    "StereoToStereoPanProcessor": ("7bf86a01-efbe-11d5-abc4-c1ce2b1e9090", "1", False),
+    "AudioFader": ("1a38c583-ed5c-11d5-abc4-c1cbf61ec590", "3", False),
+    "AudioMeter": ("72ea4700-f615-11d5-abc4-c186585e63e0", "2", False),
+    "AudioComponentParam": ("a714635e-a628-4b27-9d59-77eba47dbc1a", "10", False),
     "VideoSequenceSource": ("4752dfa9-7a7e-4a3b-a25b-cafde1a8d036", "3", False),
     "AudioSequenceSource": ("e8d4cc83-38cb-491f-9d94-e5f7e3b205ee", "7", False),
     "Media": ("7a5c103e-f3ac-4391-b6b4-7cc3d2f9a7ff", "30", True),
@@ -73,6 +77,14 @@ def _node(parent: ET.Element, tag: str, text: object | None = None, **attrs: str
     if text is not None:
         child.text = str(text)
     return child
+
+
+def _audio_layout(count: int) -> str:
+    if not 1 <= count <= 256:
+        raise ValueError(f"Unsupported audio channel count: {count}")
+    if count in _AUDIO_LAYOUTS:
+        return _AUDIO_LAYOUTS[count]
+    return json.dumps([{"channellabel": 0}] * count, separators=(",", ":"))
 
 
 def _versioned(parent: ET.Element, tag: str, version: int = 1) -> ET.Element:
@@ -194,19 +206,20 @@ class _Builder:
             _node(content, "ChannelIndex", channel)
             self.ref(contents, "SecondaryContentItem", content, Index=str(index))
 
-    def audio_mapping(self, master: ET.Element, channels: tuple[int, ...]) -> None:
+    def audio_mapping(self, master: ET.Element, channel_groups: tuple[tuple[int, ...], ...]) -> None:
         groups = self.object("ClipChannelGroupVectorSerializer")
         self.ref(master, "AudioClipChannelGroups", groups)
         vectors = _versioned(groups, "ClipChannelVectors")
-        vector = self.object("ClipChannelVectorSerializer")
-        self.ref(vectors, "ClipChannelVectorItem", vector, Index="0")
-        entries = _versioned(vector, "ClipChannels")
-        for index in channels:
-            channel = self.object("ClipChannelSerializer")
-            _node(channel, "mSourceChannelIndex", index)
-            _node(channel, "SourceClipIndex", 0)
-            self.ref(entries, "ClipChannelItem", channel, Index=str(index))
-        _node(vector, "ChannelType", len(channels) - 1)
+        for group_index, channels in enumerate(channel_groups):
+            vector = self.object("ClipChannelVectorSerializer")
+            self.ref(vectors, "ClipChannelVectorItem", vector, Index=str(group_index))
+            entries = _versioned(vector, "ClipChannels")
+            for position, index in enumerate(channels):
+                channel = self.object("ClipChannelSerializer")
+                _node(channel, "SourceClipIndex", 0)
+                _node(channel, "mSourceChannelIndex", index)
+                self.ref(entries, "ClipChannelItem", channel, Index=str(position))
+            _node(vector, "ChannelType", len(channels) - 1)
 
     def master(
         self, name: str, target: ET.Element, kinds: set[str], duration: int,
@@ -223,18 +236,18 @@ class _Builder:
         if frame_rate:
             _node(logging, "MediaFrameRate", self.ticks(Time(Fraction(1), frame_rate)))
         self.ref(master, "LoggingInfo", logging)
-        channels = tuple(range(channel_count)) if channel_count in (1, 2) else ()
+        channels = tuple(range(channel_count or 0)) if "Audio" in kinds else ()
         if channels:
+            channel_groups = (channels,) if len(channels) <= 2 else tuple((index,) for index in channels)
             chains = _versioned(master, "AudioComponentChains")
-            chain = self.object("AudioComponentChain")
-            _node(chain, "DefaultVol", "true")
-            _node(chain, "DefaultVolumeComponentID", 1)
-            if len(channels) == 2:
-                _node(chain, "DefaultChannelVolumeComponentID", 2)
-            _versioned(chain, "ComponentChain", 3)
-            _node(chain, "AudioChannelLayout", _AUDIO_LAYOUTS[len(channels)])
-            _node(chain, "ChannelType", len(channels) - 1)
-            self.ref(chains, "AudioComponentChain", chain, Index="0")
+            for index, group in enumerate(channel_groups):
+                chain = self.object("AudioComponentChain")
+                _node(chain, "DefaultVol", "true")
+                _node(chain, "DefaultVolumeComponentID", 1)
+                if len(group) == 2:
+                    _node(chain, "DefaultChannelVolumeComponentID", 2)
+                _versioned(chain, "ComponentChain", 3)
+                self.ref(chains, "AudioComponentChain", chain, Index=str(index))
         clips = _versioned(master, "Clips")
         sources = {}
         for kind in ("Video", "Audio"):
@@ -246,11 +259,11 @@ class _Builder:
             if kind == "Audio" and channels:
                 self.audio_channels[source] = channels
                 self.channel_selection(clip, source, channels)
-                _node(clip, "AudioChannelLayout", _AUDIO_LAYOUTS[len(channels)])
+                _node(clip, "AudioChannelLayout", _audio_layout(len(channels)))
                 _node(clip, "Gain", 1)
             self.ref(clips, "Clip", clip, Index=str(len(clips)))
         if channels:
-            self.audio_mapping(master, channels)
+            self.audio_mapping(master, channel_groups)
         _node(master, "Name", name)
         return master, sources
 
@@ -272,8 +285,7 @@ class _Builder:
             channels = clip.selected_audio_channels or self.audio_channels.get(source, ())
             if channels:
                 self.channel_selection(clip_source, source, channels)
-            if len(channels) in _AUDIO_LAYOUTS:
-                _node(clip_source, "AudioChannelLayout", _AUDIO_LAYOUTS[len(channels)])
+                _node(clip_source, "AudioChannelLayout", _audio_layout(len(channels)))
             _node(clip_source, "Gain", "1")
         if selected_track_index is not None:
             core = clip_source.find("Clip")
@@ -283,6 +295,8 @@ class _Builder:
         subclip = self.object("SubClip")
         self.ref(subclip, "Clip", clip_source)
         self.ref(subclip, "MasterClip", master)
+        if kind == "Audio" and len(self.audio_channels.get(source, ())) > 2 and len(channels) == 1:
+            _node(subclip, "OrigChGrp", channels[0])
         _node(subclip, "Name", name)
         item = self.object(f"{kind}ClipTrackItem")
         item_core = _versioned(item, "ClipTrackItem", 8)
@@ -302,25 +316,55 @@ class _Builder:
         self.ref(parent, "TrackItem", item, Index=str(index))
 
 
+def _mixer_component(builder: _Builder, parent: ET.Element, rate: Fraction,
+                     component_type: int, parameters: tuple[str, ...] = ()) -> None:
+    audio = _versioned(parent, "AudioComponent", 3)
+    component = _versioned(audio, "Component", 7)
+    if parameters:
+        params = _versioned(component, "Params")
+        for index, name in enumerate(parameters):
+            param = builder.object("AudioComponentParam")
+            if name == "Mute":
+                param.set("ClassID", "32657501-3aa4-445f-a49b-d09ecb9fa1ae")
+            elif name == "Balance":
+                _node(param, "StartKeyframe", "-91445760000000000,0.5,0,0,0,0,0,0")
+                _node(param, "CurrentValue", "0.5")
+            _node(param, "Name", name)
+            _node(param, "RangeLocked", "false")
+            if name == "Volume":
+                _node(param, "UnitsString", "dB")
+                _node(param, "UpperBound", "5.6234130859375")
+            builder.ref(params, "Param", param, Index=str(index))
+    _node(component, "ID", component_type or 4294967280)
+    _node(audio, "AudioChannelLayout", _AUDIO_LAYOUTS[2])
+    _node(audio, "AudioComponentType", component_type)
+    _node(audio, "FrameRate", builder.ticks(Time(Fraction(1), rate)))
+    _node(audio, "ChannelType", 1)
+
+
 def _add_audio_track(
     builder: _Builder, record: ET.Element, rate: Fraction, *, master: bool = False,
 ) -> None:
     core = _versioned(record, "AudioTrack", 12)
     owner = _versioned(core, "ComponentOwner")
     chain = builder.chain("Audio")
+    components = chain.find("ComponentChain/Components")
+    assert components is not None
+    fader = builder.object("AudioFader")
+    _mixer_component(builder, fader, rate, 1, ("Volume", "Mute"))
+    meter = builder.object("AudioMeter")
+    _mixer_component(builder, meter, rate, 2)
+    builder.ref(components, "Component", fader, Index="0")
+    builder.ref(components, "Component", meter, Index="1")
     _node(chain, "AudioChannelLayout", _AUDIO_LAYOUTS[2])
     _node(chain, "ChannelType", 1)
     builder.ref(owner, "Components", chain)
-    panner = builder.object("DefaultPanProcessor")
+    panner = builder.object("DefaultPanProcessor" if master else "StereoToStereoPanProcessor")
     pan_core = _versioned(panner, "PanProcessor", 3)
-    component = _versioned(pan_core, "AudioComponent", 3)
-    _node(_versioned(component, "Component", 7), "ID", "4294967280")
-    _node(component, "AudioChannelLayout", '[{"channellabel":100},{"channellabel":101}]')
-    _node(component, "AudioComponentType", "0")
-    _node(component, "FrameRate", builder.ticks(Time(Fraction(1), rate)))
-    _node(component, "ChannelType", "1")
-    _node(panner, "DefaultPannerOutputChannelType", "1")
-    _node(panner, "DefaultPannerInputChannelType", "1")
+    _mixer_component(builder, pan_core, rate, 0, () if master else ("Balance",))
+    if master:
+        _node(panner, "DefaultPannerOutputChannelType", "1")
+        _node(panner, "DefaultPannerInputChannelType", "1")
     builder.ref(core, "Panner", panner)
     _node(core, "ID", str(uuid.uuid4()))
     if master:
@@ -621,8 +665,8 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             )
             if rate:
                 _node(stream, "FrameRate", builder.ticks(Time(Fraction(1), rate)))
-            if kind == "Audio" and asset.audio_channel_count in _AUDIO_LAYOUTS:
-                _node(stream, "AudioChannelLayout", _AUDIO_LAYOUTS[asset.audio_channel_count])
+            if kind == "Audio" and asset.audio_channel_count:
+                _node(stream, "AudioChannelLayout", _audio_layout(asset.audio_channel_count))
             if kind == "Video" and asset.width and asset.height:
                 _node(stream, "FrameRect", f"0,0,{asset.width},{asset.height}")
             builder.ref(media, f"{kind}Stream", stream)
@@ -713,6 +757,13 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                     _add_audio_track(builder, record, rate)
                 for clip in track.clips:
                     selected_track_index = None
+                    if kind == "Audio" and clip.media_id and ("media", clip.media_id) in masters:
+                        audio_source = masters[("media", clip.media_id)][1].get("Audio")
+                        available = builder.audio_channels.get(audio_source, ()) if audio_source is not None else ()
+                        if len(available) > 2 and (len(clip.selected_audio_channels) != 1
+                                                   or clip.selected_audio_channels[0] not in available):
+                            omit("unresolved-multichannel", sequence, track.id, clip)
+                            continue
                     if clip.kind is ClipKind.MULTICAM:
                         mapping = _multicam_video_source(project, clip) if kind == "Video" else None
                         if mapping is None:

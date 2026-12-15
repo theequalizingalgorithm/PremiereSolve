@@ -41,6 +41,8 @@ class NativeReferenceTests(unittest.TestCase):
             kinds = [clip.kind for track in edit.tracks for clip in track.clips]
             self.assertEqual(kinds.count(ClipKind.ADJUSTMENT), 76)
             self.assertEqual(kinds.count(ClipKind.TITLE), 1)
+            self.assertEqual(sum(bool(clip.selected_audio_channels) for sequence in source.sequences
+                                 for track in sequence.tracks for clip in track.clips), 7594)
             selected = select_editorial_sequence(source, edit.id)
             for expected, report in ((source, summary["project"]),
                                      (selected, summary["timelines"][0]["report"])):
@@ -74,6 +76,8 @@ class NativeReferenceTests(unittest.TestCase):
                 clips = (clip for clip in track.clips if clip.kind not in omitted)
                 for cut, item in zip(clips, written.clips, strict=True):
                     self.assertEqual(cut.kind, item.kind)
+                    if cut.selected_audio_channels:
+                        self.assertEqual(cut.selected_audio_channels, item.selected_audio_channels)
                     self.assertEqual(original[cut.media_id or cut.nested_sequence_id],
                                      exported[item.media_id or item.nested_sequence_id])
                     for field in ("record_start", "record_end", "source_in", "source_out"):

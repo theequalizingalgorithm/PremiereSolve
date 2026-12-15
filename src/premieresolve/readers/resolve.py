@@ -675,6 +675,19 @@ def _read_audio_routes(
     """
     groups = linked_audio_groups.get(base.media_id or "")
     raw = item.findtext("VirtualAudioTrackBA")
+    asset = assets.get(base.media_id or "")
+    if groups is None and asset and (asset.audio_channel_count or 0) > 2:
+        try:
+            words = read_audio_selector_words(raw or "")
+            if len(words) != 1:
+                raise ValueError("expected a single mono source group")
+            linked, group, local = decode_selector_address(words[0])
+            if linked or local != 0 or group >= asset.audio_channel_count:
+                raise ValueError("selector is not a discrete source group")
+        except ValueError as exc:
+            warnings.append(f"{sequence_name!r}, {asset.name!r}: unresolved audio selector: {exc}.")
+            return None
+        return [(0, replace(base, selected_audio_channels=(group,)))]
     if groups is None or not raw or base.source_in is None:
         return None
     label = item.findtext("Name") or base.id

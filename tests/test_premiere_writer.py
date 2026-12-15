@@ -11,6 +11,31 @@ from premieresolve.writers.premiere import write_premiere_project
 
 
 class PremiereWriterTests(unittest.TestCase):
+    def test_discrete_audio_group_and_track_mixer(self) -> None:
+        rate = Fraction(24)
+        clip = Clip("cut", "wav", Time(0), Time(1), Time(0), Time(1), selected_audio_channels=(7,))
+        project = Project("project", "Edit", assets=(
+            MediaAsset("wav", "audio.wav", "/media/audio.wav", audio_sample_rate=48000,
+                       audio_channel_count=10),
+        ), sequences=(Sequence("edit", "Cut", rate, 1920, 1080, tracks=(
+            Track("first", "audio", 0, clips=(clip,)),
+        )),))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "edit.prproj"
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertTrue(report.succeeded, report.issues)
+            with gzip.open(path) as stream:
+                root = ET.parse(stream).getroot()
+            actual = read_premiere_project(path).project
+        self.assertEqual(actual.assets[0].audio_channel_count, 10)
+        self.assertEqual(actual.sequences[0].tracks[0].clips[0].selected_audio_channels, (7,))
+        self.assertEqual(root.findtext("SubClip/OrigChGrp"), "7")
+        self.assertEqual(len(root.findall("AudioFader")), 2)
+        self.assertEqual(len(root.findall("AudioMeter")), 2)
+        self.assertEqual(len(root.findall("StereoToStereoPanProcessor")), 1)
+        self.assertEqual(len(root.findall("DefaultPanProcessor")), 1)
+        self.assertEqual(len(root.findall("ClipChannelVectorSerializer[ChannelType='0']")), 10)
+
     def test_loss_gate_and_structural_round_trip(self) -> None:
         rate = Fraction(25)
         project = Project(

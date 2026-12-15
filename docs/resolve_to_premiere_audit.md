@@ -1,7 +1,15 @@
 # Resolve → Premiere conversion audit — 2026-12-15
 
-**Status: generated and structurally checked, not accepted in Premiere Pro.** The
-historical open/playback reports apply to specific files, not to this writer. No
+**Status: Premiere rejected the installed desktop conversion of 92 Boomers**
+with a damaged or outdated elements error. The exact Premiere build and whether
+both package outputs fail are not yet known. The 0.2.3 candidate writes discrete
+mono groups for multichannel recordings, per-cut channel references, track
+faders, meters and stereo panners. It also carries forward source bins and
+separates omissions from review notes. These differences from working projects
+are not proof of what caused the rejection. Test both outputs in Premiere before
+accepting this candidate. Measurements below describe the earlier build.
+
+Historical open/playback reports apply to specific files, not to this writer. No
 Adobe application or original recordings were available for this check. A successful
 report means the file was written; it does not certify an edit or a playable mix.
 

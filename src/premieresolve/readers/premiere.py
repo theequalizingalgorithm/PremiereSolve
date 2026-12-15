@@ -792,6 +792,18 @@ def _read_track_clips(
             continue
         clip_id = _stable_object_id(item) or f"{sequence_name}:{kind}:{track_index}:{item_index}"
         selected_angle = None
+        channels = []
+        if kind == "audio" and source_clip is not None and media_id is not None:
+            for reference in source_clip.findall("SecondaryContents/SecondaryContentItem"):
+                content = graph.resolve(reference)
+                if content is None or graph.resolve(content.find("Content")) is not source:
+                    channels.clear()
+                    break
+                index = _integer(content.findtext("ChannelIndex"))
+                if index is None or index < 0:
+                    channels.clear()
+                    break
+                channels.append(index)
         if multicam_source_id and kind == "video" and core is not None:
             selected_index = _integer(core.findtext("SelectedTrackIndex"))
             if selected_index is not None and selected_index >= 0:
@@ -808,6 +820,7 @@ def _read_track_clips(
                 source_in=source_in,
                 source_out=source_out,
                 selected_video_angle=selected_angle,
+                selected_audio_channels=tuple(channels),
                 nested_sequence_id=nested_sequence_id,
                 multicam_source_id=multicam_source_id,
                 transform=transform,
@@ -1017,6 +1030,7 @@ def _media_asset(
         width=None if dimensions is None else dimensions[0],
         height=None if dimensions is None else dimensions[1],
         audio_channels=audio_channels,
+        audio_channel_count=len(audio_channels) or None,
         audio_sample_rate=sample_rate,
     )
 
