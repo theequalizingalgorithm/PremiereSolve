@@ -100,6 +100,14 @@ source duration was found. Declared durations are not independent media probes.
 
 ## Boomers desktop regression — primary acceptance case
 
+The editor confirmed visible markers, working titles and adjustment keyframes
+in 0.3.5. Marker colors were close enough. All nine source timeline markers
+have names but empty note fields. The writer now repeats the name in Comments
+only when the Resolve note is empty. Test populated notes separately.
+The returned 0.3.4 project retained a literal plus in both the filename and
+path. Verify Premiere's Locate search with the new literal path and disk title;
+the application's folder search is separate from Premiere's search.
+
 The editor reported that the 0.3.4 export worked except for markers and titles.
 Both returned projects contained nine sequence marker records despite none being
 visible in Premiere. The revised writer follows the native reference: the

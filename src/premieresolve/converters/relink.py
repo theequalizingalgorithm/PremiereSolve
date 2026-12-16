@@ -4,6 +4,7 @@ from dataclasses import replace
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import unicodedata
+from urllib.parse import unquote
 
 from premieresolve.model import Project
 from premieresolve.readers.media_size import local_video_size
@@ -17,6 +18,20 @@ _SKIPPED_DIRECTORIES = frozenset({
 
 def _name_key(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
+
+
+def _search_keys(name: str) -> set[str]:
+    keys = {_name_key(name)}
+    try:
+        decoded = unquote(name, errors="strict")
+    except UnicodeDecodeError:
+        decoded = name
+    if not any(char in decoded for char in "/\\\0"):
+        keys.add(_name_key(decoded))
+    for key in tuple(keys):
+        if "+" in key:
+            keys.update((key.replace("+", " "), key.replace("+", "")))
+    return keys
 
 
 def _available(path: str | None) -> bool:
@@ -53,7 +68,7 @@ def media_availability(project: Project) -> dict[str, object]:
 
 
 def relink_missing_media(project: Project, media_folder: str | Path, *additional_folders: str | Path) -> tuple[Project, tuple[str, ...]]:
-    """Prefer exact filenames, falling back to unambiguous Unicode and case matches."""
+    """Prefer literal filenames over normalized and unambiguous encoding variants."""
     roots: list[Path] = []
     for supplied in (media_folder, *additional_folders):
         folder = Path(supplied).expanduser().resolve()
@@ -63,13 +78,20 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
             roots = [root for root in roots if not root.is_relative_to(folder)]
             roots.append(folder)
     missing = {}
+    linked_names = set()
     for asset in project.assets:
         if not _available(asset.path):
             missing[asset.id] = PureWindowsPath(asset.path or asset.name).name
+        else:
+            linked_names.add(_name_key(Path(asset.path).name))
     if not missing:
         return project, ()
-    wanted = {_name_key(name) for name in missing.values()}
+    wanted: dict[str, set[str]] = {}
+    for name in missing.values():
+        for key in _search_keys(name):
+            wanted.setdefault(key, set()).add(_name_key(name))
     index: dict[str, list[Path]] = {}
+    alternatives: dict[str, list[Path]] = {}
     count = 0
     unreadable = 0
 
@@ -82,7 +104,9 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
         dirnames[:] = [name for name in dirnames if name not in _SKIPPED_DIRECTORIES]
         for filename in filenames:
             key = _name_key(filename)
-            if key not in wanted:
+            variants = _search_keys(filename)
+            keys = variants.intersection(wanted)
+            if not keys:
                 continue
             path = Path(directory) / filename
             try:
@@ -95,6 +119,11 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
             if count > _MAX_MEDIA_FILES:
                 raise ValueError(f"Media folders contain more than {_MAX_MEDIA_FILES} matching files")
             index.setdefault(key, []).append(path)
+            owners = set().union(*(wanted[variant] for variant in keys))
+            if len(owners) == 1 and key not in owners and key not in linked_names:
+                owner = owners.pop()
+                if owner in variants or key in _search_keys(owner):
+                    alternatives.setdefault(owner, []).append(path)
     warnings: list[str] = []
     if unreadable:
         warnings.append(
@@ -110,9 +139,13 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
         candidates = index.get(_name_key(filename), [])
         exact = [path for path in candidates if path.name == filename]
         matches = exact or candidates
-        match = matches[0] if len(matches) == 1 else None
         method = "filename" if exact else "case/Unicode-normalized filename"
-        if len(matches) > 1 and asset.path:
+        fallback = not matches
+        if fallback:
+            matches = alternatives.get(_name_key(filename), [])
+            method = "plus-sign or percent-encoding variant"
+        match = matches[0] if len(matches) == 1 else None
+        if not fallback and len(matches) > 1 and asset.path:
             source_parts = (
                 PureWindowsPath(asset.path).parts
                 if "\\" in asset.path

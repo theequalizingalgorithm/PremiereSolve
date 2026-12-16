@@ -646,7 +646,9 @@ def _add_project_settings(builder: "_Builder", project_object: ET.Element) -> No
 
 
 def _premiere_media_path(path: str | None) -> str | None:
-    """Premiere stores POSIX absolute media paths with a three-slash prefix (V8 validated)."""
+    """Use literal macOS paths for reserved characters, not URL-style prefixes."""
+    if path and any(char in path for char in "+%#?&"):
+        return path
     if path and path.startswith("/"):
         return "//" + path
     return path
@@ -854,7 +856,11 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         if origin is not None:
             _node(properties, "MZ.ZeroPoint", builder.ticks(origin))
         if sequence.markers:
-            builder.sequence_markers(record, sequence.markers, sequence.frame_rate)
+            markers = sequence.markers
+            if project.native_format in {"drp", "drt"}:
+                markers = tuple(replace(marker, comment=marker.comment or marker.name or None)
+                                for marker in markers)
+            builder.sequence_markers(record, markers, sequence.frame_rate)
         _versioned(_versioned(record, "PersistentGroupContainer"), "LinkContainer")
         _versioned(record, "TrackGroups")
         _node(record, "Name", sequence.name)
@@ -955,7 +961,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             _node(media, "ConformedAudioRate", builder.ticks(Time(Fraction(1), Fraction(asset.audio_sample_rate))))
         _node(media, "ActualMediaFilePath", _premiere_media_path(asset.path))
         _node(media, "FilePath", _premiere_media_path(asset.path))
-        _node(media, "Title", asset.name)
+        _node(media, "Title", PureWindowsPath(asset.path or "").name or asset.name)
         master, sources = builder.master(
             asset.name, media, kinds, (audio_duration or duration) if kinds == {"Audio"} else duration,
             asset.audio_channel_count, asset.video_frame_rate, audio_duration,

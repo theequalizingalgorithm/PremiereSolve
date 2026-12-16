@@ -93,12 +93,12 @@ class NativeReferenceTests(unittest.TestCase):
             return {item.id: item.name for item in (*project.assets, *project.sequences)}
 
         original, exported = names(expected), names(actual)
-        def markers(sequence):
+        def markers(sequence, source=False):
             return [(item.name, item.time.seconds, item.duration.in_rate(sequence.frame_rate) if item.duration else 1,
-                     item.comment, item.color) for item in sequence.markers]
+                     (item.comment or item.name or None) if source else item.comment, item.color) for item in sequence.markers]
 
         for before, after in zip(expected.sequences, actual.sequences, strict=True):
-            self.assertCountEqual(markers(before), markers(after))
+            self.assertCountEqual(markers(before, source=True), markers(after))
             self.assertEqual((before.name, before.frame_rate, before.width, before.height),
                              (after.name, after.frame_rate, after.width, after.height))
             self.assertEqual(before.record_origin.seconds, after.zero_point.seconds)

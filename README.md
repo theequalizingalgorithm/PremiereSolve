@@ -73,7 +73,9 @@ for measured differences from the V7/V8 projects and a Premiere acceptance check
   Font substitution, size and placement need visual review. Fusion templates,
   animated styling and mixed text styles are not reproduced.
 - Export decoded Resolve timeline markers as Premiere sequence comments,
-  including names, notes, approximate colors and durations. Marker positions are relative
+  including names, notes, approximate colors and durations. If the Resolve note
+  is empty, the Premiere comment repeats the marker name; the conversion report
+  keeps the original note field unchanged. Marker positions are relative
   to the timeline start; alignment with clips must be verified even when a
   timeline origin has been interpreted. Marker custom data is retained in the model but is
   not exported; clip markers are not decoded.
@@ -83,6 +85,9 @@ for measured differences from the V7/V8 projects and a Premiere acceptance check
   Subfolders are included. Click the media field to remove a folder. Existing
   accessible paths are preserved. Missing files are matched across all selected
   folders by exact filename, then by normalized Unicode and case if needed.
+  A unique plus-sign or percent-encoding variant is a last resort. Check these
+  matches in the report. The actual disk filename is used for Premiere media
+  search, while clip labels keep the editor's naming.
   Duplicate filenames can be distinguished by a uniquely matching trailing
   folder path. Ambiguous matches are left unresolved; all matches are reported
   for manual verification. Relative media paths must be relinked before clips can

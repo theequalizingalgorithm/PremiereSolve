@@ -10,6 +10,27 @@ from premieresolve.model import MediaAsset, Project
 
 
 class RelinkTests(unittest.TestCase):
+    def test_special_character_matches_prefer_literal_and_reject_ambiguity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for filename in ("A+B.wav", "A B.wav", "AB.wav", "C+D.wav", "E&F.mov", "GH.wav", "G H.wav"):
+                (folder / filename).touch()
+            project = Project("p", "edit", assets=tuple(
+                MediaAsset(name, name, "/old/" + name)
+                for name in ("A+B.wav", "C D.wav", "E%26F.mov", "G+H.wav")
+            ))
+            linked, warnings = relink_missing_media(project, folder)
+            self.assertEqual([asset.path for asset in linked.assets], [
+                str(folder / "A+B.wav"), str(folder / "C+D.wav"), str(folder / "E&F.mov"), "/old/G+H.wav",
+            ])
+            self.assertIn("variant", warnings[1])
+            self.assertIn("multiple files", warnings[3])
+            competing = Project("p", "edit", assets=(MediaAsset("one", "C+D.wav"), MediaAsset("two", "CD.wav")))
+            self.assertIsNone(relink_missing_media(competing, folder)[0].assets[1].path)
+            known = MediaAsset("one", "C+D.wav", str(folder / "C+D.wav"))
+            competing = Project("p", "edit", assets=(known, MediaAsset("two", "CD.wav")))
+            self.assertIsNone(relink_missing_media(competing, folder)[0].assets[1].path)
+
     def test_local_video_dimensions_only_replace_compatible_geometry(self):
         def box(tag, payload):
             return struct.pack(">I4s", len(payload) + 8, tag) + payload

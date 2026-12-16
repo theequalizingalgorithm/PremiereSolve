@@ -12,6 +12,29 @@ from premieresolve.writers.premiere import write_premiere_project
 
 
 class PremiereMarkerDraftTests(unittest.TestCase):
+    def test_resolve_marker_notes_and_literal_media_filename(self):
+        filename = "Café+100% & #2.wav"
+        source = "/Volumes/Sounds/" + filename
+        clip = Clip("clip", "audio", Time(0), Time(3), Time(0), Time(3))
+        markers = (Marker(Time(1), name="Marker 6"), Marker(Time(2), name="Edit", comment="A+B & C\n🎬"))
+        project = Project("p", "edit", native_format="drp", assets=(
+            MediaAsset("audio", "Editor's label", source, audio_sample_rate=48000, audio_channel_count=2),
+        ), sequences=(Sequence("s", "cut", Fraction(24), 1920, 1080, markers=markers,
+                               tracks=(Track("a", "audio", 0, clips=(clip,)),)),))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "edit.prproj"
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertTrue(report.succeeded, report.issues)
+            with gzip.open(path) as stream:
+                root = ET.parse(stream).getroot()
+        self.assertEqual(root.findtext("Media/Title"), filename)
+        self.assertEqual(root.findtext("Media/FilePath"), source)
+        self.assertEqual(root.findtext("Media/ActualMediaFilePath"), source)
+        self.assertEqual(root.findtext("SubClip/Name"), "Editor's label")
+        records = [json.loads(node.text)["DVAMarker"] for node in root.findall("Marker/DVAMarker")]
+        self.assertEqual({item["mName"]: item["mComment"] for item in records},
+                         {"Marker 6": "Marker 6", "Edit": "A+B & C\n🎬"})
+
     def test_sequence_marker_native_reference_and_payload(self) -> None:
         rate = Fraction(25)
         marker = Marker(
