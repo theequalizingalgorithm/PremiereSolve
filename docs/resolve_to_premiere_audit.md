@@ -90,7 +90,7 @@ source duration was found. Declared durations are not independent media probes.
   one lane, not the two manufactured by V7. Its selected source has about 276.57 s
   outside coverage; silence needs editorial review.
 - Boomers: one editorial timeline and three compounds, not four editorial exports.
-  The full report flags 56 omitted generators and one inferred source range.
+  The earlier full report flagged 56 omitted generators and one inferred source range.
   Multi-channel recordings, mixing, markers, title content, transitions, effects,
   disabled tracks, bins and unused media still need review. Do not treat V45's
   higher item count as a target independent of the actual routing.
@@ -99,6 +99,18 @@ source duration was found. Declared durations are not independent media probes.
   the edit. This does not demonstrate general standalone DRT support.
 
 ## Boomers desktop regression — primary acceptance case
+
+The editor reported that the 0.3.4 export worked except for markers and titles.
+Both returned projects contained nine sequence marker records despite none being
+visible in Premiere. The revised writer follows the native reference: the
+sequence owns the collection, nested video instances reference it, and the
+sequence master clip does not. Check Marker 6 at frame 15,270 (01:10:36:06
+with the one-hour start at 23.976 non-drop). Readback alone cannot verify visibility.
+
+Both export paths now test 55 Resolve Rich titles, including one multiline
+title, against the active text rather than the default template. Check the
+graphics for editability, font substitution, size and placement in Premiere.
+The Fusion CallOut has no usable active text and is not reconstructed.
 
 The editor confirmed good framing in both EVAN and GEORGE with 0.3.3. Boomers
 had occasional cropping, ineffective adjustment layers and an audible sync
@@ -141,7 +153,7 @@ with the decoded media pool. Boomers' main timeline extends to frame 463,284 at
 Run `PYTHONPATH=src python -m unittest discover -s tests -p test_native_references.py -k boomers -v`.
 The test invokes the desktop export worker without a graphical display and reads
 both outputs back. It compares sequence geometry, frame rate, zero point, track
-order, non-generator clip kinds, media or nested sequence names, record ranges
+order, supported clip kinds, title text, markers, media or nested sequence names, record ranges
 and known source trims to the decoded DRP model at Premiere tick precision.
 The full project contains four sequences; the standalone edit contains three,
 including the two referenced compounds. The main edit has 30 decoded tracks.

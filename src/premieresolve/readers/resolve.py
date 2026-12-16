@@ -332,7 +332,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         continue
                     generated_kind = None
                     if item.tag == "Sm2TiGenerator":
-                        generated_kind = ClipKind.GENERATOR
+                        generated_kind = ClipKind.TITLE if item.findtext("PrettyType") == "Rich" else ClipKind.GENERATOR
                     elif item.tag == "Sm2TiVideoClip" and not item.findtext("MediaRef"):
                         generated_kind = {"Adjustment Clip": ClipKind.ADJUSTMENT,
                                           "Fusion Title": ClipKind.TITLE}.get(item.findtext("PrettyType"))
@@ -347,6 +347,11 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         if generated_kind == ClipKind.ADJUSTMENT:
                             generator = _with_motion(generator, item, rate, warnings)
                             generator = grades.read(generator, item)
+                        elif generated_kind == ClipKind.TITLE and item.findtext("PrettyType") == "Rich":
+                            try:
+                                generator = _read_rich_title(generator, item)
+                            except (ValueError, struct.error) as exc:
+                                warnings.append(SourceOmission(f"{generator.id}: unreadable Rich title: {exc}."))
                         if origin is not None:
                             generator = _shift_to_origin(generator, origin, rate, name, warnings)
                         lanes.setdefault(0, []).append(generator)
@@ -758,13 +763,68 @@ def _with_motion(clip: Clip, item: ET.Element, rate: Fraction, warnings: list[st
         return clip
 
 
-def _read_generator(item: ET.Element, rate: Fraction, kind: ClipKind) -> Clip | None:
-    """A generator (title, solid color or transition) is kept as an item for the report.
+def _rich_string(data: bytes) -> tuple[str, float | None]:
+    if len(data) < 12 or data[4:8] != b"\x0b\xb1\x00\x00" or int.from_bytes(data[:4], "little") != len(data):
+        raise ValueError("unknown text format")
+    offset = data.index(b"\x38\x04\x00", 12, 80) + 3
+    lines = []
+    while True:
+        block_size, size = struct.unpack_from("<II", data, offset)
+        end = offset + 4 + size
+        if size < 4 or size % 2 or block_size != size + 10 or end + 6 > len(data):
+            raise ValueError("invalid text length")
+        lines.append(data[offset + 8:end].decode("utf-16-le"))
+        offset = end + 6
+        if data[offset:offset + 4] == b"K\x00\x00\x00":
+            break
+    text = "\r".join(lines)
+    if not text.strip() or any(char in "\ufffe\uffff" or (ord(char) < 32 and char not in "\r\n\t") for char in text):
+        raise ValueError("empty or invalid title")
+    font_size = None
+    if offset + 8 <= len(data):
+        position = offset + 4 + struct.unpack_from("<I", data, offset + 4)[0]
+        if offset + 8 <= position <= len(data) - 4:
+            value, = struct.unpack_from("<f", data, position)
+            if 1 <= value <= 2000:
+                font_size = value
+    return text, font_size
 
-    Resolve stores the generator's text and style in Fusion compositions that the DRP
-    does not carry in full, so its content is not mapped and it is written to the
-    items report with its position and kind.
-    """
+
+def _read_rich_title(clip: Clip, item: ET.Element) -> Clip:
+    center = clip.title_center
+    text = None
+    size = None
+    for fields in _effect_blocks(item.findtext("EffectFiltersBA") or ""):
+        if (1, 0, 48) not in fields:
+            continue
+        for number, wire, raw in fields:
+            if (number, wire) != (9, 2) or not raw:
+                continue
+            parts = _fields(raw)
+            if not parts or parts[0][:2] != (1, 0) or parts[0][2] not in (15, 17):
+                continue
+            current = next((value for tag, kind, value in parts if (tag, kind) == (3, 2)), None)
+            if not current:
+                continue
+            if parts[0][2] == 17:
+                if len(current) == 20 and current.startswith(b"\x0a\x12\x3a\x10"):
+                    horizontal, vertical = struct.unpack_from(">dd", current, 4)
+                    if math.isfinite(horizontal) and math.isfinite(vertical):
+                        center = horizontal, 1 - vertical
+                continue
+            for tag, kind in ((1, 2), (8, 2)):
+                nested = _fields(current)
+                if len(nested) != 1 or nested[0][:2] != (tag, kind):
+                    raise ValueError("unsupported rich text envelope")
+                current = nested[0][2]
+            text, size = _rich_string(current)
+    if text is None:
+        raise ValueError("missing active text")
+    return replace(clip, title_text=text, title_center=center, title_size=size)
+
+
+def _read_generator(item: ET.Element, rate: Fraction, kind: ClipKind) -> Clip | None:
+    """Keep native data and timing even when a generator cannot be translated."""
     try:
         start = _parse_frame_position(item.findtext("Start") or "0")
         duration = _parse_frame_position(item.findtext("Duration"))

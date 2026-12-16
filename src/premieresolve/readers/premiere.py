@@ -7,6 +7,7 @@ import json
 from pathlib import Path, PureWindowsPath
 import xml.etree.ElementTree as ET
 
+from premieresolve.graphics import decode_source_text
 from premieresolve.model import (
     AudioChannel,
     AudioBus,
@@ -615,6 +616,8 @@ def _read_clip_effects(
             parameter = _read_effect_parameter(record, warnings, owner_name)
             if parameter is None:
                 continue
+            if native_identifier == "AE.ADBE Text" and parameter.name == "Source Text":
+                parameter = replace(parameter, value=decode_source_text(record.findtext("StartKeyframeValue") or ""))
             parameters.append(parameter)
             normalized_name = parameter.name.casefold().replace("_", " ")
             target = None
@@ -769,6 +772,7 @@ def _read_track_clips(
         if nested_sequence_id not in sequence_ids:
             nested_sequence_id = None
         media_id: str | None = None
+        path = None
         if (
             media is not None
             and nested_sequence_id is None
@@ -841,6 +845,12 @@ def _read_track_clips(
         effects, transform = _read_clip_effects(
             item, graph, warnings, f"{sequence_name} clip {name!r}"
         )
+        title_text = None
+        if path == "1196574294":
+            title_text = next((parameter.value for effect in effects if effect.native_identifier == "AE.ADBE Text"
+                               for parameter in effect.parameters if parameter.name == "Source Text"), None)
+            if title_text:
+                clip_kind = ClipKind.TITLE
         clips.append(
             Clip(
                 id=clip_id,
@@ -867,6 +877,7 @@ def _read_track_clips(
                     else ()
                 ),
                 kind=clip_kind,
+                title_text=title_text,
             )
         )
         if multicam_source_id is not None:

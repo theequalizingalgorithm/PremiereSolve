@@ -1,3 +1,4 @@
+import base64
 from fractions import Fraction
 import gzip
 from pathlib import Path
@@ -5,12 +6,34 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from premieresolve.model import Clip, ClipKind, MediaAsset, Project, ProjectBin, Sequence, Time, Track
+from premieresolve.model import Clip, ClipKind, Marker, MediaAsset, Project, ProjectBin, Sequence, Time, Track
 from premieresolve.readers.premiere import read_premiere_project
 from premieresolve.writers.premiere import write_premiere_project
 
 
 class PremiereWriterTests(unittest.TestCase):
+    def test_graphics_keep_independent_unicode_text_and_timing(self):
+        titles = ("Café & tea\r第二行", "Next 🎬")
+        cuts = tuple(Clip(str(index), None, Time(index), Time(index + 1), kind=ClipKind.TITLE,
+                          title_text=text) for index, text in enumerate(titles))
+        project = Project("project", "Titles", sequences=(Sequence(
+            "edit", "Edit", Fraction(24), 1920, 1080, tracks=(Track("titles", "video", 0, clips=cuts),)),))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "graphics.prproj"
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertTrue(report.succeeded, report.issues)
+            with gzip.open(path) as stream:
+                root = ET.parse(stream).getroot()
+            restored = read_premiere_project(path).project.sequences[0].tracks[0].clips
+        self.assertEqual(root.findtext("Media/FilePath"), "1196574294")
+        for text, record, original, cut in zip(titles, root.findall("ArbVideoComponentParam"), cuts, restored, strict=True):
+            payload = base64.b64decode(record.findtext("StartKeyframeValue"))
+            length = int.from_bytes(payload[312:316], "little")
+            self.assertEqual(payload[316:316 + length].decode(), text)
+            self.assertEqual((cut.kind, cut.title_text), (ClipKind.TITLE, text))
+            self.assertEqual(cut.record_start.seconds, original.record_start.seconds)
+            self.assertEqual(cut.record_end.seconds, original.record_end.seconds)
+
     def test_audio_gain_and_source_relative_fades(self):
         clip = Clip("cut", "music", Time(4), Time(7), Time(10), Time(13), audio_gain_db=-20,
                     fade_in=Time(Fraction(1, 2)), fade_out=Time(1))
@@ -161,7 +184,7 @@ class PremiereWriterTests(unittest.TestCase):
                     nested_sequence_id="inner", kind=ClipKind.NESTED_SEQUENCE,
                 ),)),
             )),
-            Sequence("inner", "Nested", rate, 1920, 1080),
+            Sequence("inner", "Nested", rate, 1920, 1080, markers=(Marker(Time(0), name="Start"),)),
         ))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "output.prproj"
@@ -171,6 +194,8 @@ class PremiereWriterTests(unittest.TestCase):
         clip = parsed.sequences[0].tracks[0].clips[0]
         self.assertEqual(clip.kind, ClipKind.NESTED_SEQUENCE)
         self.assertEqual(clip.nested_sequence_id, parsed.sequences[1].id)
+        self.assertEqual([marker.name for marker in clip.markers], ["Start"])
+        self.assertFalse(parsed.sequences[0].markers)
         self.assertIn("source-range-inferred", {issue.code for issue in report.issues})
 
     def test_never_overwrites_or_writes_media_without_path(self) -> None:

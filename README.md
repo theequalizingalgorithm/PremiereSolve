@@ -68,6 +68,10 @@ for measured differences from the V7/V8 projects and a Premiere acceptance check
   PRPROJ export recreates source bins, including empty folders, and places
   exported media and sequences in their decoded bins. Unused media-pool items
   are omitted. The report identifies up to 20 clips with inferred source ranges.
+- Convert supported Resolve Rich titles into Premiere text graphics on their
+  original tracks. Text, line breaks, timing and enabled state are retained.
+  Font substitution, size and placement need visual review. Fusion templates,
+  animated styling and mixed text styles are not reproduced.
 - Export decoded Resolve timeline markers as Premiere sequence comments,
   including names, notes, approximate colors and durations. Marker positions are relative
   to the timeline start; alignment with clips must be verified even when a

@@ -56,7 +56,10 @@ class NativeReferenceTests(unittest.TestCase):
             self.assertIn((3840, 2160), {(asset.width, asset.height) for asset in source.assets})
             self.assertEqual(sum(not clip.enabled for track in edit.tracks if track.kind == "video"
                                  for clip in track.clips), 1066)
-            self.assertEqual(kinds.count(ClipKind.TITLE), 1)
+            self.assertEqual(kinds.count(ClipKind.TITLE), 56)
+            titles = [clip for track in edit.tracks for clip in track.clips if clip.title_text]
+            self.assertEqual(len(titles), 55)
+            self.assertEqual(sum("\r" in clip.title_text for clip in titles), 1)
             self.assertEqual(sum(bool(clip.selected_audio_channels) for sequence in source.sequences
                                  for track in sequence.tracks for clip in track.clips), 7594)
             selected = select_editorial_sequence(source, edit.id)
@@ -101,8 +104,8 @@ class NativeReferenceTests(unittest.TestCase):
             self.assertEqual(before.record_origin.seconds, after.zero_point.seconds)
             for track, written in zip(before.tracks, after.tracks, strict=True):
                 self.assertEqual((track.kind, track.index), (written.kind, written.index))
-                omitted = {ClipKind.GENERATOR, ClipKind.TITLE}
-                clips = (clip for clip in track.clips if clip.kind not in omitted)
+                clips = (clip for clip in track.clips if clip.kind != ClipKind.GENERATOR
+                         and (clip.kind != ClipKind.TITLE or clip.title_text))
                 for cut, item in zip(clips, written.clips, strict=True):
                     self.assertEqual(cut.kind, item.kind)
                     self.assertEqual(cut.enabled, item.enabled)
@@ -117,7 +120,9 @@ class NativeReferenceTests(unittest.TestCase):
                                          [(key.time.seconds, key.value * 100) for key in zoom.keyframes])
                     if cut.selected_audio_channels:
                         self.assertEqual(cut.selected_audio_channels, item.selected_audio_channels)
-                    if cut.kind is not ClipKind.ADJUSTMENT:
+                    if cut.kind is ClipKind.TITLE:
+                        self.assertEqual(item.title_text, cut.title_text)
+                    elif cut.kind is not ClipKind.ADJUSTMENT:
                         self.assertEqual(original[cut.media_id or cut.nested_sequence_id],
                                          exported[item.media_id or item.nested_sequence_id])
                     for field in ("record_start", "record_end", "source_in", "source_out"):

@@ -18,6 +18,7 @@ from premieresolve.versions import select_writer_profile
 from premieresolve.validation import validate_project
 from premieresolve.writers.premiere_settings import PROJECT_SETTINGS_OBJECTS, PROJECT_SETTINGS_REFS
 from premieresolve.writers.lumetri import add_lumetri
+from premieresolve.graphics import add_graphic
 
 
 _CLASSES = {
@@ -61,6 +62,7 @@ _CLASSES = {
     "VideoFilterComponent": ("d10da199-beea-4dd1-b941-ed3a78766d50", "9", False),
     "PointComponentParam": ("ca81d347-309b-44d2-acc7-1c572efb973c", "4", False),
     "VideoComponentParam": ("fe47129e-6c94-4fc0-95d5-c056a517aaf3", "10", False),
+    "ArbVideoComponentParam": ("313e54d4-6903-49ad-b0bf-8262cdd10f4e", "3", False),
     "AudioComponentChain": ("3cb131d1-d3c0-47ae-a19a-bdf75ea11674", "4", False),
     "Markers": ("bee50706-b524-416c-9f03-b596ce5f6866", "4", False),
     "Marker": ("a45508e0-3ff7-4d04-90a7-2e0dfff4c910", "3", False),
@@ -109,6 +111,7 @@ class _Builder:
         self.video_sizes = {}
         self.marker_collections = {}
         self.motion_count = 0
+        self.title_count = 0
         self.lut_count = 0
         self.missing_luts = Counter()
         self.grade_count = 0
@@ -177,7 +180,7 @@ class _Builder:
             if marker.color in MARKER_COLORS:
                 data["mCuePointList"] = [{
                     "mKey": f"keywordExtDVAv1_{uuid.uuid4()}",
-                    "mValue": json.dumps({"color": MARKER_COLORS[marker.color]}),
+                    "mValue": json.dumps({"color": MARKER_COLORS[marker.color]}, separators=(",", ":")),
                 }]
             if marker.duration is not None and marker.duration.in_rate(rate) > 1:
                 data["mDuration"] = {"ticks": self.ticks(marker.duration)}
@@ -187,7 +190,8 @@ class _Builder:
                 data["mLocation"] = marker.location
             if marker.target is not None:
                 data["mTarget"] = marker.target
-            _node(record, "DVAMarker", json.dumps({"DVAMarker": data}, ensure_ascii=False, separators=(",", ":")))
+            _node(record, "DVAMarker", json.dumps({"DVAMarker": data}, ensure_ascii=False,
+                                                  sort_keys=True, separators=(",", ":")))
         _node(collection, "ByGUID", "byGUID")
         _node(collection, "LastMetadataState", "00000000-0000-0000-0000-000000000000")
         _node(collection, "LastContentState", "00000000-0000-0000-0000-000000000000")
@@ -208,7 +212,7 @@ class _Builder:
     ) -> ET.Element:
         clip = self.object(f"{kind}Clip")
         core = _versioned(clip, "Clip", 18)
-        if source in self.marker_collections:
+        if start is not None and source in self.marker_collections:
             self.ref(_versioned(core, "MarkerOwner"), "Markers", self.marker_collections[source])
         self.ref(core, "Source", source)
         _node(core, "ClipID", str(uuid.uuid4()))
@@ -336,14 +340,18 @@ class _Builder:
             else:
                 self.skipped_fades += 1
         if kind == "Video":
+            graphic = clip.kind is ClipKind.TITLE and clip.title_text
             if clip.grade_version:
                 self.grade_count += 1
-            if clip.lut_paths:
+            if graphic or clip.lut_paths:
                 core = chain.find("ComponentChain")
                 effects = core.find("Components")
                 if effects is None:
                     effects = _versioned(core, "Components")
-                first_id = 4 if clip.kind is ClipKind.ADJUSTMENT and len(effects) else 3
+                if graphic:
+                    add_graphic(self, effects, clip)
+                    self.title_count += 1
+                first_id = 5 if graphic else 4 if clip.kind is ClipKind.ADJUSTMENT and len(effects) else 3
                 for effect_id, path in enumerate(clip.lut_paths, first_id):
                     add_lumetri(self, effects, path, effect_id)
                     self.lut_count += 1
@@ -799,7 +807,7 @@ def _bin_destinations(builder: _Builder, project: Project, root_items: ET.Elemen
     return destinations
 
 
-def _adjustment_master(builder: _Builder, sequence: Sequence, items: ET.Element):
+def _synthetic_master(builder: _Builder, sequence: Sequence, items: ET.Element, *, graphic=False):
     duration = 43_200 * TICKS_PER_SECOND
     stream = builder.object("VideoStream")
     _node(stream, "CodecType", 1431194446)
@@ -810,15 +818,17 @@ def _adjustment_master(builder: _Builder, sequence: Sequence, items: ET.Element)
     _node(stream, "FrameRect", f"0,0,{sequence.width},{sequence.height}")
     media = builder.object("Media")
     builder.ref(media, "VideoStream", stream)
-    _node(media, "FilePath", 1112293707)
+    file_code = 1196574294 if graphic else 1112293707
+    _node(media, "FilePath", file_code)
     _node(media, "ImplementationID", "42008e7a-de6f-4270-96de-7e287abb9b4b")
     _node(media, "Infinite", "true")
-    _node(media, "Title", "Black Video")
-    _node(media, "ActualMediaFilePath", 1112293707)
-    name = "Adjustment Layer"
+    _node(media, "Title", "Graphic" if graphic else "Black Video")
+    _node(media, "ActualMediaFilePath", file_code)
+    name = "Graphic" if graphic else "Adjustment Layer"
     master, sources = builder.master(name, media, {"Video"}, duration, frame_rate=sequence.frame_rate)
-    _node(master, "IsAdjustmentLayer", "true")
-    builder.ref(items, "Item", builder.item(name, master), Index=str(len(items)))
+    if not graphic:
+        _node(master, "IsAdjustmentLayer", "true")
+        builder.ref(items, "Item", builder.item(name, master), Index=str(len(items)))
     return master, sources, name
 
 
@@ -962,7 +972,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         count = sum(clip.kind is ClipKind.ADJUSTMENT for track in sequence.tracks
                     if track.kind.casefold() == "video" for clip in track.clips)
         if count:
-            masters[("adjustment", sequence.id)] = _adjustment_master(builder, sequence, items)
+            masters[("adjustment", sequence.id)] = _synthetic_master(builder, sequence, items)
             mapped = sum(clip.kind is ClipKind.ADJUSTMENT and clip.transform is not None
                          for track in sequence.tracks if track.kind == "video" for clip in track.clips)
             report.issues.append(ConversionIssue(
@@ -1049,7 +1059,13 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                                                    or clip.selected_audio_channels[0] not in available):
                             omit("unresolved-multichannel", sequence, track.id, clip)
                             continue
-                    if clip.kind is ClipKind.ADJUSTMENT and kind == "Video":
+                    if clip.kind is ClipKind.TITLE and clip.title_text and kind == "Video":
+                        source_key = ("graphic", sequence.id)
+                        if source_key not in masters:
+                            masters[source_key] = _synthetic_master(builder, sequence, items, graphic=True)
+                        clip = replace(clip, source_in=Time(0),
+                                       source_out=Time(clip.record_end.seconds - clip.record_start.seconds))
+                    elif clip.kind is ClipKind.ADJUSTMENT and kind == "Video":
                         source_key = ("adjustment", sequence.id)
                         clip = replace(clip, source_in=Time(0),
                                        source_out=Time(clip.record_end.seconds - clip.record_start.seconds))
@@ -1195,6 +1211,12 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             IssueSeverity.LOSS if builder.skipped_fades else IssueSeverity.WARNING, "audio-levels",
             f"Mapped gain on {builder.gain_count} clips and linear volume fades on {builder.fade_count}. "
             f"Skipped fades on {builder.skipped_fades} clips. Check the mix in Premiere.",
+        ))
+    if builder.title_count:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS, "title-style-approximation",
+            f"Wrote {builder.title_count} editable text graphics. Check substitute font, position and size; "
+            "Resolve styling and animation are not reproduced.",
         ))
     if builder.motion_count:
         report.issues.append(ConversionIssue(

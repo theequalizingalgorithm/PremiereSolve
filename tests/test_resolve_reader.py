@@ -10,7 +10,7 @@ import zipfile
 
 from premieresolve.converters.relink import relink_missing_media
 from premieresolve.model import Clip, ClipKind, Time
-from premieresolve.readers.resolve import _linear_audio_trim, _with_audio_levels, read_resolve_project
+from premieresolve.readers.resolve import _linear_audio_trim, _read_rich_title, _with_audio_levels, read_resolve_project
 from premieresolve.readers.resolve_markers import read_timeline_markers
 from premieresolve.validation import validate_project
 from premieresolve.writers.fcp7 import write_fcp7_xml
@@ -97,6 +97,33 @@ def _marker_fixture() -> tuple[str, bytes]:
 
 
 class ResolveReaderTests(unittest.TestCase):
+    def test_rich_title_reads_active_lines_not_template(self):
+        def title_data(lines):
+            payload = b"\x0b\xb1" + bytes(6) + b"\x38\x04\x00"
+            for line in lines:
+                encoded = line.encode("utf-16-le")
+                payload += struct.pack("<II", len(encoded) + 14, len(encoded) + 4) + encoded + bytes(6)
+            payload += struct.pack("<IIf", 75, 4, 45)
+            return struct.pack("<I", len(payload) + 4) + payload
+
+        clip = Clip("title", None, Time(0), Time(2), kind=ClipKind.TITLE)
+        active = title_data(["Café", "第二行"])
+        template = _bytes_field(4, _bytes_field(1, _bytes_field(8, title_data(["Basic Title"]))))
+        for current in (active, active[:-1]):
+            parameter = b"\x08\x0f" + _bytes_field(3, _bytes_field(1, _bytes_field(8, current))) + template
+            position = b"\x08\x11" + _bytes_field(3, b"\x0a\x12\x3a\x10" + struct.pack(">dd", 0.25, 0.125))
+            data = b"\x80" + _bytes_field(1, b"\x08\x30" + _bytes_field(9, parameter) + _bytes_field(9, position))
+            item = ET.Element("Sm2TiGenerator")
+            ET.SubElement(item, "EffectFiltersBA").text = (struct.pack(">II", 2, len(data)) + data).hex()
+            if current == active:
+                result = _read_rich_title(clip, item)
+                self.assertEqual(result.title_text, "Café\r第二行")
+                self.assertEqual(result.title_size, 45)
+                self.assertEqual(result.title_center, (0.25, 0.875))
+            else:
+                with self.assertRaises(ValueError):
+                    _read_rich_title(clip, item)
+
     def test_audio_level_filter_and_invalid_values(self):
         def parameter(identifier, value):
             encoded = b"\x0a\x09\x11" + struct.pack("<d", value)

@@ -39,11 +39,11 @@ class PremiereMarkerDraftTests(unittest.TestCase):
             sequence = next(node for node in root.findall("Sequence") if node.get("ObjectUID"))
             objects = {node.get("ObjectID"): node for node in root}
             collection = objects[sequence.find("MarkerOwner/Markers").get("ObjectRef")]
-            self.assertEqual(root.find("VideoClip/Clip/MarkerOwner/Markers").get("ObjectRef"),
-                             collection.get("ObjectID"))
+            self.assertIsNone(root.find("VideoClip/Clip/MarkerOwner"))
             entry = collection.find("Markers/Marker")
             record = objects[entry.find("Second").get("ObjectRef")]
             data = json.loads(record.findtext("DVAMarker"))["DVAMarker"]
+            self.assertEqual(list(data), sorted(data))
             self.assertEqual(entry.findtext("First"), data["mMarkerID"])
             self.assertEqual(data["mType"], "Comment")
             restored, = read_premiere_project(path).project.sequences[0].markers

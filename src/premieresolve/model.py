@@ -241,6 +241,9 @@ class Clip:
     audio_gain_db: float = 0.0
     fade_in: Time | None = None
     fade_out: Time | None = None
+    title_text: str | None = None
+    title_center: tuple[float, float] = (0.5, 0.5)
+    title_size: float | None = None
 
     def __post_init__(self) -> None:
         if self.record_end.seconds <= self.record_start.seconds:
