@@ -4,6 +4,7 @@ import gzip
 from dataclasses import dataclass, replace
 from fractions import Fraction
 import json
+import math
 from pathlib import Path, PureWindowsPath
 import xml.etree.ElementTree as ET
 
@@ -18,6 +19,7 @@ from premieresolve.model import (
     Keyframe,
     Marker,
     MediaAsset,
+    MediaProxy,
     MulticamAngle,
     MulticamSource,
     Project,
@@ -27,6 +29,7 @@ from premieresolve.model import (
     Time,
     Track,
     Transform,
+    Transition,
 )
 from premieresolve.versions import premiere_fingerprint
 
@@ -92,6 +95,7 @@ def read_premiere_project(path: str | Path) -> PremiereReadResult:
         raise ValueError(f"Could not parse Premiere project XML: {exc}") from exc
     if root.tag != "PremiereData":
         raise ValueError("Premiere project XML root is not <PremiereData>")
+    del xml_bytes
 
     graph = _ObjectGraph(root)
     warnings: list[str] = []
@@ -133,6 +137,7 @@ def read_premiere_project(path: str | Path) -> PremiereReadResult:
         sequences[sequence_index] = replace(sequence, tracks=tuple(tracks))
     sync_groups = _read_sync_groups(root, graph, warnings)
     bins = _read_bins(root, graph, media_by_id, sequences, warnings)
+    _collect_source_media(root, graph, media_by_id, warnings)
     project_record = graph.resolve(root.find("Project"))
     project_id = (
         project_record.get("ObjectUID")
@@ -270,7 +275,7 @@ def _read_sequences(
                 track_index = _integer(track_ref.get("Index"), track_position)
                 clips = _read_track_clips(
                     track_element, kind, graph, media_by_id, warnings,
-                    sequence_element.get("Name") or "Sequence",
+                    sequence_element.findtext("Name") or "Sequence",
                     track_index,
                     sequence_ids,
                     multicam_master_ids,
@@ -280,7 +285,10 @@ def _read_sequences(
                         id=f"{sequence_element.get('ObjectUID')}:{kind}:{track_index}",
                         kind=kind,
                         index=track_index,
-                        name=f"{kind.title()} {track_index + 1}",
+                        name=track_element.findtext("ClipTrack/Track/Node/Properties/MZ.TrackName")
+                        or f"{kind.title()} {track_index + 1}",
+                        muted=track_element.findtext("ClipTrack/Track/IsMuted") in {"true", "1"},
+                        transitions=_read_transitions(track_element, graph, warnings),
                         output_bus_id=(
                             audio_bus_by_group.get(_stable_object_id(group))
                             if kind == "audio"
@@ -317,6 +325,24 @@ def _read_sequences(
             )
         )
     return sequences
+
+
+def _read_transitions(track: ET.Element, graph: _ObjectGraph, warnings: list[str]) -> tuple[Transition, ...]:
+    transitions = []
+    for reference in track.findall("ClipTrack/TransitionItems/TrackItems/TrackItem"):
+        item = graph.resolve(reference)
+        core = item.find("TransitionTrackItem") if item is not None else None
+        start = _time_from_ticks(core.findtext("TrackItem/Start", "0")) if core is not None else None
+        end = _time_from_ticks(core.findtext("TrackItem/End")) if core is not None else None
+        if core is None or start is None or end is None or end.seconds <= start.seconds:
+            warnings.append(f"Skipped transition {reference.get('ObjectRef')!r} with invalid timing")
+            continue
+        identifier = core.findtext("MatchName")
+        transitions.append(Transition(
+            core.findtext("DisplayName") or identifier or "Unknown transition", start, end,
+            native_identifier=identifier, alignment=_time_from_ticks(core.findtext("Alignment")),
+        ))
+    return tuple(transitions)
 
 
 def _multicam_sequences(
@@ -783,11 +809,11 @@ def _read_track_clips(
             path = media.findtext("FilePath") or media.findtext("ActualMediaFilePath")
             if path and path.strip().isdigit():
                 media_id = None
-            name = subclip.findtext("Name") or _basename(path) or f"Media {media_id}"
-            if media_id is not None:
-                media_by_id.setdefault(
-                    media_id, _media_asset(media, graph, name, warnings)
-                )
+            name = (master_clip.findtext("Name") if master_clip is not None else None) or (
+                media.findtext("Title") or subclip.findtext("Name") or _basename(path) or f"Media {media_id}"
+            )
+            if media_id is not None and media_id not in media_by_id:
+                media_by_id[media_id] = _media_asset(media, graph, name, warnings)
         if multicam_source_id is not None:
             name = subclip.findtext("Name") or (
                 master_clip.findtext("Name") if master_clip is not None else "Multicam"
@@ -827,7 +853,15 @@ def _read_track_clips(
         clip_id = _stable_object_id(item) or f"{sequence_name}:{kind}:{track_index}:{item_index}"
         selected_angle = None
         channels = []
-        if kind == "audio" and source_clip is not None and media_id is not None:
+        gain_db = 0.0
+        if kind == "audio" and source_clip is not None and source is not None:
+            try:
+                gain_db = 20 * math.log10(float(source_clip.findtext("Gain", "1")))
+                if not math.isfinite(gain_db):
+                    raise ValueError
+            except ValueError:
+                warnings.append(f"{sequence_name} audio clip {clip_id}: unsupported gain; check level")
+                gain_db = 0.0
             for reference in source_clip.findall("SecondaryContents/SecondaryContentItem"):
                 content = graph.resolve(reference)
                 if content is None or graph.resolve(content.find("Content")) is not source:
@@ -861,7 +895,10 @@ def _read_track_clips(
                 source_in=source_in,
                 source_out=source_out,
                 selected_video_angle=selected_angle,
-                selected_audio_channels=tuple(channels),
+                selected_audio_channels=tuple(channels) if media_id else (),
+                sequence_output_channels=tuple(channels) if nested_sequence_id or multicam_source_id else (),
+                audio_gain_db=gain_db,
+                instance_name=subclip.findtext("Name"),
                 nested_sequence_id=nested_sequence_id,
                 multicam_source_id=multicam_source_id,
                 transform=transform,
@@ -888,8 +925,7 @@ def _read_track_clips(
         if kind == "audio":
             warnings.append(
                 f"{sequence_name} audio track {track_index + 1} clip {name!r}: "
-                "source-channel selection, track routing, and sync outside linked "
-                "track-item groups are not yet decoded"
+                "track routing and sync outside linked track-item groups are not yet decoded"
             )
     return clips
 
@@ -953,10 +989,8 @@ def _read_bins(
                     if path and path.strip().isdigit():
                         continue
                     if asset_id:
-                        media_by_id.setdefault(
-                            asset_id,
-                            _media_asset(media, graph, item_name(child), warnings),
-                        )
+                        if asset_id not in media_by_id:
+                            media_by_id[asset_id] = _media_asset(media, graph, item_name(child), warnings)
                         child_assets.append(asset_id)
         bins.append(
             ProjectBin(
@@ -1011,18 +1045,62 @@ def _stable_object_id(element: ET.Element) -> str:
     return element.get("ObjectUID") or element.get("ObjectID") or ""
 
 
+def _media_path(media: ET.Element) -> str | None:
+    path = media.findtext("FilePath") or media.findtext("ActualMediaFilePath")
+    if path and path.strip().isdigit():
+        return None
+    return path[2:] if path and path.startswith("///") else path
+
+
+def _collect_source_media(root: ET.Element, graph: _ObjectGraph, assets: dict[str, MediaAsset],
+                          warnings: list[str]) -> None:
+    """Include sources outside visible bins and attach proxies by explicit object reference."""
+    for source in root:
+        if source.tag not in {"AudioMediaSource", "VideoMediaSource"}:
+            continue
+        media = graph.resolve(source.find("MediaSource/Media"))
+        if media is None:
+            continue
+        asset_id = _stable_object_id(media)
+        if asset_id not in assets:
+            path = _media_path(media)
+            if not path or media.findtext("IsProxy") in {"1", "true"}:
+                continue
+            name = media.findtext("Title") or _basename(path) or asset_id
+            assets[asset_id] = _media_asset(media, graph, name, warnings)
+        references = [(source.find("MediaSource/Content/ProxyMedia"), None, None)]
+        for item in source.findall("MediaSource/Content/AudioProxies/AudioProxyItem"):
+            mapping = graph.resolve(item)
+            if mapping is not None:
+                references.append((mapping.find("ProxyMedia"), _integer(mapping.findtext("OriginalSecondaryIndex")),
+                                   _integer(mapping.findtext("ProxyStreamIndex"))))
+        for reference, original_index, stream_index in references:
+            proxy = graph.resolve(reference)
+            if proxy is None:
+                continue
+            attached = MediaProxy(_stable_object_id(proxy), _media_path(proxy), original_index, stream_index)
+            asset = assets[asset_id]
+            if attached not in asset.proxies:
+                assets[asset_id] = replace(asset, proxies=(*asset.proxies, attached))
+
+
+def _stream_count(stream: ET.Element | None) -> int | None:
+    if stream is None:
+        return None
+    duration = _integer(stream.findtext("Duration"))
+    period = _integer(stream.findtext("FrameRate"))
+    if duration is None or duration <= 0 or not period or period < 0 or duration % period:
+        return None
+    return duration // period
+
+
 def _media_asset(
     media: ET.Element,
     graph: _ObjectGraph,
     name: str,
     warnings: list[str],
 ) -> MediaAsset:
-    path = media.findtext("FilePath") or media.findtext("ActualMediaFilePath")
-    if path and path.strip().isdigit():
-        path = None
-    if path and path.startswith("///"):
-        # Premiere's three-slash prefix for POSIX absolute paths; store the plain path.
-        path = path[2:]
+    path = _media_path(media)
     video_stream = graph.resolve(media.find("VideoStream"))
     frame_ticks = (
         None
@@ -1064,8 +1142,13 @@ def _media_asset(
             AudioChannel(index=index, name=label)
             for index, label in enumerate(labels)
         )
+    use_alternate = media.findtext("UseAlternateStart") in {"1", "true"}
+    start = _time_from_ticks(media.findtext("AlternateStart" if use_alternate else "Start"))
     return MediaAsset(
         id=_stable_object_id(media),
+        start_time=start.seconds if start is not None else None,
+        frame_count=_stream_count(video_stream),
+        audio_frame_count=_stream_count(audio_stream),
         name=name,
         path=path,
         video_frame_rate=video_frame_rate,

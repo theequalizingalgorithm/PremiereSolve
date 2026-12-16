@@ -536,6 +536,7 @@ class PremiereSolveWindow:
             from premieresolve.converters.relink import media_availability, reconcile_video_sizes, relink_missing_media
             from premieresolve.converters.luts import link_luts
             from premieresolve.converters.sequence_selection import select_editorial_sequence
+            from premieresolve.converters.resolve_plan import plan_resolve
             from premieresolve.writers.fcp7 import write_fcp7_xml
             from premieresolve.writers.premiere import write_premiere_project
 
@@ -614,6 +615,13 @@ class PremiereSolveWindow:
                 ],
                 "timelines": timelines,
             }
+            if project.native_format == "prproj":
+                if progress:
+                    progress(0.98, "Checking Resolve timeline dependencies…")
+                try:
+                    summary["resolve_plan"] = plan_resolve(project).inventory()
+                except ValueError as exc:
+                    summary["resolve_plan"] = {"stage": "blocked", "error": str(exc)}
             report_path = _unique_file(folder / f"{source.stem}.report.json")
             report_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
             summary["report_path"] = str(report_path)
@@ -688,6 +696,14 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
     lines: list[tuple[str, str]] = []
     lines.append(("heading", "Written" if project.get("succeeded") else "Project export failed"))
     lines.append(("muted", summary["folder"]))
+    plan = summary.get("resolve_plan")
+    if plan:
+        lines.append(("heading", "Resolve preparation · XML export only"))
+        if "error" in plan:
+            lines.append(("unsupported", plan["error"]))
+        else:
+            lines.append(("muted", f"{len(plan['timeline_dependencies'])} editorial timelines · "
+                          f"{len(plan['multicams'])} multicam sources · {len(plan['media'])} media sources"))
     for timeline in summary.get("timelines", []):
         report = timeline.get("report", {})
         state = "written" if report.get("succeeded") else "failed"

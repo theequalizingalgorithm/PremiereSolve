@@ -14,6 +14,8 @@ supported after validation in the destination application.
 
 See the [Resolve → Premiere conversion audit](docs/resolve_to_premiere_audit.md)
 for measured differences from the V7/V8 projects and a Premiere acceptance checklist.
+The [Premiere → Resolve audit](docs/premiere_to_resolve_audit.md) records what
+the reader recovered from MTG and what still needs testing in Resolve.
 
 ## Current development slice
 
@@ -33,8 +35,10 @@ for measured differences from the V7/V8 projects and a Premiere acceptance check
   Premiere effect values, exact sequence zero points, and keyframe times/values
   are represented;
   interpolation/tangent data is retained in raw parameter records but is not
-  normalized. Premiere multicam source references and selected video tracks
-  are read experimentally; independent timeline audio routing is not decoded. Premiere linked track
+  normalized. The reader distinguishes direct recording selectors from sequence
+  output selectors, reads clip gain, source clocks, stream lengths, attached proxies,
+  track names, mute states and transition timing. It does not yet trace mixer
+  outputs back to the contributing microphones. Premiere linked track
   item groups are represented with relative timeline offsets; other sync
   mechanisms are unverified.
 - Export a limited FCP7 XML interchange file from supported basic clips.
@@ -168,6 +172,18 @@ Read the report and retain the original project and media.
 
 For missing media, add `--media-folder /path/to/media` and review the reported
 filename matches; a matching name alone does not prove media identity.
+
+For Premiere → Resolve planning, run
+`python -m premieresolve resolve-plan edit.prproj --output edit.plan.json`.
+This reads the source without writing an interchange file. The desktop Premiere
+export also includes `resolve_plan` in its private report alongside the existing
+FCP7 XML export. The plan lists full-project sources separately from each
+editorial timeline's dependencies. Nested sequences appear before their consumers;
+unselected angles and associated recordings remain available. Frame and second
+values are exact rational strings, and channel indices are zero-based. An audio
+edit marked `needs_signal_trace` must not be assigned a microphone from its
+sequence output number. The plan is not a DRP or DRT. It contains private names,
+paths, title text and marker comments. Keep it outside source control.
 
 For a private handoff inventory of source names, original paths, and timeline
 usage, run `python -m premieresolve media-inventory project.drp --output media.json`.

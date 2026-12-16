@@ -114,6 +114,10 @@ class DesktopExportTests(unittest.TestCase):
             self.assertEqual(kind, "export")
             self.assertTrue((destination / "cut.xml").is_file())
             self.assertTrue(Path(summary["report_path"]).is_file())
+            plan = json.loads(Path(summary["report_path"]).read_text())["resolve_plan"]
+            self.assertEqual(plan["stage"], "planning-only")
+            self.assertEqual(plan["timeline_dependencies"][0]["media_ids"], ["m"])
+            self.assertIn(("heading", "Resolve preparation · XML export only"), _summary_lines(summary))
 
     def test_export_errors_are_reported_with_a_message(self) -> None:
         window = _window_without_display()

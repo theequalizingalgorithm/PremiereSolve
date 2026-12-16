@@ -238,6 +238,80 @@ def _audio_bus_project_xml() -> bytes:
 
 
 class PremiereReaderTests(unittest.TestCase):
+    def test_unplaced_source_owns_proxy_not_a_second_camera(self):
+        xml = _minimal_project_xml().replace(b"</PremiereData>", b"""
+          <VideoMediaSource ObjectID="unused"><MediaSource><Content><ProxyMedia ObjectURef="proxy"/></Content>
+          <Media ObjectURef="master"/></MediaSource></VideoMediaSource>
+          <Media ObjectUID="master"><FilePath>///camera/A+B.mov</FilePath></Media>
+          <Media ObjectUID="proxy"><FilePath>/proxy/A+B.mp4</FilePath><IsProxy>true</IsProxy></Media>
+          <AudioMediaSource ObjectID="sound"><MediaSource><Content><AudioProxies>
+          <AudioProxyItem ObjectRef="mapping"/></AudioProxies></Content>
+          <Media ObjectURef="master"/></MediaSource></AudioMediaSource>
+          <AudioProxy ObjectID="mapping"><ProxyMedia ObjectURef="sound-proxy"/>
+          <OriginalSecondaryIndex>1</OriginalSecondaryIndex><ProxyStreamIndex>0</ProxyStreamIndex></AudioProxy>
+          <Media ObjectUID="sound-proxy"><FilePath>/proxy/A+B.wav</FilePath><IsProxy>true</IsProxy></Media>
+          <PreviewMediaSerializer ObjectID="render"><Media ObjectURef="cache"/></PreviewMediaSerializer>
+          <Media ObjectUID="cache"><FilePath>/cache/render.mov</FilePath></Media>
+          </PremiereData>""")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.prproj"
+            path.write_bytes(gzip.compress(xml))
+            assets = read_premiere_project(path).project.assets
+        self.assertEqual([asset.id for asset in assets], ["media-uid", "master"])
+        self.assertEqual(assets[1].path, "/camera/A+B.mov")
+        proxy, audio = assets[1].proxies
+        self.assertEqual((proxy.id, proxy.path), ("proxy", "/proxy/A+B.mp4"))
+        self.assertEqual((audio.id, audio.original_secondary_index, audio.proxy_stream_index), ("sound-proxy", 1, 0))
+
+    def test_reads_source_clocks_and_transition_geometry(self):
+        xml = _minimal_project_xml().replace(b"<FilePath>", b"""
+          <Start>0</Start><UseAlternateStart>true</UseAlternateStart>
+          <AlternateStart>127008000000</AlternateStart><Title>Original.mov</Title><FilePath>""")
+        xml = xml.replace(b"</VideoStream>", b"<Duration>16951334400</Duration></VideoStream>")
+        xml = xml.replace(b"</AudioStream>", b"<Duration>254016000000</Duration></AudioStream>")
+        xml = xml.replace(b"<ClipTrack>", b"""<ClipTrack><Track><IsMuted>true</IsMuted>
+          <Node><Properties><MZ.TrackName>Camera</MZ.TrackName></Properties></Node></Track>
+          <TransitionItems><TrackItems><TrackItem ObjectRef="fade"/></TrackItems></TransitionItems>""")
+        xml = xml.replace(b"</PremiereData>", b"""<VideoTransitionTrackItem ObjectID="fade">
+          <TransitionTrackItem><TrackItem><Start>1</Start><End>8475667200</End></TrackItem>
+          <MatchName>AE.AE_Impact_Dissolve</MatchName><DisplayName>Cross Dissolve</DisplayName>
+          <Alignment>4237833600</Alignment></TransitionTrackItem></VideoTransitionTrackItem></PremiereData>""")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.prproj"
+            path.write_bytes(gzip.compress(xml))
+            project = read_premiere_project(path).project
+        asset, = project.assets
+        self.assertEqual((asset.start_time, asset.frame_count, asset.audio_frame_count), (Fraction(1, 2), 2, 48000))
+        track, = project.sequences[0].tracks
+        self.assertEqual((track.name, track.muted), ("Camera", True))
+        self.assertEqual((asset.name, track.clips[0].instance_name), ("Original.mov", "Camera A.mov"))
+        transition, = track.transitions
+        self.assertEqual(transition.name, "Cross Dissolve")
+        self.assertEqual(transition.record_start.seconds, Fraction(1, 254016000000))
+        self.assertEqual(transition.alignment.in_rate(project.sequences[0].frame_rate), Fraction(1, 2))
+
+    def test_audio_sequence_output_is_not_a_recording_channel(self):
+        xml = _audio_bus_project_xml().replace(b"<TrackItems/>", b'<TrackItems><TrackItem ObjectRef="sound"/></TrackItems>')
+        xml = xml.replace(b"</PremiereData>", b"""
+          <Sequence ObjectUID="mix"><Name>Mix</Name><TrackGroups><TrackGroup>
+          <Second ObjectRef="video-group"/></TrackGroup></TrackGroups></Sequence>
+          <AudioClipTrackItem ObjectID="sound"><ClipTrackItem><TrackItem><End>254016000000</End></TrackItem>
+          <SubClip ObjectRef="sub"/></ClipTrackItem></AudioClipTrackItem>
+          <SubClip ObjectID="sub"><Clip ObjectRef="cut"/></SubClip>
+          <AudioClip ObjectID="cut"><Clip><Source ObjectRef="mix-source"/></Clip><Gain>0.5</Gain>
+          <SecondaryContents><SecondaryContentItem ObjectRef="selection"/></SecondaryContents></AudioClip>
+          <AudioSequenceSource ObjectID="mix-source"><SequenceSource><Sequence ObjectURef="mix"/></SequenceSource></AudioSequenceSource>
+          <SecondaryContent ObjectID="selection"><Content ObjectRef="mix-source"/><ChannelIndex>3</ChannelIndex></SecondaryContent>
+          </PremiereData>""")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mix.prproj"
+            path.write_bytes(gzip.compress(xml))
+            project = read_premiere_project(path).project
+        clip, = project.sequences[0].tracks[1].clips
+        self.assertEqual(clip.sequence_output_channels, (3,))
+        self.assertEqual(clip.selected_audio_channels, ())
+        self.assertAlmostEqual(clip.audio_gain_db, -6.020599913)
+
     def test_reads_media_bins_sequence_and_clip_timing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sample.prproj"

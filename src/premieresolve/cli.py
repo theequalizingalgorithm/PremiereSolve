@@ -6,6 +6,7 @@ import sys
 from premieresolve.detect import detect_format
 from premieresolve.converters.relink import relink_missing_media
 from premieresolve.converters.media_inventory import media_inventory
+from premieresolve.converters.resolve_plan import plan_resolve
 from premieresolve.converters.sequence_selection import select_editorial_sequence
 from premieresolve.formats import ProjectFormat, UnsupportedFormatError
 from premieresolve.readers.premiere import read_premiere_project
@@ -25,6 +26,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     inventory.add_argument("input")
     inventory.add_argument("--output", help="Save the private inventory as JSON")
+    plan = commands.add_parser("resolve-plan", help="Audit Premiere sources and timeline dependencies for Resolve")
+    plan.add_argument("input")
+    plan.add_argument("--output", help="Save the private conversion plan as JSON")
     sequences = commands.add_parser(
         "list-sequences", help="List editorial sequences and IDs for individual export"
     )
@@ -50,9 +54,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(json.dumps(report.to_dict(), indent=2))
         return 0
-    if args.command in {"media-inventory", "list-sequences"}:
+    if args.command in {"media-inventory", "list-sequences", "resolve-plan"}:
         try:
             project_format = detect_format(args.input)
+            if args.command == "resolve-plan" and project_format is not ProjectFormat.PREMIERE:
+                raise ValueError("Resolve planning requires a Premiere project")
             if project_format is ProjectFormat.PREMIERE:
                 result = read_premiere_project(args.input)
             elif project_format in {ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE}:
@@ -68,7 +74,8 @@ def main(argv: list[str] | None = None) -> int:
                     "reader_warnings": result.warnings,
                 }, indent=2))
                 return 0
-            data = media_inventory(result.project)
+            data = (plan_resolve(result.project).inventory() if args.command == "resolve-plan"
+                    else media_inventory(result.project))
             data["reader_warnings"] = result.warnings
             text = json.dumps(data, indent=2)
             if args.output:

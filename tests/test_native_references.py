@@ -6,6 +6,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from premieresolve.converters.sequence_selection import select_editorial_sequence
+from premieresolve.converters.resolve_plan import plan_resolve
 from premieresolve.desktop import PremiereSolveWindow
 from premieresolve.model import ClipKind
 from premieresolve.readers.premiere import TICKS_PER_SECOND, read_premiere_project
@@ -15,6 +16,7 @@ from premieresolve.writers.premiere import write_premiere_project
 
 REFERENCES = Path(__file__).resolve().parents[1] / "docs" / "refernce tests"
 BOOMERS = REFERENCES / "BIG TESTA" / "92 boomers apply for jobs.drp"
+MTG = REFERENCES / "BIG TESTA" / "MTG_V8_CS_0830.prproj"
 EVAN = REFERENCES / "EVAN_V7"
 EDIT = "evan multicam edit test"
 
@@ -26,6 +28,22 @@ def _timing(clip):
 
 
 class NativeReferenceTests(unittest.TestCase):
+    @unittest.skipUnless(MTG.is_file(), "Private native MTG Premiere project unavailable")
+    def test_mtg_resolve_plan_keeps_sequence_outputs_distinct_from_recordings(self):
+        project = read_premiere_project(MTG).project
+        plan = plan_resolve(project)
+        self.assertEqual((len(project.bins), len(project.assets), len(project.sync_groups)), (88, 1072, 2629))
+        self.assertEqual(len({proxy.id for asset in project.assets for proxy in asset.proxies}), 149)
+        self.assertEqual((len(plan.sequence_order), len(plan.timelines), len(project.multicam_sources)), (199, 41, 158))
+        tracks = [track for sequence in project.sequences for track in sequence.tracks]
+        self.assertEqual(sum(len(track.clips) for track in tracks), 24173)
+        self.assertEqual(sum(len(track.transitions) for track in tracks), 993)
+        audio = [clip for track in tracks if track.kind == "audio" for clip in track.clips]
+        self.assertEqual(sum(bool(clip.selected_audio_channels) for clip in audio), 11993)
+        self.assertEqual(sum(bool(clip.sequence_output_channels) for clip in audio), 6471)
+        self.assertFalse(any(clip.selected_audio_channels and clip.sequence_output_channels for clip in audio))
+        self.assertTrue(all(item.sequence_ids[-1] == item.editorial_id for item in plan.timelines))
+
     @unittest.skipUnless(BOOMERS.is_file(), "Private Boomers DRP unavailable")
     def test_boomers_desktop_package_against_drp(self):
         window = PremiereSolveWindow.__new__(PremiereSolveWindow)

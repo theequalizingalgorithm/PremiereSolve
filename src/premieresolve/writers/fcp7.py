@@ -390,7 +390,10 @@ def _clip_supported(
             f"Effects or transform state on clip {clip.id!r} are not mapped",
             location,
         )
-    if clip.audio_routing is not None or clip.selected_audio_channels:
+    if clip.audio_gain_db:
+        _add_issue(report, IssueSeverity.LOSS, "clip-gain-not-exported",
+                   f"Clip gain on {clip.id!r} is not mapped", location)
+    if clip.audio_routing is not None or clip.selected_audio_channels or clip.sequence_output_channels:
         _add_issue(
             report,
             IssueSeverity.LOSS,

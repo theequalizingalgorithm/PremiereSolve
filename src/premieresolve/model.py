@@ -118,6 +118,14 @@ class AudioSourceReference:
 
 
 @dataclass(frozen=True, slots=True)
+class MediaProxy:
+    id: str
+    path: str | None
+    original_secondary_index: int | None = None
+    proxy_stream_index: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class MediaAsset:
     id: str
     name: str
@@ -138,6 +146,7 @@ class MediaAsset:
     audio_channel_count: int | None = None
     # Full length of the recording in audio samples (Resolve BtAudioInfo track Duration).
     audio_frame_count: int | None = None
+    proxies: tuple[MediaProxy, ...] = ()
 
     def __post_init__(self) -> None:
         if (self.width is None) != (self.height is None):
@@ -209,6 +218,7 @@ class Transition:
     record_end: Time
     native_identifier: str | None = None
     parameters: tuple[EffectParameter, ...] = ()
+    alignment: Time | None = None
 
     def __post_init__(self) -> None:
         if self.record_end.seconds <= self.record_start.seconds:
@@ -244,12 +254,19 @@ class Clip:
     title_text: str | None = None
     title_center: tuple[float, float] = (0.5, 0.5)
     title_size: float | None = None
+    sequence_output_channels: tuple[int, ...] = ()
+    instance_name: str | None = None
 
     def __post_init__(self) -> None:
         if self.record_end.seconds <= self.record_start.seconds:
             raise ValueError("Clip record end must be after record start")
         if any(channel < 0 for channel in self.selected_audio_channels):
             raise ValueError("Audio channel indexes must be zero-based nonnegative integers")
+        if self.sequence_output_channels and (
+            not (self.nested_sequence_id or self.multicam_source_id)
+            or any(channel < 0 for channel in self.sequence_output_channels)
+        ):
+            raise ValueError("Sequence outputs require a nested or multicam source and nonnegative indexes")
         if self.nested_sequence_id is not None and self.media_id is not None:
             raise ValueError("A nested-sequence clip cannot also reference a media asset")
         if self.multicam_source_id is not None and self.media_id is not None:
