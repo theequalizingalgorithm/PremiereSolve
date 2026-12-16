@@ -11,6 +11,27 @@ from premieresolve.writers.premiere import write_premiere_project
 
 
 class PremiereWriterTests(unittest.TestCase):
+    def test_audio_gain_and_source_relative_fades(self):
+        clip = Clip("cut", "music", Time(4), Time(7), Time(10), Time(13), audio_gain_db=-20,
+                    fade_in=Time(Fraction(1, 2)), fade_out=Time(1))
+        asset = MediaAsset("music", "music.wav", "/media/music.wav", audio_sample_rate=44100, audio_channel_count=2)
+        track = Track("music-track", "audio", 0, clips=(clip,))
+        project = Project("project", "Mix", assets=(asset,), sequences=(
+            Sequence("edit", "Cut", Fraction(24), 1920, 1080, tracks=(track,)),))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mix.prproj"
+            report = write_premiere_project(project, path, allow_lossy=True)
+            self.assertTrue(report.succeeded, report.issues)
+            with gzip.open(path) as stream:
+                root = ET.parse(stream).getroot()
+        cut = next(item for item in root.findall("AudioClip") if item.find("Clip/InPoint") is not None)
+        self.assertAlmostEqual(float(cut.findtext("Gain")), 0.1)
+        self.assertEqual(root.findtext("AudioFilterComponent/FilterMatchName"), "Internal Volume Stereo")
+        self.assertEqual(root.findtext("AudioFilterComponent/AudioComponent/FrameRate"), "5760000")
+        keys = root.findtext("AudioComponentParam[Name='Level']/Keyframes").rstrip(";").split(";")
+        self.assertEqual([int(key.split(",")[0]) / 254016000000 for key in keys], [10, 10.5, 12, 13])
+        self.assertEqual([float(key.split(",")[1]) for key in keys], [0, 0.177827939391, 0.177827939391, 0])
+
     def test_adjustment_layer_uses_synthetic_media_and_preserves_disabled_state(self):
         layer = Clip("layer", None, Time(2), Time(5), kind=ClipKind.ADJUSTMENT, enabled=False)
         project = Project("project", "Edit", sequences=(Sequence(

@@ -605,7 +605,7 @@ def _read_clip_effects(
         native_identifier = component.findtext("MatchName")
         is_motion = (
             display_name.casefold() == "motion"
-            or native_identifier == "AE.ADBE Motion"
+            or native_identifier in ("AE.ADBE Motion", "AE.ADBE Geometry2")
         )
         parameters: list[EffectParameter] = []
         for parameter_reference in component.findall("Component/Params/Param"):

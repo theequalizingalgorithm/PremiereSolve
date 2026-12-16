@@ -26,6 +26,14 @@ MUTED = "#b0c1db"
 CYAN = "#8eeaff"
 PINK = "#ff9db9"
 FONT = "Helvetica Neue" if sys.platform == "darwin" else "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
+_SPECTRUM = ((67, 157, 255), (255, 85, 108), (255, 217, 72), (58, 235, 160))
+
+
+def _progress_color(phase: float) -> str:
+    index, blend = divmod((phase % 1) * len(_SPECTRUM), 1)
+    start, end = _SPECTRUM[int(index)], _SPECTRUM[(int(index) + 1) % len(_SPECTRUM)]
+    blend = (1 - math.cos(math.pi * blend)) / 2
+    return "#" + bytes(round(left + (right - left) * blend) for left, right in zip(start, end)).hex()
 
 
 def main() -> int:
@@ -267,16 +275,19 @@ class PremiereSolveWindow:
     def _progress(self):
         self.canvas.delete("progress")
         if self.busy:
-            span = max(100, self.canvas.winfo_width() - 112)
+            span = max(100, self.canvas.winfo_width() - 164)
             self._fill += (self._stage - self._fill) * 0.12
-            edge = 56 + span * self._fill
-            for end, color, thickness in ((56 + span, "#314766", 9), (edge, "#42bcd6", 7)):
-                self.canvas.create_line(56, 432, end, 432, width=thickness, capstyle="round",
-                                        fill=color, tags="progress")
-            pulse = (1 - math.cos(time.monotonic() * 3)) / 2
-            left = edge + (56 + span - edge) * pulse * 0.82
-            self.canvas.create_line(left, 432, left + (56 + span - edge) * 0.18, 432,
-                                    width=5, capstyle="round", fill=CYAN, tags="progress")
+            length = span * self._fill
+            self.canvas.create_line(56, 432, 56 + span, 432, width=10, capstyle="round",
+                                    fill="#314766", tags="progress")
+            phase = time.monotonic() * 0.22
+            segments = min(150, max(1, math.ceil(length / 3)))
+            for index in range(segments):
+                left = 56 + length * index / segments
+                self.canvas.create_line(left, 432, left + length / segments, 432, width=8,
+                                        capstyle="round", fill=_progress_color(index / segments - phase),
+                                        tags="progress")
+            self._text(72 + span, 432, f"{self._fill:.0%}", 13, bold=True, tags="progress")
             self._progress_timer = self.root.after(24, self._progress)
 
     def _on_drop(self, event: object) -> None:
@@ -522,7 +533,7 @@ class PremiereSolveWindow:
     def _export_worker(self, source: Path, destination: Path, media_folder: str | tuple[str, ...],
                        progress=None, lut_overrides=None) -> None:
         try:
-            from premieresolve.converters.relink import media_availability, relink_missing_media
+            from premieresolve.converters.relink import media_availability, reconcile_video_sizes, relink_missing_media
             from premieresolve.converters.luts import link_luts
             from premieresolve.converters.sequence_selection import select_editorial_sequence
             from premieresolve.writers.fcp7 import write_fcp7_xml
@@ -544,6 +555,11 @@ class PremiereSolveWindow:
                     progress(0.22, "Searching media folders…")
                 project, relink_warnings = relink_missing_media(project, *available)
                 warnings += relink_warnings
+            if project.native_format in {"drp", "drt"}:
+                if progress:
+                    progress(0.30, "Checking local footage dimensions…")
+                project, sizing_warnings = reconcile_video_sizes(project)
+                warnings += sizing_warnings
             project, lut_report = link_luts(project, source, available, lut_overrides or {})
             if progress:
                 progress(0.38, "Writing project…")
@@ -644,7 +660,7 @@ class PremiereSolveWindow:
         ok = project_report.get("succeeded") and all(
             entry["report"].get("succeeded") for entry in summary["timelines"]
         )
-        self.status.set(("Exported to " if ok else "Export finished with errors in ") + str(self.export_folder.name))
+        self.status.set(("100% · Exported to " if ok else "Export finished with errors in ") + str(self.export_folder.name))
         self._write_output(_summary_lines(summary))
 
     def _write_output(self, lines: list[tuple[str, str]]) -> None:

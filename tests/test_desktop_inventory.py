@@ -12,7 +12,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 from premieresolve import __version__
-from premieresolve.desktop import PremiereSolveWindow, _safe_name, _summary_lines
+from premieresolve.desktop import PremiereSolveWindow, _progress_color, _safe_name, _summary_lines
 from premieresolve.formats import ProjectFormat
 from premieresolve.model import (
     Clip, ClipKind, MediaAsset, MulticamSource, Project, Sequence, Time, Track,
@@ -54,7 +54,8 @@ class DesktopExportTests(unittest.TestCase):
             window._export_worker(Path("/shared/source.drp"), destination, "",
                                   lambda fraction, label: stages.append((fraction, label)))
             self.assertEqual(stages, sorted(stages))
-            self.assertEqual(len(stages), 4)
+            self.assertEqual(len(stages), 5)
+            self.assertEqual(stages[0], (0.30, "Checking local footage dimensions…"))
             kind, summary = window.result_queue.get_nowait()
             package = destination / "source"
             self.assertEqual(kind, "export")
@@ -164,6 +165,11 @@ class DesktopSummaryTests(unittest.TestCase):
 
 
 class DesktopWindowTests(unittest.TestCase):
+    def test_progress_gradient_cycles_smoothly(self):
+        self.assertEqual([_progress_color(step / 4) for step in range(5)],
+                         ["#439dff", "#ff556c", "#ffd948", "#3aeba0", "#439dff"])
+        self.assertEqual(_progress_color(-0.125), _progress_color(0.875))
+
     def test_lut_window_assignments_and_project_reset(self):
         try:
             root = tk.Tk()
@@ -219,6 +225,8 @@ class DesktopWindowTests(unittest.TestCase):
         window._set_input(Path("ignored.drp"))
         self.assertFalse(window.input_path.get())
         self.assertTrue(window.canvas.find_withtag("progress"))
+        self.assertTrue(any(window.canvas.itemcget(item, "text").endswith("%")
+                            for item in window.canvas.find_withtag("progress") if window.canvas.type(item) == "text"))
         window._set_busy(False)
         self.assertFalse(window.canvas.find_withtag("progress"))
         self.assertTrue(window.export_button.instate(["disabled"]))

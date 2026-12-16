@@ -91,6 +91,19 @@ for measured differences from the V7/V8 projects and a Premiere acceptance check
   offsets are decoded and used for routed edits. Reusable source sync relationships
   and exact mix behavior are not reproduced.
 
+## Framing and sound
+
+For Resolve exports, add the local media folders before exporting. The app checks
+accessible MOV, MP4 and M4V display dimensions before fitting the source to the
+timeline and applying editor zoom. Ambiguous or rotated tracks retain Resolve's
+dimensions. Relinking later in Premiere cannot update the exported scale.
+
+Adjustment clip position and zoom use Premiere's Transform effect. Supported
+audio levels use clip gain; fades use editable Volume keyframes on mono and
+stereo clips. Custom curves are approximated. A supported two-point audio
+retime preserves its source start, not its playback speed. Check the report
+for omissions; track processing and arbitrary plug-ins are not translated.
+
 ## Link LUTs and finished grades
 
 Open a Resolve project and choose **Link LUTs**. The desktop app reads the active

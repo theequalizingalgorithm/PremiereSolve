@@ -50,6 +50,7 @@ _CLASSES = {
     "AudioFader": ("1a38c583-ed5c-11d5-abc4-c1cbf61ec590", "3", False),
     "AudioMeter": ("72ea4700-f615-11d5-abc4-c186585e63e0", "2", False),
     "AudioComponentParam": ("a714635e-a628-4b27-9d59-77eba47dbc1a", "10", False),
+    "AudioFilterComponent": ("d77a90a0-6c9e-44bf-9b20-de8c21168fe1", "4", False),
     "VideoSequenceSource": ("4752dfa9-7a7e-4a3b-a25b-cafde1a8d036", "3", False),
     "AudioSequenceSource": ("e8d4cc83-38cb-491f-9d94-e5f7e3b205ee", "7", False),
     "Media": ("7a5c103e-f3ac-4391-b6b4-7cc3d2f9a7ff", "30", True),
@@ -101,6 +102,8 @@ class _Builder:
         self.next_id = 1
         self.next_node_id = 1_000_001
         self.audio_channels: dict[ET.Element, tuple[int, ...]] = {}
+        self.audio_rates = {}
+        self.gain_count = self.fade_count = self.skipped_fades = 0
         self.quantized = 0
         self.frame_size = (1920, 1080)
         self.video_sizes = {}
@@ -308,7 +311,8 @@ class _Builder:
             if channels:
                 self.channel_selection(clip_source, source, channels)
                 _node(clip_source, "AudioChannelLayout", _audio_layout(len(channels)))
-            _node(clip_source, "Gain", "1")
+            _node(clip_source, "Gain", format(10 ** (clip.audio_gain_db / 20), ".15g"))
+            self.gain_count += int(bool(clip.audio_gain_db))
         if selected_track_index is not None:
             core = clip_source.find("Clip")
             assert core is not None
@@ -325,6 +329,12 @@ class _Builder:
         owner = _versioned(item_core, "ComponentOwner")
         size = self.video_sizes.get(source, self.frame_size)
         chain = self.video_chain(clip, size, source_start) if kind == "Video" else self.chain(kind)
+        if kind == "Audio" and (clip.fade_in or clip.fade_out):
+            if len(channels) in (1, 2):
+                self.audio_fades(chain, clip, len(channels), self.audio_rates.get(source, 48000),
+                                 source_start, source_end)
+            else:
+                self.skipped_fades += 1
         if kind == "Video":
             if clip.grade_version:
                 self.grade_count += 1
@@ -333,7 +343,8 @@ class _Builder:
                 effects = core.find("Components")
                 if effects is None:
                     effects = _versioned(core, "Components")
-                for effect_id, path in enumerate(clip.lut_paths, 3):
+                first_id = 4 if clip.kind is ClipKind.ADJUSTMENT and len(effects) else 3
+                for effect_id, path in enumerate(clip.lut_paths, first_id):
                     add_lumetri(self, effects, path, effect_id)
                     self.lut_count += 1
             else:
@@ -354,6 +365,50 @@ class _Builder:
             _node(item, "ID", str(uuid.uuid4()))
         self.ref(parent, "TrackItem", item, Index=str(index))
 
+    def audio_fades(self, chain, clip, channels, rate, start, end):
+        incoming = self.ticks(clip.fade_in) if clip.fade_in else 0
+        outgoing = self.ticks(clip.fade_out) if clip.fade_out else 0
+        if incoming + outgoing > end - start or not (incoming or outgoing):
+            self.skipped_fades += 1
+            return
+        unity = "0.177827939391"
+        points = {start: "0" if incoming else unity, end: "0" if outgoing else unity}
+        points[start + incoming] = points[end - outgoing] = unity
+        volume = self.object("AudioFilterComponent")
+        self.ref(chain.find("ComponentChain/Components"), "Component", volume, Index="0")
+        audio = _versioned(volume, "AudioComponent", 3)
+        component = _versioned(audio, "Component", 7)
+        params = _versioned(component, "Params")
+        mute = self.object("AudioComponentParam")
+        mute.set("ClassID", "32657501-3aa4-445f-a49b-d09ecb9fa1ae")
+        _node(mute, "IsTimeVarying", "false")
+        _node(mute, "RangeLocked", "false")
+        _node(mute, "Name", "Mute")
+        level = self.object("AudioComponentParam")
+        _node(level, "IsTimeVarying", "true")
+        _node(level, "StartKeyframe", f"-91445760000000000,{points[start]},0,0,0,0,0,0")
+        _node(level, "CurrentValue", points[start])
+        _node(level, "Keyframes", "".join(f"{tick},{value},0,0,0,0,0,0;" for tick, value in sorted(points.items())))
+        _node(level, "UnitsString", "dB")
+        _node(level, "Name", "Level")
+        self.ref(params, "Param", mute, Index="0")
+        self.ref(params, "Param", level, Index="1")
+        _node(component, "ID", 1)
+        _node(component, "Intrinsic", "true")
+        _node(audio, "AudioChannelLayout", _audio_layout(channels))
+        _node(audio, "AudioComponentType", 0)
+        _node(audio, "ChannelType", channels - 1)
+        _node(audio, "FrameRate", self.ticks(Time(Fraction(1, rate))))
+        label, layout = ("Mono", [0]) if channels == 1 else ("Stereo", [100, 101])
+        _node(volume, "FilterPreset", 0)
+        _node(volume, "ChannelConfigData", json.dumps({
+            direction.lower(): [{"layout": layout, "name": f"{label} {direction}", "type": 0}]
+            for direction in ("In", "Out")
+        }, separators=(",", ":")))
+        _node(volume, "FilterMatchName", f"Internal Volume {label}")
+        _node(volume, "FilterIndex", -1)
+        self.fade_count += 1
+
     def video_chain(self, clip: Clip, size: tuple[int, int], source_start: int) -> ET.Element:
         chain = self.object("VideoComponentChain")
         transform = clip.transform
@@ -361,10 +416,11 @@ class _Builder:
                       ("Resolve Zoom X", "Resolve Zoom Y") and len(transform.position) == 2)
         fit = min(self.frame_size[0] / size[0], self.frame_size[1] / size[1]) * 100
         default = not mapped and fit == 100
-        if default:
+        adjustment = clip.kind is ClipKind.ADJUSTMENT
+        if default or adjustment:
             _node(chain, "DefaultMotion", "true")
         _node(chain, "DefaultOpacity", "true")
-        if default:
+        if default or adjustment:
             _node(chain, "DefaultMotionComponentID", 1)
         _node(chain, "DefaultOpacityComponentID", 2)
         core = _versioned(chain, "ComponentChain", 3)
@@ -393,6 +449,9 @@ class _Builder:
                 animated[1] = [(source_start + self.ticks(Time(moment)),
                                 f"{0.5 + _axis_value(horizontal, moment)}:{0.5 - _axis_value(vertical, moment)}")
                                for moment in positions]
+        if adjustment:
+            self.adjustment_transform(motion, component, params, position, scale, width, uniform, animated)
+            return chain
         for index, (name, value) in enumerate((
             ("Position", position), ("Scale", scale), ("Scale Width", width), (" ", str(uniform).lower()),
             ("Rotation", 0), ("Anchor Point", anchor), ("Anti-flicker Filter", 0),
@@ -428,6 +487,48 @@ class _Builder:
         _node(motion, "VideoFilterType", 2)
         _node(motion, "MatchName", "AE.ADBE Motion")
         return chain
+
+    def adjustment_transform(self, motion, component, params, position, scale, width, uniform, animated):
+        controls = (
+            (1, "Anchor Point", "0.5:0.5", None), (2, "Position", position, 1),
+            (11, None, str(uniform).lower(), None), (3, "Scale Height", scale, 2),
+            (4, "Scale Width", width, 3), (5, "Skew", 0, None), (6, "Skew Axis", 0, None),
+            (7, "Rotation", 0, None), (8, "Opacity", 100, None), (9, None, "true", None),
+            (10, "Shutter Angle", 0, None), (12, "Sampling", 0, None),
+        )
+        bounds = {3: (-30000, 30000), 4: (-30000, 30000), 5: (-70, 70), 6: (-32768, 32767),
+                  7: (-32768, 32767), 8: (0, 100), 10: (0, 360), 12: (0, 1)}
+        for index, (identifier, name, value, axis) in enumerate(controls):
+            point = identifier in (1, 2)
+            param = self.object("PointComponentParam" if point else "VideoComponentParam")
+            self.ref(params, "Param", param, Index=str(index))
+            if not name:
+                param.set("ClassID", "cc12343e-f113-4d3b-ae05-b287db77d461")
+            if identifier == 12:
+                param.set("ClassID", "6e02e8bb-2569-46b2-8ab1-4ab11c43e9c8")
+                _node(param, "DiscontinuousInterpolate", "true")
+            _node(param, "ParameterID", identifier)
+            if identifier in (3, 4):
+                _node(param, "UpperUIBound", 200)
+                _node(param, "LowerUIBound", -200)
+            if identifier in (6, 7):
+                _node(param, "ParameterControlType", 3)
+            if axis in animated:
+                _node(param, "IsTimeVarying", "true")
+            if name:
+                _node(param, "Name", name)
+            suffix = ",0,0,0,0,0,0" + (",5,4,0,0,0,0" if point else "")
+            _node(param, "StartKeyframe", f"-91445760000000000,{value}{suffix}")
+            if axis in animated:
+                _node(param, "Keyframes", "".join(f"{tick},{number}{suffix};" for tick, number in animated[axis]))
+            if identifier in bounds:
+                lower, upper = bounds[identifier]
+                _node(param, "UpperBound", upper)
+                _node(param, "LowerBound", lower)
+        _node(component, "ID", 3)
+        _node(component, "DisplayName", "Transform")
+        _node(motion, "VideoFilterType", 2)
+        _node(motion, "MatchName", "AE.ADBE Geometry2")
 
 
 def _axis_value(axis, moment: Fraction) -> float:
@@ -641,6 +742,11 @@ def _expand_multicam_audio(project: Project, report: ConversionReport) -> Projec
             covered += right - left
             pieces.append(replace(
                 route, id=f"{cut.id}:{route.id}", enabled=cut.enabled and route.enabled,
+                audio_gain_db=route.audio_gain_db + cut.audio_gain_db,
+                fade_in=(cut.fade_in if left == start else None) or (
+                    route.fade_in if left == route.record_start.seconds else None),
+                fade_out=(cut.fade_out if right == end else None) or (
+                    route.fade_out if right == route.record_end.seconds else None),
                 record_start=Time(cut.record_start.seconds + left - start),
                 record_end=Time(cut.record_start.seconds + right - start),
                 source_in=Time(offset), source_out=Time(offset + right - left),
@@ -845,6 +951,8 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             asset.audio_channel_count, asset.video_frame_rate, audio_duration,
         )
         masters[("media", asset.id)] = (master, sources, asset.name)
+        if "Audio" in sources and asset.audio_sample_rate:
+            builder.audio_rates[sources["Audio"]] = asset.audio_sample_rate
         if "Video" in sources and asset.width and asset.height:
             builder.video_sizes[sources["Video"]] = (asset.width, asset.height)
         for container in destinations.get(("asset", asset.id), [items]):
@@ -855,10 +963,13 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                     if track.kind.casefold() == "video" for clip in track.clips)
         if count:
             masters[("adjustment", sequence.id)] = _adjustment_master(builder, sequence, items)
+            mapped = sum(clip.kind is ClipKind.ADJUSTMENT and clip.transform is not None
+                         for track in sequence.tracks if track.kind == "video" for clip in track.clips)
             report.issues.append(ConversionIssue(
-                IssueSeverity.LOSS, "adjustment-effects-not-mapped",
-                f"{sequence.name!r}: wrote {count} adjustment layers. Check motion against Resolve; "
-                "grades and other effects are not transferred.", sequence.id,
+                IssueSeverity.LOSS if mapped < count else IssueSeverity.WARNING,
+                "adjustment-effects-not-mapped" if mapped < count else "adjustment-transform",
+                f"{sequence.name!r}: wrote {count} adjustment layers, {mapped} with Transform. "
+                "Verify position and zoom; other Resolve effects may differ.", sequence.id,
             ))
     _node(project_object, "NextID", builder.next_node_id)
     if unlocated_media:
@@ -1078,6 +1189,12 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         report.issues.append(ConversionIssue(
             IssueSeverity.WARNING, "lumetri-luts", f"Wrote {builder.lut_count} Lumetri input LUT effect(s). "
             "Keep cube files in place and verify the result in Premiere.",
+        ))
+    if builder.gain_count or builder.fade_count or builder.skipped_fades:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS if builder.skipped_fades else IssueSeverity.WARNING, "audio-levels",
+            f"Mapped gain on {builder.gain_count} clips and linear volume fades on {builder.fade_count}. "
+            f"Skipped fades on {builder.skipped_fades} clips. Check the mix in Premiere.",
         ))
     if builder.motion_count:
         report.issues.append(ConversionIssue(

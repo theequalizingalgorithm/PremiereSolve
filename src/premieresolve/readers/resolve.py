@@ -370,6 +370,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         clip = replace(clip, enabled=False)
                     routes = None
                     if item.tag == "Sm2TiAudioClip":
+                        clip = _with_audio_levels(clip, item, rate, warnings)
                         routes = _read_audio_routes(
                             item, clip, rate, assets, linked_audio_groups, warnings, name,
                         )
@@ -667,21 +668,71 @@ def _motion_values(data: bytes, origin: Fraction, rate: Fraction) -> EffectParam
     return EffectParameter("", values[0][1], keys)
 
 
+def _effect_blocks(text: str):
+    data = bytes.fromhex(text)
+    if len(data) < 9 or struct.unpack_from(">II", data) != (2, len(data) - 8) or data[8] not in (128, 129):
+        raise ValueError("unknown effect envelope")
+    payload = _decompress(data[9:]) if data[8] == 129 else data[9:]
+    for number, wire, block in _fields(payload):
+        if (number, wire) != (1, 2):
+            raise ValueError("unknown effect block")
+        yield _fields(block)
+
+
+def _with_audio_levels(clip: Clip, item: ET.Element, rate: Fraction, warnings: list[str]) -> Clip:
+    text = item.findtext("EffectFiltersBA")
+    if not text:
+        return clip
+    values = {}
+    try:
+        for fields in _effect_blocks(text):
+            if (1, 0, 124) not in fields:
+                warnings.append(SourceOmission("Unsupported Resolve audio filters were not transferred."))
+                continue
+            for field, kind, raw in fields:
+                if (field, kind) != (9, 2) or not raw:
+                    continue
+                parts = _fields(raw)
+                if not parts or parts[0][:2] != (1, 0):
+                    raise ValueError("invalid audio parameter")
+                identifier = parts[0][2]
+                if identifier in (99, 100):
+                    warnings.append(SourceOmission("Custom audio fade curves approximated with linear levels."))
+                    continue
+                if identifier not in (95, 97, 98) or len(parts) != 2 or parts[1][:2] != (3, 2):
+                    warnings.append(SourceOmission("Unsupported Resolve audio automation was not transferred."))
+                    continue
+                encoded = parts[1][2]
+                if len(encoded) != 11 or encoded[:3] != b"\x0a\x09\x11":
+                    raise ValueError("invalid audio level")
+                value = struct.unpack_from("<d", encoded, 3)[0]
+                if not math.isfinite(value) or identifier in values:
+                    raise ValueError("invalid or duplicate audio parameter")
+                values[identifier] = value
+        gain = values.get(95, 0.0)
+        if not -150 <= gain <= 60:
+            raise ValueError("invalid clip gain")
+        duration = clip.record_end.in_rate(rate) - clip.record_start.in_rate(rate)
+        incoming, outgoing = (Fraction(values.get(key, 0)) for key in (97, 98))
+        if min(incoming, outgoing) < 0 or incoming + outgoing > duration:
+            warnings.append(SourceOmission(f"{clip.id}: invalid or overlapping fades not transferred."))
+            return replace(clip, audio_gain_db=gain)
+        return replace(clip, audio_gain_db=gain,
+                       fade_in=Time.at_rate(incoming, rate) if incoming else None,
+                       fade_out=Time.at_rate(outgoing, rate) if outgoing else None)
+    except (ValueError, struct.error) as exc:
+        warnings.append(SourceOmission(f"{clip.id}: could not map Resolve audio levels: {exc}."))
+        return clip
+
+
 def _with_motion(clip: Clip, item: ET.Element, rate: Fraction, warnings: list[str]) -> Clip:
     text = item.findtext("EffectFiltersBA")
     if not text:
         return clip
     try:
-        data = bytes.fromhex(text)
-        if len(data) < 9 or struct.unpack_from(">II", data) != (2, len(data) - 8) or data[8] not in (128, 129):
-            raise ValueError("unknown effect envelope")
-        payload = _decompress(data[9:]) if data[8] == 129 else data[9:]
         origin = _parse_frame_position(item.findtext("In") or "0")
         params = {}
-        for number, wire, block in _fields(payload):
-            if (number, wire) != (1, 2):
-                raise ValueError("unknown effect block")
-            fields = _fields(block)
+        for fields in _effect_blocks(text):
             if (1, 0, 4) not in fields:
                 warnings.append(SourceOmission(f"{clip.id}: non-motion filter not transferred."))
                 continue
@@ -966,6 +1017,12 @@ def _read_clip(
             start_time=existing.start_time or asset.start_time,
         )
     source_range = _identity_source_range(item, rate, duration)
+    if source_range is None and item.tag == "Sm2TiAudioClip":
+        source_range = _linear_audio_trim(item, rate, duration)
+        if source_range:
+            warnings.append(SourceOmission(
+                f"{clip_id}: mapped retimed audio source start; playback remains at normal speed."
+            ))
     if source_range is None and trim_value and trim_value.strip() not in {"", "0"}:
         warnings.append(
             f"Timeline {sequence_name!r}, clip {item.findtext('Name') or clip_id!r}: "
@@ -1088,6 +1145,29 @@ def _parse_frame_position(value: str | None) -> Fraction:
         return Fraction(whole) + Fraction.from_float(fractional)
     except (ValueError, struct.error) as exc:
         raise ValueError("invalid fractional frame position") from exc
+
+
+def _linear_audio_trim(item: ET.Element, rate: Fraction, duration: Fraction) -> tuple[Time, Time] | None:
+    try:
+        mapping = read_keyed_dictionary(bytes.fromhex(item.findtext("MediaTimemapBA") or ""))
+        keys = mapping.get("KeyframesBA")
+        if (mapping.get("DbType") != "Sm2TimeMap" or not isinstance(keys, bytes)
+                or len(keys) != 23 or not keys.startswith(b"\x80\x0a\x00\x0a\x12\x09") or keys[14] != 17):
+            return None
+        extent, source = struct.unpack_from("<dxd", keys, 6)
+        limit = mapping.get("LastValidYOffset")
+        if (not 0 < extent < math.inf or not 0 < source < math.inf
+                or extent != mapping.get("XMax") or not isinstance(limit, (int, float))
+                or not 0 <= limit - source < 1 / rate):
+            return None
+        start = _parse_frame_position(item.findtext("In") or "0") / rate
+        length = duration / rate
+        offset = start * Fraction(source) / Fraction(extent)
+        if start < 0 or start + length > extent or offset + length > source:
+            return None
+        return Time(offset), Time(offset + length)
+    except (ValueError, struct.error, OverflowError):
+        return None
 
 
 def _identity_source_range(

@@ -47,6 +47,12 @@ class NativeReferenceTests(unittest.TestCase):
             layers = [clip for track in edit.tracks for clip in track.clips if clip.kind == ClipKind.ADJUSTMENT]
             self.assertEqual(sum(bool(clip.transform) for clip in layers), 76)
             self.assertEqual(sum(bool(clip.transform.scale[0].keyframes) for clip in layers), 63)
+            audio = [clip for track in edit.tracks if track.kind == "audio" for clip in track.clips]
+            self.assertEqual(sum(bool(clip.audio_gain_db) for clip in audio), 63)
+            self.assertEqual(sum(bool(clip.fade_in or clip.fade_out) for clip in audio), 148)
+            self.assertTrue(all(clip.source_in is not None for clip in audio))
+            chime = next(clip for clip in audio if clip.record_start.frames == 14384 and clip.source_in.seconds > 2)
+            self.assertAlmostEqual(float(chime.source_in.seconds), 2.627625, places=5)
             self.assertIn((3840, 2160), {(asset.width, asset.height) for asset in source.assets})
             self.assertEqual(sum(not clip.enabled for track in edit.tracks if track.kind == "video"
                                  for clip in track.clips), 1066)
@@ -58,6 +64,11 @@ class NativeReferenceTests(unittest.TestCase):
                                      (selected, summary["timelines"][0]["report"])):
                 self.assertTrue(report["succeeded"])
                 self.assertTrue(report["has_losses"])
+                levels = next(issue["message"] for issue in report["issues"] if issue["code"] == "audio-levels")
+                gain_count = sum(bool(clip.audio_gain_db) for sequence in expected.sequences
+                                 for track in sequence.tracks if track.kind == "audio" for clip in track.clips)
+                self.assertIn(f"gain on {gain_count} clips and linear volume fades on 148", levels)
+                self.assertIn("Skipped fades on 0", levels)
                 self.assertIn("clip-kind-not-exported", {issue["code"] for issue in report["issues"]})
                 self.assertIn("compound-content-not-written", {issue["code"] for issue in report["issues"]})
                 actual = read_premiere_project(report["output_path"]).project
@@ -98,6 +109,7 @@ class NativeReferenceTests(unittest.TestCase):
                     if cut.transform:
                         self.assertIsNotNone(item.transform)
                     if cut.kind == ClipKind.ADJUSTMENT and cut.transform:
+                        self.assertEqual(item.effects[0].native_identifier, "AE.ADBE Geometry2")
                         zoom = cut.transform.scale[1]
                         scale = item.transform.scale[0]
                         self.assertAlmostEqual(scale.value, zoom.value * 100)

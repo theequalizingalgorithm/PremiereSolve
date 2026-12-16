@@ -100,6 +100,17 @@ source duration was found. Declared durations are not independent media probes.
 
 ## Boomers desktop regression — primary acceptance case
 
+The editor confirmed good framing in both EVAN and GEORGE with 0.3.3. Boomers
+had occasional cropping, ineffective adjustment layers and an audible sync
+discrepancy. The returned export matches all 9,014 audio record ranges and
+9,013 source trims. The other trim, a retimed chime near 09:59.933, was zero
+instead of approximately 2.628 seconds. Its source start is now mapped, not its
+speed. This does not establish a global offset; do not shift dialogue by default.
+The writer now uses Transform rather than intrinsic Motion for the 76 adjustment
+clips. Check the composite in Premiere, plus 63 main-timeline gains (65 across
+the project) and 148 clips with volume fades. Native playback and visual
+comparison remain necessary.
+
 The editor confirmed Premiere playback and general editability, and GEORGE
 multicam switching. The tested export still lacked editable Motion controls,
 displayed zoomed footage, showed no timeline markers, and contained adjustment
@@ -119,7 +130,7 @@ contained 64 media items and no muted edits. The DRP stores stacked camera edits
 not explicit multicam sources. Interpret item flag `0x02` as disabled (1,066 video
 and 7,827 audio items); compare playback against Resolve before accepting this mapping.
 The updated writer retains 78 media identities, including 13 video paths recovered
-from the pool, and writes 76 adjustment layers without grades or effects.
+from the pool, and writes 76 adjustment layers.
 Compound Clip 1 contains two audio edits. Compound Clip 2 contains only a Solid Color
 generator and still exports empty; relinking footage cannot restore it.
 

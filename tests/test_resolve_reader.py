@@ -9,8 +9,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from premieresolve.converters.relink import relink_missing_media
-from premieresolve.model import ClipKind
-from premieresolve.readers.resolve import read_resolve_project
+from premieresolve.model import Clip, ClipKind, Time
+from premieresolve.readers.resolve import _linear_audio_trim, _with_audio_levels, read_resolve_project
 from premieresolve.readers.resolve_markers import read_timeline_markers
 from premieresolve.validation import validate_project
 from premieresolve.writers.fcp7 import write_fcp7_xml
@@ -97,6 +97,37 @@ def _marker_fixture() -> tuple[str, bytes]:
 
 
 class ResolveReaderTests(unittest.TestCase):
+    def test_audio_level_filter_and_invalid_values(self):
+        def parameter(identifier, value):
+            encoded = b"\x0a\x09\x11" + struct.pack("<d", value)
+            return _bytes_field(9, bytes((8, identifier)) + _bytes_field(3, encoded))
+
+        clip = Clip("audio", "recording", Time(0), Time(2))
+        for gain in (-15.0, float("nan")):
+            block = b"\x08\x7c\x38\x00" + parameter(95, gain) + parameter(97, 3) + parameter(98, 4.5)
+            data = b"\x80" + _bytes_field(1, block)
+            item = ET.Element("Sm2TiAudioClip")
+            ET.SubElement(item, "EffectFiltersBA").text = (struct.pack(">II", 2, len(data)) + data).hex()
+            warnings = []
+            result = _with_audio_levels(clip, item, Fraction(24), warnings)
+            if warnings:
+                self.assertNotEqual(gain, -15)
+                self.assertEqual(result, clip)
+            else:
+                self.assertEqual(result.audio_gain_db, -15)
+                self.assertEqual(result.fade_in.seconds, Fraction(1, 8))
+                self.assertEqual(result.fade_out.seconds, Fraction(3, 16))
+
+    def test_two_point_audio_time_map_preserves_trim_not_speed(self):
+        item = ET.fromstring("<Sm2TiAudioClip><In>48</In><MediaTimemapBA/></Sm2TiAudioClip>")
+        keys = b"\x80\x0a\x00\x0a\x12\x09" + struct.pack("<dBd", 8, 17, 10)
+        for extra in (b"", b"\x0a\x00"):
+            item.find("MediaTimemapBA").text = _dictionary_fixture({
+                "DbType": "Sm2TimeMap", "XMax": 8, "LastValidYOffset": 10, "KeyframesBA": keys + extra,
+            }).hex()
+            result = _linear_audio_trim(item, Fraction(24), Fraction(24))
+            self.assertEqual(result, None if extra else (Time(Fraction(5, 2)), Time(Fraction(7, 2))))
+
     def test_retains_folder_hierarchy_and_media_sequence_membership(self) -> None:
         project = (_PROJECT.replace(
             b"<Name>Interview</Name>", b"<Name>Interview</Name><MpFolder>child</MpFolder>"

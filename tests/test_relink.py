@@ -1,13 +1,37 @@
 from pathlib import Path
+from fractions import Fraction
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from premieresolve.converters.relink import media_availability, relink_missing_media
+from premieresolve.converters.relink import media_availability, reconcile_video_sizes, relink_missing_media
 from premieresolve.model import MediaAsset, Project
 
 
 class RelinkTests(unittest.TestCase):
+    def test_local_video_dimensions_only_replace_compatible_geometry(self):
+        def box(tag, payload):
+            return struct.pack(">I4s", len(payload) + 8, tag) + payload
+
+        def track(width, height):
+            matrix = struct.pack(">9i", 65536, 0, 0, 0, 65536, 0, 0, 0, 1 << 30)
+            header = bytes(40) + matrix + struct.pack(">II", width << 16, height << 16)
+            return box(b"trak", box(b"tkhd", header))
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.mov"
+            asset = MediaAsset("media", path.name, str(path), video_frame_rate=Fraction(24), width=1920, height=1080)
+            project = Project("project", "Edit", assets=(asset,))
+            path.write_bytes(box(b"mdat", bytes(16)) + box(b"moov", track(3840, 2160) + track(0, 0)))
+            changed, warnings = reconcile_video_sizes(project)
+            self.assertEqual((changed.assets[0].width, changed.assets[0].height), (3840, 2160))
+            self.assertIn("3840×2160", warnings[0])
+            for payload in (box(b"moov", track(1080, 1920)), box(b"moov", track(1280, 720) + track(3840, 2160)),
+                            b"\x00\x00\x00\x03moov", b"\x00\x00\x00\x01moov"):
+                path.write_bytes(payload)
+                self.assertEqual(reconcile_video_sizes(project)[0], project)
+
     def test_only_matching_files_use_search_budget(self):
         project = Project("p", "project", assets=(MediaAsset("shot", "shot.mov"),))
         with tempfile.TemporaryDirectory() as directory, patch("premieresolve.converters.relink._MAX_MEDIA_FILES", 1):

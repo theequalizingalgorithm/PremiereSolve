@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import unicodedata
 
 from premieresolve.model import Project
+from premieresolve.readers.media_size import local_video_size
 
 _MAX_MEDIA_FILES = 100_000
 # macOS and removable-drive system folders that are protected or never hold media.
@@ -23,6 +24,22 @@ def _available(path: str | None) -> bool:
         return bool(path and Path(path).is_absolute() and Path(path).is_file())
     except (OSError, ValueError):
         return False
+
+
+def reconcile_video_sizes(project: Project) -> tuple[Project, tuple[str, ...]]:
+    assets = []
+    warnings = []
+    for asset in project.assets:
+        size = local_video_size(Path(asset.path)) if asset.path and asset.video_frame_rate else None
+        if size and size != (asset.width, asset.height):
+            width, height = size
+            if asset.width and asset.height and width * asset.height != height * asset.width:
+                warnings.append(f"{asset.name!r}: local aspect ratio differs; keeping Resolve framing. Verify the link.")
+            else:
+                warnings.append(f"{asset.name!r}: using local {width}×{height} dimensions for Motion scaling.")
+                asset = replace(asset, width=width, height=height)
+        assets.append(asset)
+    return replace(project, assets=tuple(assets)), tuple(warnings)
 
 
 def media_availability(project: Project) -> dict[str, object]:

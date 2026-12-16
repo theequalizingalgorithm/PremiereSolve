@@ -238,6 +238,9 @@ class Clip:
     lut_names: tuple[str, ...] = ()
     grade_version: str | None = None
     lut_paths: tuple[str, ...] = ()
+    audio_gain_db: float = 0.0
+    fade_in: Time | None = None
+    fade_out: Time | None = None
 
     def __post_init__(self) -> None:
         if self.record_end.seconds <= self.record_start.seconds:
