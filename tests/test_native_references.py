@@ -17,6 +17,7 @@ from premieresolve.writers.premiere import write_premiere_project
 REFERENCES = Path(__file__).resolve().parents[1] / "docs" / "refernce tests"
 BOOMERS = REFERENCES / "BIG TESTA" / "92 boomers apply for jobs.drp"
 MTG = REFERENCES / "BIG TESTA" / "MTG_V8_CS_0830.prproj"
+MTG_EDIT = REFERENCES / 'MTGGoProWmarkers and Gameplay.prproj'
 EVAN = REFERENCES / "EVAN_V7"
 EDIT = "evan multicam edit test"
 
@@ -28,6 +29,38 @@ def _timing(clip):
 
 
 class NativeReferenceTests(unittest.TestCase):
+    @unittest.skipUnless(MTG_EDIT.is_file(), 'Private two-edit MTG project unavailable')
+    def test_desktop_exports_complete_mtg_project_and_both_timelines(self):
+        window = PremiereSolveWindow.__new__(PremiereSolveWindow)
+        window.result_queue = Queue()
+        with tempfile.TemporaryDirectory() as directory:
+            window._export_worker(MTG_EDIT, Path(directory), '')
+            kind, summary = window.result_queue.get_nowait()
+            self.assertEqual(kind, 'export', summary if kind == 'error' else '')
+            self.assertTrue(summary['project']['succeeded'])
+            archive = summary['resolve_archives']['drp']
+            self.assertTrue(archive['succeeded'], archive.get('error'))
+            project = read_resolve_project(archive['output_path']).project
+            self.assertEqual(len(project.multicam_sources), 15)
+            self.assertEqual(len(project.assets), 262)
+            self.assertEqual(sum(item.is_editorial for item in project.sequences), 2)
+            self.assertEqual(len(summary['timelines']), 2)
+            for entry, counts in zip(summary['timelines'], [(492, 2219, 10), (2, 0, 0)], strict=True):
+                self.assertTrue(entry['report']['succeeded'], entry['report'].get('error'))
+                restored = read_resolve_project(entry['path']).project
+                edit, = [item for item in restored.sequences if item.is_editorial]
+                self.assertEqual(edit.name, entry['sequence_name'])
+                self.assertEqual((*[sum(len(track.clips) for track in edit.tracks if track.kind == kind)
+                                    for kind in ('video', 'audio')], len(edit.markers)), counts)
+            feedback = Path(summary['feedback_path']).read_text()
+            self.assertIn('Check centered rotation: 3', feedback)
+            self.assertNotIn('Rotation not applied', feedback)
+            for text in ('Clip restoration not applied: 333', 'Disabled cuts missing mix on re-enable: 92',
+                         'Silent multicam outputs: 25', 'Lumetri white balance not applied: 2',
+                         'Audio ends trimmed to source: 4', 'Mixed-rate out points adjusted: 2'):
+                self.assertIn(text, feedback)
+            self.assertNotIn('MTG_V1', feedback)
+
     @unittest.skipUnless(MTG.is_file(), "Private native MTG Premiere project unavailable")
     def test_mtg_resolve_plan_keeps_sequence_outputs_distinct_from_recordings(self):
         project = read_premiere_project(MTG).project

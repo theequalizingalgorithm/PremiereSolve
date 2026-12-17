@@ -3,21 +3,18 @@ import json
 from pathlib import Path
 import sys
 
+from premieresolve.backend import build_backend
 from premieresolve.detect import detect_format
 from premieresolve.converters.relink import relink_missing_media
 from premieresolve.converters.media_inventory import media_inventory
 from premieresolve.converters.resolve_plan import plan_resolve
 from premieresolve.converters.sequence_selection import select_editorial_sequence
-from premieresolve.formats import ProjectFormat, UnsupportedFormatError
-from premieresolve.readers.premiere import read_premiere_project
-from premieresolve.readers.resolve import read_resolve_project
+from premieresolve.formats import ProjectFormat
 from premieresolve.readers.archive_inspector import inspect_project
-from premieresolve.writers.fcp7 import write_fcp7_xml
-from premieresolve.writers.premiere import write_premiere_project
-from premieresolve.writers.resolve import write_resolve_project
 
 
 def main(argv: list[str] | None = None) -> int:
+    backend = build_backend()
     parser = argparse.ArgumentParser(prog="premieresolve")
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect", help="Inspect a native project archive")
@@ -36,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     sequences.add_argument("input")
     convert = commands.add_parser("convert", help="Export XML, Premiere PRPROJ or Resolve DRP/DRT")
     convert.add_argument("input")
-    convert.add_argument("--to", required=True, choices=("fcp7-xml", "prproj", "drp", "drt"))
+    convert.add_argument("--to", required=True, choices=tuple(backend.destinations))
     convert.add_argument("--output")
     convert.add_argument("--allow-lossy", action="store_true")
     convert.add_argument(
@@ -60,12 +57,7 @@ def main(argv: list[str] | None = None) -> int:
             project_format = detect_format(args.input)
             if args.command == "resolve-plan" and project_format is not ProjectFormat.PREMIERE:
                 raise ValueError("Resolve planning requires a Premiere project")
-            if project_format is ProjectFormat.PREMIERE:
-                result = read_premiere_project(args.input)
-            elif project_format in {ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE}:
-                result = read_resolve_project(args.input)
-            else:
-                raise UnsupportedFormatError("Media inventory is not implemented for this format")
+            result = backend.read(project_format, args.input)
             if args.command == "list-sequences":
                 print(json.dumps({
                     "sequences": [
@@ -92,35 +84,20 @@ def main(argv: list[str] | None = None) -> int:
         source = args.input
         try:
             project_format = detect_format(source)
-            if project_format is ProjectFormat.PREMIERE:
-                result = read_premiere_project(source)
-            elif project_format in {
-                ProjectFormat.RESOLVE_PROJECT,
-                ProjectFormat.RESOLVE_TIMELINE,
-            }:
-                result = read_resolve_project(source)
-            else:
-                raise UnsupportedFormatError(
-                    f"{project_format.value} to {args.to} conversion is not implemented"
-                )
+            destination = backend.destination(project_format, args.to)
+            result = backend.read(project_format, source)
             project = result.project
             warnings = result.warnings
-            if args.to == "prproj" and project_format not in {
-                ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE
-            }:
-                raise ValueError("PRPROJ export only accepts Resolve DRP/DRT inputs")
             if args.sequence_id:
                 project = select_editorial_sequence(project, args.sequence_id)
             if args.media_folder:
                 project, relink_warnings = relink_missing_media(project, args.media_folder)
                 warnings += relink_warnings
-            suffix = '.xml' if args.to == 'fcp7-xml' else '.' + args.to
+            suffix = destination.suffix
             output = args.output or str(Path(source).with_suffix(suffix))
             if args.to in ('drp', 'drt') and Path(output).suffix.lower() != suffix:
                 raise ValueError(f'Resolve output must have the {suffix} extension')
-            writer = {'prproj': write_premiere_project, 'fcp7-xml': write_fcp7_xml,
-                      'drp': write_resolve_project, 'drt': write_resolve_project}[args.to]
-            report = writer(
+            report = destination.write(
                 project,
                 output,
                 source_warnings=warnings,

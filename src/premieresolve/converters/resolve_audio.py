@@ -1,8 +1,11 @@
 """Convert Premiere audio controls without moving processing between mixer stages."""
 from dataclasses import replace
 import math
+from pathlib import Path
+import struct
+import xml.etree.ElementTree as ET
 
-from premieresolve.model import Time
+from premieresolve.model import Keyframe, Time
 
 
 _UNITY = 0.177827939391
@@ -12,6 +15,59 @@ _INSERTS = {
     '7ea99d31-ca8f-454f-acd7-81a258efb336': 'Reverb',
     'c6762838-e451-4d22-9c90-b0eaa734605a': 'Audio restoration',
 }
+
+
+def _wav_labels(path, count):
+    try:
+        source = Path(path)
+        if not source.is_file():
+            return {}
+        with source.open('rb') as stream:
+            header = stream.read(12)
+            if header[:4] not in (b'RIFF', b'RF64', b'BW64') or header[8:] != b'WAVE':
+                return {}
+            data_size = None
+            for chunk in range(4096):
+                header = stream.read(8)
+                if len(header) != 8:
+                    break
+                tag, size = struct.unpack('<4sI', header)
+                offset = stream.tell()
+                if tag == b'ds64' and size >= 16:
+                    data_size = struct.unpack('<QQ', stream.read(16))[1]
+                if tag == b'data' and size == 0xffffffff and data_size is not None:
+                    size = data_size
+                if tag == b'iXML' and 0 < size <= 1024 * 1024:
+                    raw = stream.read(size)
+                    if len(raw) != size or b'<!DOCTYPE' in raw:
+                        return {}
+                    root = ET.fromstring(raw.rstrip(b'\0'))
+                    labels = {}
+                    for track in root.findall('.//TRACK_LIST/TRACK'):
+                        index = int(track.findtext('INTERLEAVE_INDEX', '0')) - 1
+                        if not 0 <= index < count or index in labels:
+                            return {}
+                        labels[index] = track.findtext('NAME', '').strip()
+                    return labels
+                stream.seek(offset + size + size % 2)
+    except (OSError, OverflowError, ValueError, ET.ParseError, struct.error, LookupError):
+        return {}
+    return {}
+
+
+def recording_labels(project):
+    cache = {}
+    assets = []
+    for asset in project.assets:
+        if asset.recording_channel_index is not None and asset.path:
+            key = (asset.path, len(asset.audio_channel_names))
+            if key not in cache:
+                cache[key] = _wav_labels(*key)
+            names = tuple(label or cache[key].get(index, '')
+                          for index, label in enumerate(asset.audio_channel_names))
+            asset = replace(asset, audio_channel_names=names)
+        assets.append(asset)
+    return replace(project, assets=tuple(assets))
 
 
 def _static(control):
@@ -50,25 +106,83 @@ def level_measurements(effect, control):
                                                               if value is None]}
 
 
-def _envelope(control, clip):
+def _envelope(control, clip, automation_rate):
     keys = control.keyframes
     if len(keys) < 2 or len({key.value for key in keys}) == 1:
-        return _level(_static(control)), None, None
+        return _level(_static(control)), None, None, ()
     if not clip.source_in or not clip.source_out:
         raise ValueError('Missing audio envelope trim')
     start, end = clip.source_in.seconds, clip.source_out.seconds
     times = [key.time.seconds for key in keys]
     levels = [_level(key.value) for key in keys]
-    if (times != sorted(set(times)) or times[0] < start or times[-1] > end
-            or any(key.interpolation not in ('linear', 'premiere:0') for key in keys)):
+    if times != sorted(set(times)) or any(key.interpolation not in ('linear', 'premiere:0') for key in keys):
         raise ValueError('Unmapped audio automation')
+    if times[0] < start or times[-1] > end:
+        def at(boundary):
+            if boundary <= times[0]:
+                return levels[0]
+            for index, right in enumerate(times[1:], 1):
+                if boundary == right:
+                    return levels[index]
+                if boundary < right:
+                    fraction = float((boundary - times[index - 1]) / (right - times[index - 1]))
+                    return levels[index - 1] + fraction * (levels[index] - levels[index - 1])
+            return levels[-1]
+
+        visible = [(time, level) for time, level in zip(times, levels) if start < time < end]
+        times, levels = zip((start, at(start)), *visible, (end, at(end)))
     peak = max(levels)
     incoming = levels[0] == 0 and times[0] == start
     outgoing = levels[-1] == 0 and times[-1] == end
     plateau = levels[int(incoming):len(levels)-int(outgoing)]
-    if not plateau or any(value != peak for value in plateau):
-        raise ValueError('Unmapped audio automation')
-    return peak, Time(times[1] - start) if incoming else None, Time(end - times[-2]) if outgoing else None
+    if not plateau or any(not math.isclose(value, peak, rel_tol=1e-7) for value in plateau):
+        if not automation_rate:
+            raise ValueError('Unmapped audio automation')
+        points = []
+        original_times = {key.time.seconds for key in keys}
+        authored_frames = {round(time * automation_rate) for time in original_times if start <= time <= end}
+        for time, level in zip(times, levels, strict=True):
+            frame = round(time * automation_rate)
+            if time not in original_times and frame in authored_frames:
+                continue
+            if not 0 <= frame <= 0x7fffffff:
+                raise ValueError('Unmapped audio automation')
+            if points and points[-1][0] == frame:
+                if not math.isclose(level, points[-1][1], rel_tol=1e-7):
+                    raise ValueError('Unmapped audio automation')
+                continue
+            points.append((frame, level))
+        if len(points) < 2:
+            raise ValueError('Unmapped audio automation')
+        return _UNITY, None, None, points
+    return peak, Time(times[1] - start) if incoming else None, Time(end - times[-2]) if outgoing else None, ()
+
+
+def _volume_keys(points, gain, rate):
+    keys = []
+
+    def add(frame, level):
+        value = gain + _volume_db(level) if level else -150.0
+        if not -150 <= value <= 60:
+            raise ValueError('Audio level outside supported range')
+        keys.append(Keyframe(Time.at_rate(frame, rate), value))
+
+    add(*points[0])
+    for (start, left), (end, right) in zip(points, points[1:]):
+        if not math.isclose(left, right, rel_tol=1e-7):
+            if len(keys) + end - start > 100000:
+                raise ValueError('Unmapped audio automation')
+            for frame in range(start + 1, end):
+                add(frame, left + (right - left) * ((frame - start) / (end - start)))
+        add(end, right)
+    return tuple(keys)
+
+
+def review_insert(effect, scope):
+    if not effect.parameters or any(control.keyframes for control in effect.parameters):
+        return None
+    return {('Limiter', 'master'): 'review-master-limiter',
+            ('Audio restoration', 'clip'): 'review-clip-restoration'}.get((_INSERTS.get(effect.native_identifier), scope))
 
 
 def insert_blockers(effects, scope):
@@ -90,8 +204,9 @@ def insert_blockers(effects, scope):
         yield f'{_INSERTS.get(identifier, "Audio insert")} not mapped ({scope})'
 
 
-def map_clip_levels(clip):
+def map_clip_levels(clip, *, automation_rate=None):
     gain = clip.audio_gain_db
+    curve = ()
     incoming, outgoing = clip.fade_in, clip.fade_out
     enabled = clip.enabled
     for effect in clip.effects:
@@ -105,7 +220,10 @@ def map_clip_levels(clip):
                 enabled = False
             if 'Level' not in controls:
                 raise ValueError('Missing Premiere volume level')
-            level, attack, release = _envelope(controls['Level'], clip)
+            level, attack, release, points = _envelope(controls['Level'], clip, automation_rate)
+            if points and curve:
+                raise ValueError('Unmapped audio automation')
+            curve = points or curve
             if (attack and incoming) or (release and outgoing):
                 raise ValueError('Overlapping volume envelopes')
             incoming, outgoing = attack or incoming, release or outgoing
@@ -121,4 +239,7 @@ def map_clip_levels(clip):
             gain += _volume_db(level)
     if not -150 <= gain <= 60:
         raise ValueError('Audio level outside supported range')
+    if curve:
+        return replace(clip, enabled=enabled, audio_gain_db=0.0, fade_in=incoming, fade_out=outgoing,
+                       audio_level_keys=_volume_keys(curve, gain, automation_rate))
     return replace(clip, enabled=enabled, audio_gain_db=gain, fade_in=incoming, fade_out=outgoing)

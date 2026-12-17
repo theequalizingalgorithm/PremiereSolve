@@ -16,8 +16,10 @@ from tkinter import filedialog, ttk
 import traceback
 
 from premieresolve import __version__
+from premieresolve.backend import build_backend
+from premieresolve.converters.resolve_feedback import feedback_text, review_summary
 from premieresolve.detect import detect_format
-from premieresolve.formats import ProjectFormat, UnsupportedFormatError
+from premieresolve.formats import ProjectFormat
 from premieresolve.model import Project
 
 BACKGROUND = "#0b1125"
@@ -536,10 +538,7 @@ class PremiereSolveWindow:
             from premieresolve.converters.relink import media_availability, reconcile_video_sizes, relink_missing_media
             from premieresolve.converters.luts import link_luts
             from premieresolve.converters.sequence_selection import select_editorial_sequence
-            from premieresolve.converters.resolve_feedback import feedback_text
-            from premieresolve.writers.fcp7 import write_fcp7_xml
-            from premieresolve.writers.premiere import write_premiere_project
-
+            backend = build_backend()
             project, warnings = _read_source_project(source)
             roots = (media_folder,) if isinstance(media_folder, str) else media_folder
             available = []
@@ -565,6 +564,7 @@ class PremiereSolveWindow:
             if progress:
                 progress(0.38, "Writing project…")
             if project.native_format in {"drp", "drt"}:
+                write_premiere_project = backend.destination(project.native_format, 'prproj').write
                 package = _unique_directory(destination / source.stem)
                 package.mkdir(parents=True)
                 report = write_premiere_project(
@@ -592,7 +592,8 @@ class PremiereSolveWindow:
                         timelines.append(entry)
                 folder = package
                 main_report = report.to_dict()
-            else:
+            elif project.native_format == 'prproj':
+                write_fcp7_xml = backend.destination(project.native_format, 'fcp7-xml').write
                 folder = _unique_directory(destination / source.stem)
                 folder.mkdir(parents=True)
                 output = folder / f"{source.stem}.xml"
@@ -602,6 +603,8 @@ class PremiereSolveWindow:
                 except (OSError, ValueError) as exc:
                     main_report = {"succeeded": False, "error": str(exc)}
                 timelines = []
+            else:
+                raise ValueError('No desktop export package registered for this source')
             summary = {
                 "app_version": __version__,
                 "source": str(source),
@@ -674,7 +677,10 @@ class PremiereSolveWindow:
         if "resolve_archives" in summary:
             written = sum(entry["report"]["succeeded"] for entry in summary["timelines"])
             drp = "written" if summary["resolve_archives"]["drp"]["succeeded"] else "not written"
-            self.status.set(f"100% · DRP {drp} · {written}/{len(summary['timelines'])} DRTs · Feedback saved")
+            review = review_summary(summary['resolve_archives']['drp']) or any(
+                review_summary(entry['report']) for entry in summary['timelines'])
+            note = 'Review required' if review else 'Feedback saved'
+            self.status.set(f"100% · DRP {drp} · {written}/{len(summary['timelines'])} DRTs · {note}")
         self._write_output(_summary_lines(summary))
 
     def _write_output(self, lines: list[tuple[str, str]]) -> None:
@@ -698,12 +704,20 @@ class PremiereSolveWindow:
 
 def _export_resolve(project, folder, stem, summary, progress):
     from dataclasses import replace
+    from premieresolve.converters.resolve_audio import recording_labels
     from premieresolve.converters.resolve_plan import plan_resolve
     from premieresolve.converters.sequence_selection import select_editorial_sequence
-    from premieresolve.writers.resolve import ResolveBlockers, write_resolve_project
+    from premieresolve.writers.resolve import ResolveBlockers
+
+    backend = build_backend()
 
     if progress:
         progress(0.55, "Checking Resolve timeline dependencies…")
+    project = recording_labels(project)
+    summary['recording_channels'] = [
+        {'asset_id': asset.id, 'channel': asset.recording_channel_index + 1,
+         'name': asset.audio_channel_names[asset.recording_channel_index]}
+        for asset in project.assets if asset.recording_channel_index is not None]
     try:
         plan = plan_resolve(project)
         summary["resolve_plan"] = plan.inventory()
@@ -724,7 +738,8 @@ def _export_resolve(project, folder, stem, summary, progress):
                     assets=tuple(asset for asset in selected.assets if asset.id in required),
                     bins=tuple(replace(folder, asset_ids=tuple(key for key in folder.asset_ids if key in required))
                                for folder in selected.bins))
-            return write_resolve_project(selected, path, allow_lossy=True,
+            writer = backend.destination(project.native_format, path.suffix[1:]).write
+            return writer(selected, path, allow_lossy=True, review=True,
                                          timeline_id=sequence.id if sequence and path.suffix == '.drt' else None).to_dict()
         except ResolveBlockers as exc:
             return {"succeeded": False, "error": str(exc), "blockers": dict(exc.counts), "details": exc.details}
@@ -773,6 +788,8 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
                 continue
             if entry["succeeded"]:
                 lines.append(("muted", entry["output_path"]))
+                if review := review_summary(entry):
+                    lines.append(('unsupported', f'DRP review: {review}'))
             else:
                 lines.append(("unsupported", f"{suffix.upper()}: {entry['error']}"))
         if written:
@@ -789,6 +806,8 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
         prefix = f"{timeline['timeline_number']:03} · " if 'timeline_number' in timeline else ''
         lines.append(("muted" if report.get("succeeded") else "unsupported",
                       f"  {prefix}{timeline['sequence_name']}: {state}  ({detail})"))
+        if plan and (review := review_summary(report)):
+            lines.append(('unsupported', f'  DRT review: {review}'))
         standalone = timeline.get('timeline_project')
         if standalone:
             lines.append(('muted' if standalone['succeeded'] else 'unsupported',
@@ -891,18 +910,7 @@ def _unique_directory(path: Path) -> Path:
 
 
 def _read_source_project(source: Path) -> tuple[Project, tuple[str, ...]]:
-    from premieresolve.readers.premiere import read_premiere_project
-    from premieresolve.readers.resolve import read_resolve_project
-
-    detected = detect_format(source)
-    if detected is ProjectFormat.PREMIERE:
-        result = read_premiere_project(source)
-    elif detected in {ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE}:
-        result = read_resolve_project(source)
-    else:
-        raise UnsupportedFormatError(
-            f"Reading {detected.value.upper()} projects is not implemented"
-        )
+    result = build_backend().read(detect_format(source), source)
     return result.project, result.warnings
 
 

@@ -152,6 +152,7 @@ class MediaAsset:
     # Full length of the recording in audio samples (Resolve BtAudioInfo track Duration).
     audio_frame_count: int | None = None
     proxies: tuple[MediaProxy, ...] = ()
+    recording_channel_index: int | None = None
 
     def __post_init__(self) -> None:
         if (self.width is None) != (self.height is None):
@@ -262,6 +263,7 @@ class Clip:
     sequence_output_channels: tuple[int, ...] = ()
     instance_name: str | None = None
     scale_to_frame_policy: int | None = None
+    audio_level_keys: tuple[Keyframe, ...] = ()
 
     def __post_init__(self) -> None:
         if self.record_end.seconds <= self.record_start.seconds:

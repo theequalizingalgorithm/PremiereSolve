@@ -36,7 +36,7 @@ def _defaults():
             for record in map(ET.fromstring, PARAMETERS)}, _shader(SHADER)[1]
 
 
-def input_lut(effect):
+def input_lut(effect, *, review_controls=None):
     defaults, template = _defaults()
     paths = set()
     shader_found = False
@@ -77,7 +77,11 @@ def input_lut(effect):
         except ET.ParseError as exc:
             raise ValueError('Unreadable Lumetri shader') from exc
     if differences:
-        raise ValueError('Unmapped Lumetri controls')
+        if (review_controls is None or not set(differences) <= {7, 8, 119, 120, 121, 122}
+                or not {7, 8}.intersection(differences)):
+            raise ValueError('Unmapped Lumetri controls')
+        review_controls.extend(f'{param.name}: {param.value}' for param in effect.parameters
+                               if param.parameter_id in differences and param.parameter_id in (7, 8))
     if len(effect.parameters) != len(defaults) or {param.parameter_id for param in effect.parameters} != defaults.keys():
         raise ValueError('Incomplete Lumetri controls')
     if not shader_found or len(paths) != 1:

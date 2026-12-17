@@ -47,17 +47,21 @@ def _point(value, index):
     return _number(parts[index])
 
 
-def compose_motion(effects, source, sequence):
+def compose_motion(effects, source, sequence, clip=None, *, review_rotation=False):
     if [effect.native_identifier for effect in effects] != ['AE.ADBE Motion', 'AE.ADBE Geometry2']:
         raise ValueError('Stacked motion effects require composition')
     outer, inner = ({param.parameter_id: param for param in effect.parameters} for effect in effects)
     if not {1, 2, 3, 4, 6} <= outer.keys() or not {1, 2, 3, 4, 11} <= inner.keys():
         raise ValueError('Incomplete stacked motion controls')
-    if any(param.keyframes for param in outer.values()) or any(
+    if any(param.keyframes for code, param in outer.items() if code not in (1, 2, 3)) or any(
             param.keyframes for code, param in inner.items() if code not in (2, 3, 4)):
         raise ValueError('Stacked motion effects require composition')
-    if any(_number(controls[code].value) for controls, codes in ((outer, (5,)), (inner, (5, 7)))
-           for code in codes if code in controls):
+    rotated = 5 in outer and _number(outer[5].value) != 0
+    if rotated and (not review_rotation or any(
+            _point(control.value, axis) != _point(outer[6].value, axis)
+            for control in (inner[2], *inner[2].keyframes) for axis in (0, 1))):
+        raise ValueError('Stacked rotation or skew requires composition')
+    if any(_number(inner[code].value) for code in (5, 7) if code in inner):
         raise ValueError('Stacked rotation or skew requires composition')
     if not source or not source.width or not source.height:
         raise ValueError('Missing stacked motion source size')
@@ -77,6 +81,47 @@ def compose_motion(effects, source, sequence):
             replace(key, value=convert(key.value)) for key in parameter.keyframes))
 
     width = inner[3 if inner[11].value in uniform else 4]
+    if any(param.keyframes for param in outer.values()):
+        for param in (*outer.values(), *inner.values()):
+            if any(left.time.seconds >= right.time.seconds for left, right in zip(param.keyframes, param.keyframes[1:])):
+                raise ValueError('Stacked motion effects require composition')
+        if not clip or not clip.source_in or not clip.source_out:
+            raise ValueError('Stacked motion effects require composition')
+        first = clip.source_in.in_rate(sequence.frame_rate)
+        last = clip.source_out.in_rate(sequence.frame_rate)
+        if first.denominator != 1 or last.denominator != 1 or not 0 < last - first <= 100000:
+            raise ValueError('Stacked motion effects require composition')
+
+        def sample(parameter, time, axis=None):
+            convert = _number if axis is None else lambda value: _point(value, axis)
+            keys = parameter.keyframes
+            if not keys:
+                return convert(parameter.value)
+            if time <= keys[0].time.seconds:
+                return convert(keys[0].value)
+            for left, right in zip(keys, keys[1:]):
+                if time <= right.time.seconds:
+                    fraction = float((time - left.time.seconds) / (right.time.seconds - left.time.seconds))
+                    return convert(left.value) + fraction * (convert(right.value) - convert(left.value))
+            return convert(keys[-1].value)
+
+        positions, heights, widths = [], [], []
+        for frame in range(int(first), int(last) + 1):
+            time = Time.at_rate(frame, sequence.frame_rate)
+            scale = (sample(outer[2 if outer[4].value in uniform else 3], time.seconds) / 100,
+                     sample(outer[2], time.seconds) / 100)
+            point = tuple(sample(outer[1], time.seconds, axis) + scale[axis] * ratio *
+                          (sample(inner[2], time.seconds, axis) - _point(outer[6].value, axis))
+                          for axis, ratio in enumerate((source.width / sequence.width, source.height / sequence.height)))
+            positions.append(Keyframe(time, point))
+            widths.append(Keyframe(time, scale[0] * sample(width, time.seconds)))
+            heights.append(Keyframe(time, scale[1] * sample(inner[3], time.seconds)))
+
+        def sampled(name, keys):
+            return EffectParameter(name, keys[0].value, tuple(keys))
+
+        return Transform(position=(sampled('Position', positions),), uniform_scale=False,
+                         scale=(sampled('Scale Height', heights), sampled('Scale Width', widths)))
     return Transform(position=(mapped(inner[2], 'Position', position),), uniform_scale=False,
                      scale=(mapped(inner[3], 'Scale Height', lambda value: _number(value) * vertical),
                             mapped(width, 'Scale Width', lambda value: _number(value) * horizontal)))
@@ -136,19 +181,37 @@ def resolve_motion(clip, fit):
                                axis(position, 0, lambda value: 0.5 - _point(value, 1))))
 
 
+def static_rotation(clip):
+    for effect in clip.effects:
+        if not effect.enabled or effect.native_identifier != 'AE.ADBE Motion':
+            continue
+        controls = {param.parameter_id: param for param in effect.parameters}
+        rotation, anchor = controls.get(5), controls.get(6)
+        if not rotation or rotation.keyframes or not anchor or anchor.keyframes:
+            return None
+        if rotation.value and all(_point(anchor.value, axis) == 0.5 for axis in (0, 1)):
+            return -_number(rotation.value) or None
+    return None
+
+
 def _motion(clip, rate, fit):
     motion = resolve_motion(clip, fit)
-    if motion is None:
+    rotation = static_rotation(clip)
+    if motion is None and rotation is None:
         return b''
     origin = clip.source_in.in_rate(rate) if clip.source_in else 0
     if clip.kind == ClipKind.TITLE:
         origin = (clip.record_start.seconds - clip.record_end.seconds) * rate
     elif clip.kind == ClipKind.GENERATOR:
         origin = 0
-    horizontal, vertical = motion.position
-    width, height = motion.scale
-    return _block(4, [_axis(42, width, rate, origin), _axis(43, height, rate, origin), b'',
-                      _axis(40, horizontal, rate, origin), _axis(41, vertical, rate, origin), *([b''] * 8)])
+    slots = [b''] * 12
+    if motion:
+        for slot, identifier, axis in zip((0, 1, 3, 4), (42, 43, 40, 41),
+                                          (*motion.scale, *motion.position), strict=True):
+            slots[slot] = _axis(identifier, axis, rate, origin)
+    if rotation is not None:
+        slots[5] = fields({1: 47, 3: _constant(rotation)})
+    return _block(4, slots)
 
 
 def _rich(clip):
@@ -173,10 +236,12 @@ def filters(clip, rate, *, audio=False, fit=1):
     if audio:
         values = {95: clip.audio_gain_db, 97: clip.fade_in.in_rate(rate) if clip.fade_in else 0,
                   98: clip.fade_out.in_rate(rate) if clip.fade_out else 0}
-        if not any(values.values()):
+        if not any(values.values()) and not clip.audio_level_keys:
             return None
         slots = [fields({1: key, 3: _constant(values[key])}) if values.get(key) else b''
                  for key in (95, 97, 98, 99, 100)]
+        if clip.audio_level_keys:
+            slots[0] = _axis(95, EffectParameter('Level', keyframes=clip.audio_level_keys), rate, 0)
         return envelope(_block(124, slots))
     body = _rich(clip) if clip.kind == ClipKind.TITLE else b''
     body += _motion(clip, rate, fit)

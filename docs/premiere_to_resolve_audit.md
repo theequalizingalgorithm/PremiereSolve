@@ -1,5 +1,7 @@
 # Premiere → Resolve: source inventory
 
+See the [source and competitor comparison](competitive_architecture_audit.md) for evidence, license boundaries and release gates.
+
 The desktop app reads a Premiere project once and includes a `resolve_plan`
 in its private export report. Alongside FCP7 XML it now attempts independent
 DRP export for all editorial sequences together and a DRT for each eligible editorial timeline.
@@ -16,6 +18,64 @@ The plan is not a Resolve archive. It describes the source project and the
 dependencies of each editorial timeline. The native writer should use the typed
 project, not reconstruct edits from this diagnostic JSON or the XML export.
 Keep reports private: they can include paths, marker notes and titles.
+
+## MTG two-edit import and channel audit
+
+The smaller Premiere project has 17 sequence objects: two editorial sequences
+and 15 multicam sources. The previously working DRT contains one editorial
+timeline, the 47-frame nest as a compound and 14 multicams. The extra Premiere
+source named `Multicam` is not in that DRT. Both failed 0.3.9 archives contain
+only the two stacked video edits in the nest, not the main edit.
+
+The 23.976 and 24 fps sequence setup records are generated from dimensions
+and rate, not copied from a private project. Both regenerated nested archives
+match the working MTG timeline's 359-byte setup. The original failed exports
+also lacked the pre-conform extent and thumbnail records found on all 563
+video placements in the working DRT. These are structural differences, not a
+confirmed explanation for Resolve exiting. Verify import in Resolve separately.
+
+Premiere may represent a polyphonic WAV as several mono media objects. The
+local selector is zero on each; `StreamNumber` identifies the recording
+channel. Group only matching paths, file keys, sample rates and durations.
+Keep the physical index on the pool audio group, pointing at its own
+`BtAudioInfo`, and the local selector on the edit. Use unambiguous Premiere
+subclip labels, then local WAV iXML `INTERLEAVE_INDEX` and `NAME` after relink.
+Pool aliases and edit names do not rename the recording or guarantee custom
+names in Resolve's embedded-channel dropdown. The private report includes
+one-based channels and labels; shared feedback contains only counts.
+
+Offline, 38 of 134 split-stream records have a Premiere label. The source
+contains duplicate media objects; those records cover 102 distinct path/index
+pairs. A paired inverted balance with no explicit controls is interpreted as
+right only beside a hard-left track with the same direct matrix. This reduces
+unresolved layout cases from 931 to 92. All 92 are disabled cuts with a
+unique hard-panned mono lane plus stereo contributors. The desktop retains
+the disabled cuts on the mono lane and reports that re-enabling them will
+not restore the mix. The other 25 selections point at an explicitly patched
+empty lane. Preserve its silence and include that output in the source width.
+
+The desktop regression now writes XML, a full DRP and two independent DRTs.
+Read-back checks both editorial timelines, all 15 multicams and 262 assets
+in the DRP. The main timeline has 492 video and 2,219 audio placements,
+10 markers and 124 transition records. The 47-frame edit has two video
+placements. In the DRP it is both an editable timeline and a compound source;
+these are separate representations, not a third editorial timeline.
+
+The desktop uses explicit review mode. The strict writer default remains
+unchanged for unsupported inserts and grades. The UI and shareable feedback
+count exceptions per archive; do not add DRP and DRT counts together.
+The private report keeps affected IDs and original controls. In this project:
+
+- 333 static restoration inserts and one master limiter are not applied.
+- Two adjustment clips retain their LUT but not temperature/tint. Three centered
+  rotations are written; check direction in Resolve. Fourteen motion stacks become position/zoom tracks.
+- Four recording tails overrun the audio by less than one timeline frame;
+  trim to the final available sample. Two mixed-rate out points differ by one
+  timeline frame; extend the source if possible, otherwise shorten the edit
+  at source EOF. Neither correction moves the start of the cut.
+
+These checks run offline. Native import, relinking, audible routing, effects,
+save/reopen and the cause of the previous Resolve exit are not verified.
 
 ## MTG regression baseline
 
@@ -45,6 +105,20 @@ sequence outputs. The latter require tracing through the source sequence and
 its routing before assigning physical channels. Never infer a microphone from
 an output index or automatically resynchronize the editor's placements.
 
+The larger fixture is a **different** project from the two-edit desktop test.
+The archive audit improved from 22 to 31 of 41 individual timelines after
+correcting mixed-rate tails and recording origins, then to 32 after mapping clip volume.
+Its full DRP remains blocked. Review 38 overlong source trims, two-output multicam
+routing, missing camera selections, nested outputs, two generators and a clip reverb.
+
+For negative GoPro trims, require a matching media and sequence rate,
+contiguous video spans covering exactly the recording duration, and a
+frame-aligned sum of the media start and earliest trim. Rebase matching
+video and audio trims together without moving record positions. Do not
+clamp each negative trim to zero: the first frame of a split recording
+and the remainder require different in points. Animated negative trims
+still block export until the keyframe origin is established.
+
 ## Native archive writer
 
 The first profile writes a Resolve 20 project document, media pool folders,
@@ -53,13 +127,16 @@ reference archive or prior manifest is required. A DRP adds a gallery and
 includes unused assets. A DRT carries the selected timeline's media in Master.
 Explicit Premiere links are encoded as reciprocal peer IDs; overlapping clips
 alone are not evidence of a link. Native link behavior remains unconfirmed.
+Before serialization the writer checks record IDs, timeline handles, sequence
+parents, container ownership, track owners and placement media references.
+The staged archive must also pass read-back before the destination is created.
 
 Use 24, 24000/1001 or 30000/1001 fps timelines, whole-frame video cuts, absolute paths and known
 source dimensions and durations. A 1x cut keeps its media rate separately from
 the timeline clock. Each DRT has one editorial root. Nested video and multicam
 sources have their own sequence containers. A multicam audio output requires
-an unambiguous direct matrix and static balance feeding a mono lane. The writer
-does not guess missing panner values, source angles or physical channels.
+an unambiguous direct matrix and static balance feeding a mono lane or one
+side of a centered stereo lane. Audible ambiguous mixes still block export.
 Unresolved routes and unsupported retimes block native export. A failed DRP
 does not prevent the desktop from checking each DRT independently. The writer
 does not silently remove failed timelines to create a partial DRP.
@@ -82,14 +159,23 @@ Zero amplitude disables the clip rather than writing 0 dB. The report lists
 relative dB in key order, with silence represented by null and its index.
 
 Simple linear ramps from/to silence at the source trim become fade handles.
+For trimmed envelopes, evaluate linear segments at the visible boundaries
+and exclude keys outside the cut. Keep the original keys in the inventory.
 Audio edits retain fractional frame positions; read-back compares positions
 at Premiere tick precision. Mixed mono/stereo placements retain selectors.
 Constant Gain, Constant Power and Exponential Fade request 0, +3 and -3 dB
 crossfade presets respectively. Custom Fade requests 0 dB. These are preset
 approximations, not proof of matching curves. Listen across both sides of cuts.
 
-Interior automation, unequal channel levels, active unmapped inserts and
-non-unity mixer faders block native export. Limiter, reverb and restoration
+Desktop review mode samples one linear mono/stereo clip Level envelope in source
+frames. Gain is folded into the dB keys, not applied twice. Keys round to the
+nearest frame; actual keys take precedence over calculated trim endpoints. Silence
+uses −150 dB and ramps are sampled at frame intervals. Check subframe timing and
+interpolation by ear. Strict mode still rejects interior automation. Both modes
+reject conflicting authored keys on one frame and unsupported interpolation.
+Unequal channel levels, active unmapped inserts and
+non-unity mixer faders block native export except for the two explicitly
+reported static insert cases above. Limiter, reverb and restoration
 controls are inventoried, not applied. Verify mappings against paired exports
 with known settings at the same mixer stage before enabling a new processor.
 
@@ -106,17 +192,20 @@ both axes. Premiere source-clock keys are compared in clip-relative time on
 read-back. Outside the visible edit, the nearest value is held or a linear
 segment is sampled at the trim boundary. Original keys remain in the private
 inventory. Visible keys must fall on whole frames and are written as linear; ease,
-spatial handles, rotation, anchor, crop and opacity are not reproduced. A single
-key reads back as a constant. A fixed Motion effect and a centered animated
-Transform can share one editable position/zoom track. Unsupported stacks block.
+spatial handles, animated or off-center rotation, anchor, crop and opacity are not reproduced.
+Centered static Motion rotation uses the opposite angle sign in slot 5. A single
+key reads back as a constant. Motion and a centered animated Transform can
+share one editable position/zoom track. When both animate, sample the combined
+position and zoom on each visible frame. Unsupported stacks block.
 
 The private inventory keeps effect order, enable state, parameter IDs, values,
 key timing and raw wheel-vector values. A recognized static Lumetri input LUT
 becomes a local Resolve correction on its original clip or adjustment clip,
 never on the underlying footage. The node references a `.cube` **by filename**;
 the LUT is not installed or embedded. Verify the LUT, color space and look in
-Resolve. Animated grades, modified wheel or basic correction controls and
-multiple active LUTs block native export rather than substituting a partial look.
+Resolve. Animated grades, modified wheels, other basic correction controls and
+multiple active LUTs block native export. The desktop exception for static
+white balance is disclosed on each affected archive.
 No numerical color-wheel equivalence or general node-tree conversion is claimed.
 Other unsupported effects, proxies and mixing are not transferred.
 Timeline markers use whole frames (rounding is reported), a minimum duration

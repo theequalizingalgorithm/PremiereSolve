@@ -5,6 +5,7 @@ import types
 import unittest
 from unittest.mock import patch
 
+from premieresolve.backend import ConversionBackend, Destination, build_backend
 from premieresolve.cli import main
 from premieresolve.converters.report import ConversionReport
 from premieresolve.converters.sequence_selection import select_editorial_sequence
@@ -33,6 +34,23 @@ def _project() -> Project:
 
 
 class ExperimentalConversionTests(unittest.TestCase):
+    def test_additional_adapter_does_not_inherit_existing_routes(self):
+        original = build_backend()
+        result = types.SimpleNamespace(project=Project('third', 'Edit', native_format='third'), warnings=())
+        writer = unittest.mock.Mock(return_value=ConversionReport('third', 'sample'))
+        backend = ConversionBackend({**original.readers, 'third': lambda path: result},
+                                    {**original.destinations, 'sample': Destination('.sample', writer, frozenset({'third'}))})
+        project = backend.read('third', 'source.third').project
+        backend.destination(project.native_format, 'sample').write(project, 'edit.sample')
+        writer.assert_called_once_with(project, 'edit.sample')
+        for target in original.destinations:
+            with self.assertRaises(ValueError):
+                backend.destination('third', target)
+        with self.assertRaises(ValueError):
+            original.read('third', 'source.third')
+        with self.assertRaises(ValueError):
+            backend.destination('prproj', 'sample')
+
     def test_selects_one_editorial_sequence_and_multicam_dependencies(self) -> None:
         selected = select_editorial_sequence(_project(), "a")
         self.assertEqual([s.id for s in selected.sequences], ["a", "angles"])
@@ -45,8 +63,8 @@ class ExperimentalConversionTests(unittest.TestCase):
         result = types.SimpleNamespace(project=_project(), warnings=("unverified",))
         report = ConversionReport("drp", "prproj", output_path="output.prproj")
         with patch("premieresolve.cli.detect_format", return_value=ProjectFormat.RESOLVE_PROJECT), \
-             patch("premieresolve.cli.read_resolve_project", return_value=result), \
-             patch("premieresolve.cli.write_premiere_project", return_value=report) as writer, \
+             patch("premieresolve.readers.resolve.read_resolve_project", return_value=result), \
+             patch("premieresolve.writers.premiere.write_premiere_project", return_value=report) as writer, \
              redirect_stdout(io.StringIO()):
             status = main(["convert", "source.drp", "--to", "prproj", "--allow-lossy",
                            "--sequence-id", "a", "--output", "output.prproj"])
@@ -59,8 +77,8 @@ class ExperimentalConversionTests(unittest.TestCase):
     def test_cli_rejects_premiere_as_native_input(self) -> None:
         result = types.SimpleNamespace(project=_project(), warnings=())
         with patch("premieresolve.cli.detect_format", return_value=ProjectFormat.PREMIERE), \
-             patch("premieresolve.cli.read_premiere_project", return_value=result), \
-             patch("premieresolve.cli.write_premiere_project") as writer, \
+             patch("premieresolve.readers.premiere.read_premiere_project", return_value=result), \
+             patch("premieresolve.writers.premiere.write_premiere_project") as writer, \
              redirect_stderr(io.StringIO()):
             status = main(["convert", "source.prproj", "--to", "prproj"])
         self.assertEqual(status, 2)
@@ -70,7 +88,7 @@ class ExperimentalConversionTests(unittest.TestCase):
         result = types.SimpleNamespace(project=_project(), warnings=())
         output = io.StringIO()
         with patch("premieresolve.cli.detect_format", return_value=ProjectFormat.RESOLVE_PROJECT), \
-             patch("premieresolve.cli.read_resolve_project", return_value=result), \
+             patch("premieresolve.readers.resolve.read_resolve_project", return_value=result), \
              redirect_stdout(output):
             self.assertEqual(main(["list-sequences", "source.drp"]), 0)
         self.assertIn('"Edit A"', output.getvalue())

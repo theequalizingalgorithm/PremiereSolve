@@ -150,6 +150,7 @@ def read_premiere_project(path: str | Path) -> PremiereReadResult:
     sync_groups = _read_sync_groups(root, graph, warnings)
     bins = _read_bins(root, graph, media_by_id, sequences, warnings)
     _collect_source_media(root, graph, media_by_id, warnings)
+    _recording_channels(root, media_by_id, sequences, warnings)
     project_record = graph.resolve(root.find("Project"))
     project_id = (
         project_record.get("ObjectUID")
@@ -277,7 +278,7 @@ def _audio_effects(owner, graph, warnings, location):
     return tuple(effects)
 
 
-def _direct_patch(track, graph):
+def _direct_patch(track, graph, previous=None):
     panner = graph.resolve(track.find('AudioTrack/Panner'))
     if panner is None or panner.tag != 'StereoTo16ChannelPanProcessor':
         return (), None
@@ -302,6 +303,11 @@ def _direct_patch(track, graph):
     balance = None
     if (parameter is not None and parameter.findtext('Name') == 'Balance'
             and not parameter.findtext('Keyframes')):
+        if (parameter.findtext('IsInverted') == 'true' and parameter.find('CurrentValue') is None
+                and parameter.find('StartKeyframe') is None and previous is not None
+                and previous.kind == 'audio' and previous.static_balance == 0
+                and previous.direct_audio_matrix == tuple(matrix)):
+            return tuple(matrix), 1.0
         try:
             value = float(parameter.findtext('CurrentValue') or '')
             initial = float((parameter.findtext('StartKeyframe') or '').split(',')[1])
@@ -364,7 +370,8 @@ def _read_sequences(
                 if track_element is None:
                     continue
                 track_index = _integer(track_ref.get("Index"), track_position)
-                matrix, balance = _direct_patch(track_element, graph) if kind == 'audio' else ((), None)
+                previous = track_list[-1] if track_list and track_list[-1].index == track_index - 1 else None
+                matrix, balance = _direct_patch(track_element, graph, previous) if kind == 'audio' else ((), None)
                 inserts = _audio_effects(track_element.find('AudioTrack'), graph, warnings,
                                          f'Audio track {track_index + 1}') if kind == 'audio' else ()
                 fader_mute = any(effect.enabled and effect.native_identifier == 'AudioFader'
@@ -719,6 +726,12 @@ def _read_markers(
     return tuple(markers)
 
 
+_MOTION_CONTROLS = {
+    'AE.ADBE Motion': {1: 'Position', 2: 'Scale', 3: 'Scale Width', 5: 'Rotation', 6: 'Anchor Point'},
+    'AE.ADBE Geometry2': {1: 'Anchor Point', 2: 'Position', 3: 'Scale Height', 4: 'Scale Width', 7: 'Rotation'},
+}
+
+
 def _read_clip_effects(
     item: ET.Element,
     graph: _ObjectGraph,
@@ -793,6 +806,9 @@ def _read_clip_effects(
             if is_motion and parameter.parameter_id == (11 if native_identifier == 'AE.ADBE Geometry2' else 4):
                 uniform_scale = parameter.value in ('true', 1, '1')
                 continue
+            canonical = _MOTION_CONTROLS.get(native_identifier, {}).get(parameter.parameter_id)
+            if canonical:
+                parameter = replace(parameter, name=canonical)
             normalized_name = parameter.name.casefold().replace("_", " ")
             target = None
             if "position" in normalized_name:
@@ -1239,6 +1255,43 @@ def _collect_source_media(root: ET.Element, graph: _ObjectGraph, assets: dict[st
             asset = assets[asset_id]
             if attached not in asset.proxies:
                 assets[asset_id] = replace(asset, proxies=(*asset.proxies, attached))
+
+
+def _recording_channels(root, assets, sequences, warnings):
+    recordings = {}
+    for media in root.findall('Media'):
+        asset = assets.get(_stable_object_id(media))
+        if not asset or not asset.path or not asset.path.lower().endswith(('.wav', '.bwf')):
+            continue
+        key = (asset.path, media.findtext('FileKey'), asset.audio_sample_rate, asset.audio_frame_count)
+        stream = _integer(media.findtext('StreamNumber', '0'))
+        recordings.setdefault(key, []).append((stream, asset))
+    labels = {}
+    for sequence in sequences:
+        for track in sequence.tracks:
+            if track.kind != 'audio':
+                continue
+            for clip in track.clips:
+                asset = assets.get(clip.media_id)
+                name = (clip.instance_name or '').strip()
+                if asset and name and name not in (asset.name, _basename(asset.path)):
+                    labels.setdefault(asset.id, set()).add(name)
+    for entries in recordings.values():
+        indices = {index for index, asset in entries}
+        if len(indices) < 2 or any(asset.audio_channel_count != 1 for index, asset in entries):
+            continue
+        if indices != set(range(len(indices))) or len(indices) > 64:
+            warnings.append('Incomplete WAV stream inventory; physical channel names could not be assigned.')
+            continue
+        candidates = [set() for index in indices]
+        for index, asset in entries:
+            candidates[index].update(labels.get(asset.id, ()))
+        names = tuple(next(iter(values)) if len(values) == 1 else '' for values in candidates)
+        if any(len(values) > 1 for values in candidates):
+            warnings.append('Conflicting WAV channel names; kept individual clip names instead.')
+        for index, asset in entries:
+            assets[asset.id] = replace(asset, recording_channel_index=index, audio_channel_names=names,
+                                       audio_channel_count=len(names))
 
 
 def _stream_count(stream: ET.Element | None) -> int | None:

@@ -1,5 +1,6 @@
 """Binary fields used in Resolve media and sequence XML records."""
 import struct
+from fractions import Fraction
 from pathlib import PurePosixPath, PureWindowsPath
 
 
@@ -21,7 +22,7 @@ def dictionary(**values) -> bytes:
             kind, payload = 6, struct.pack('>d', value)
         elif key == 'ProjectFeatures':
             kind, payload = 5, struct.pack('>Q', value)
-        elif key == 'Type':
+        elif key in ('Type', 'SampleRate'):
             kind, payload = 3, struct.pack('>I', value)
         elif key in ('Duration', 'ProjectDbMigrationState') or not -(2**31) <= value < 2**31:
             kind, payload = 4, struct.pack('>q', value)
@@ -56,12 +57,31 @@ def envelope(payload: bytes, version: int = 2) -> bytes:
     return struct.pack('>I', version) + _sized(b'\x80' + payload)
 
 
-def timeline_media(identity, extents):
-    channels = dictionary(**{'0': dictionary(MediaRef=identity),
-                             '1': dictionary(MediaRef=identity, ChannelIdx=1)})
-    output = dictionary(Type=0, MediaExtents=extents, ChannelVecBA=channels)
+def channel_vector(identity, indices):
+    return dictionary(**{str(slot): dictionary(MediaRef=identity, **({'ChannelIdx': index} if index else {}))
+                         for slot, index in enumerate(indices)})
+
+
+def timeline_media(identity, extents, multicam_channels=None):
+    channels = channel_vector(identity, range(multicam_channels or 2))
+    output = dictionary(Type=256 + multicam_channels if multicam_channels else 0,
+                        MediaExtents=extents, ChannelVecBA=channels)
     source = fields({1: fields({6: 4}), 5: dictionary(**{'0': output})})
     return envelope(fields({1: fields({1: source, 2: struct.pack('>qq', 5, -1)})}))
+
+
+def sequence_setup(width, height, rate):
+    if rate not in (24, Fraction(24000, 1001)):
+        raise ValueError('Unsupported Resolve sequence setup rate')
+    fractional = int(rate != 24)
+    geometry = struct.pack('>4Q', width, height, 0, 0) + struct.pack('<f', 1)
+    timing = (struct.pack('>Q', 6) + geometry +
+              struct.pack('>7q', int(rate), 0, -1, fractional, -2, 1, 0))
+    output = (struct.pack('>11Q', 5, 43 + fractional, 0, 0, 0, 0, 0, 10, 0, 0, 0) + geometry +
+              struct.pack('>8q', -1, 1, 545, 0, 0, 0, 0, 0) + struct.pack('<ff', .5, .5))
+    options = fields({2: 14, 3: 0, 4: 14, 45: 2, 48: 4, 52: 1})
+    return struct.pack('>3Q', 3, 0, 0) + b''.join(
+        struct.pack('>Q', len(block)) + block for block in (timing, output, options))
 
 
 def sequence_version(width, height, revision):

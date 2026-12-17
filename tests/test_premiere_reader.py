@@ -434,6 +434,17 @@ class PremiereReaderTests(unittest.TestCase):
         self.assertEqual(scale.keyframes[0].value, 75.0)
         self.assertTrue(any("temporal handles" in warning for warning in result.warnings))
 
+    def test_localized_motion_uses_id_without_changing_source_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'localized.prproj'
+            xml = _keyframed_project_xml().replace(b'<Name>Scale</Name>',
+                                                  b'<Name>Skalierung</Name><ParameterID>2</ParameterID>')
+            path.write_bytes(gzip.compress(xml))
+            clip = read_premiere_project(path).project.sequences[0].tracks[0].clips[0]
+        self.assertEqual(clip.effects[0].parameters[0].name, 'Skalierung')
+        self.assertEqual(clip.transform.scale[0].name, 'Scale')
+        self.assertEqual(clip.transform.scale[0].keyframes[0].value, 75)
+
     def test_reads_linked_track_item_members_and_relative_offsets(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "linked.prproj"

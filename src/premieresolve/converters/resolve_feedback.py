@@ -6,9 +6,27 @@ from premieresolve import __version__
 from premieresolve.model import Project
 
 
+def review_summary(entry: dict) -> str:
+    labels = {'review-master-limiter': 'Master limiter not applied',
+              'review-clip-restoration': 'Clip restoration not applied',
+              'review-white-balance': 'Lumetri white balance not applied',
+              'review-rotation': 'Rotation not applied',
+              'mapped-rotation': 'Check centered rotation',
+              'sampled-volume': 'Check frame-sampled clip volume',
+              'disabled-mix': 'Disabled cuts missing mix on re-enable',
+              'silent-output': 'Silent multicam outputs',
+              'mixed-rate-end': 'Mixed-rate out points adjusted',
+              'recording-origin': 'Full recording trims rebased',
+              'audio-tail': 'Audio ends trimmed to source',
+              'composed-motion': 'Motion stacks combined'}
+    counts = Counter(issue['code'] for issue in entry.get('issues', ()))
+    return '; '.join(f'{label}: {counts[code]}' for code, label in labels.items() if counts[code])
+
+
 def _status(entry: dict) -> str:
     if entry.get('succeeded'):
-        return 'written, import not verified'
+        review = review_summary(entry)
+        return 'written, import not verified' + (f' | Review: {review}' if review else '')
     reason = entry.get('error', '')
     labels = ('Unsupported adjustment effects', 'Unsupported generator clip', 'Unsupported title clip',
               'Animated Lumetri correction', 'Unmapped Lumetri controls', 'Unsupported Lumetri shader',
@@ -18,6 +36,8 @@ def _status(entry: dict) -> str:
               'Animated transform requires a centered anchor', 'Incomplete Lumetri controls',
               'Conflicting Lumetri LUT references', 'Unsupported Lumetri LUT reference',
               'Unmapped audio automation', 'Invalid Premiere volume level', 'Unmapped mixer automation',
+              'trim exceeds the source duration', 'unsupported retime or invalid duration',
+              'missing source dimensions or duration',
               'Unmapped mixer fader', 'Unmapped master mute', 'Audio level outside supported range',
               'Independent stereo levels require channel processing', 'Missing Premiere volume level',
               'Unsupported transition preset', 'Invalid transition span', 'Ambiguous transition cut',
@@ -37,6 +57,7 @@ def _status(entry: dict) -> str:
         ('without nests or multicams', 'nested, multicam or multiple sequences'),
         ('Resolve archive profile requires', 'unsupported timeline frame rate'),
         ('dimensions or frame count', 'missing source dimensions or duration'),
+        ('missing video duration', 'missing source dimensions or duration'),
         ('absolute media file path', 'missing absolute source path'),
         ('audio channel', 'audio channel mapping'), ('mono or stereo', 'audio metadata or layout'),
         ('whole-frame', 'fractional or negative edit point'), ('retime', 'retime or invalid duration'),
@@ -66,6 +87,10 @@ def feedback_text(project: Project, summary: dict) -> str:
              f'Multicams: {len(project.multicam_sources)} | Link groups: {len(project.sync_groups)}',
              'XML: ' + _status(summary['project']), 'DRP: ' + _status(summary['resolve_archives']['drp'])]
     edits = [sequence for sequence in project.sequences if sequence.is_editorial]
+    channels = summary.get('recording_channels', [])
+    if channels:
+        named = sum(bool(entry['name']) for entry in channels)
+        lines.append(f'WAV stream records with source names: {named}/{len(channels)}. Check channel labels and routing.')
     for index, (sequence, entry) in enumerate(zip(edits, summary['timelines'], strict=True), 1):
         counts = Counter(track.kind for track in sequence.tracks for clip in track.clips)
         transitions = sum(len(track.transitions) for track in sequence.tracks)

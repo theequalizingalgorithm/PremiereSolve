@@ -71,7 +71,7 @@ class MediaInventoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "inventory.json"
             with patch("premieresolve.cli.detect_format", return_value=ProjectFormat.RESOLVE_PROJECT), \
-                    patch("premieresolve.cli.read_resolve_project", return_value=result):
+                    patch("premieresolve.readers.resolve.read_resolve_project", return_value=result):
                 self.assertEqual(main(["media-inventory", "source.drp", "--output", str(path)]), 0)
                 data = json.loads(path.read_text())
                 self.assertEqual(data["media"][0]["source_name"], "Camera A")
