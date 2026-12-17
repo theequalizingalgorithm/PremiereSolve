@@ -112,12 +112,16 @@ class DesktopExportTests(unittest.TestCase):
             window._export_worker(Path("/shared/cut.prproj"), destination, "")
             kind, summary = window.result_queue.get_nowait()
             self.assertEqual(kind, "export")
-            self.assertTrue((destination / "cut.xml").is_file())
+            self.assertTrue((destination / "cut" / "cut.xml").is_file())
             self.assertTrue(Path(summary["report_path"]).is_file())
             plan = json.loads(Path(summary["report_path"]).read_text())["resolve_plan"]
             self.assertEqual(plan["stage"], "planning-only")
             self.assertEqual(plan["timeline_dependencies"][0]["media_ids"], ["m"])
-            self.assertIn(("heading", "Resolve preparation · XML export only"), _summary_lines(summary))
+            self.assertIn(("heading", "No native Resolve archives written"), _summary_lines(summary))
+            feedback = Path(summary["feedback_path"]).read_text()
+            self.assertIn("DRP: blocked: missing source dimensions or duration", feedback)
+            self.assertNotIn("clip.mov", feedback)
+            self.assertNotIn("/shared", feedback)
 
     def test_export_errors_are_reported_with_a_message(self) -> None:
         window = _window_without_display()

@@ -6,10 +6,11 @@ DRP, and DRT; the planned compatibility range is Premiere Pro 26/2027 and
 DaVinci Resolve 20/21.
 
 **This is an early development foundation, not a native bidirectional converter.**
-It reads PRPROJ and Resolve projects and exports FCP7 XML or native PRPROJ.
+It reads PRPROJ and Resolve projects and exports FCP7 XML, native PRPROJ,
+and limited single-timeline Resolve archives for import testing.
 The PRPROJ output **may not open in Premiere** and can omit multicams, audio,
 edits, timing and other features. It must not be used for production handoffs.
-DRP and DRT writing is not implemented. Native output will only be called
+DRP and DRT imports have not been confirmed in Resolve. Native output will only be called
 supported after validation in the destination application.
 
 See the [Resolve → Premiere conversion audit](docs/resolve_to_premiere_audit.md)
@@ -173,7 +174,16 @@ Read the report and retain the original project and media.
 For missing media, add `--media-folder /path/to/media` and review the reported
 filename matches; a matching name alone does not prove media identity.
 
-For Premiere → Resolve planning, run
+For a single straight-cut Premiere timeline at 24 or 24000/1001 fps:
+
+```sh
+python -m premieresolve convert edit.prproj --to drp --allow-lossy
+python -m premieresolve convert edit.prproj --to drt --allow-lossy
+```
+
+The DRP includes unused media; the DRT includes only timeline dependencies.
+For limitations and verification see the [Resolve import checklist](docs/premiere_to_resolve_audit.md).
+For Premiere → Resolve planning without exporting, run
 `python -m premieresolve resolve-plan edit.prproj --output edit.plan.json`.
 This reads the source without writing an interchange file. The desktop Premiere
 export also includes `resolve_plan` in its private report alongside the existing
@@ -192,7 +202,7 @@ The inventory contains private project names and paths; share it only with
 trusted collaborators.
 
 `--allow-lossy` only permits the explicitly reported omissions; it does not
-make unsupported structures faithful or produce DRP/DRT files.
+make unsupported structures faithful or bypass archive eligibility checks.
 
 From a source checkout, install the package in editable mode or set
 `PYTHONPATH=src`. Run tests with:
@@ -205,6 +215,13 @@ python -m unittest discover -s tests -v
 
 The Tk desktop alpha accepts dropped `.prproj`, `.drp`, and `.drt` files and
 automatically selects FCP7 XML for Premiere input or PRPROJ for Resolve input.
+Premiere exports go into a new folder named after the input. The app attempts
+a DRP for a single supported sequence and checks each editorial sequence for
+individual DRT export under `Timelines/`, even in larger projects. XML remains
+available when native archive checks fail. Fill in `PremiereSolve Feedback.txt`
+after testing in Resolve. It contains counts and outcome categories, not paths,
+names, marker text or raw errors. Review your own notes before sharing. Keep
+the full `.report.json` and project files private. Nothing uploads automatically.
 “Written” confirms file creation, not playback in Premiere. The desktop separates
 missing or changed content from review notes. The JSON report retains individual
 clip diagnostics and tick rounding. For DRP input the desktop exports all readable sequences together and

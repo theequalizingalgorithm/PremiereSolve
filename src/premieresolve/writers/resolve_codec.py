@@ -1,0 +1,65 @@
+"""Binary fields used in Resolve media and sequence XML records."""
+import struct
+from pathlib import PurePosixPath, PureWindowsPath
+
+
+def _sized(data: bytes) -> bytes:
+    return struct.pack('>I', len(data)) + data
+
+
+def dictionary(**values) -> bytes:
+    result = bytearray(struct.pack('>II', 1, len(values)))
+    for key, value in sorted(values.items(), reverse=True):
+        result.extend(_sized(key.encode('utf-16-be')))
+        if isinstance(value, bytes):
+            kind, payload = 12, _sized(value)
+        elif isinstance(value, str):
+            kind, payload = 10, _sized(value.encode('utf-16-be'))
+        elif isinstance(value, bool):
+            kind, payload = 1, bytes([value])
+        elif isinstance(value, float):
+            kind, payload = 6, struct.pack('>d', value)
+        elif key == 'Duration' or not -(2**31) <= value < 2**31:
+            kind, payload = 4, struct.pack('>q', value)
+        else:
+            kind, payload = 2, struct.pack('>i', value)
+        result.extend(struct.pack('>IB', kind, 0) + payload)
+    return bytes(result)
+
+
+def _varint(value: int) -> bytes:
+    if value < 0:
+        raise ValueError('Negative unsigned Resolve field')
+    result = bytearray()
+    while value >= 128:
+        result.append(128 | (value & 127))
+        value >>= 7
+    result.append(value)
+    return bytes(result)
+
+
+def fields(values: dict[int, int | bytes]) -> bytes:
+    result = bytearray()
+    for number, value in sorted(values.items()):
+        if isinstance(value, bytes):
+            result.extend(_varint(number * 8 + 2) + _varint(len(value)) + value)
+        else:
+            result.extend(_varint(number * 8) + _varint(value))
+    return bytes(result)
+
+
+def envelope(payload: bytes, version: int = 2) -> bytes:
+    return struct.pack('>I', version) + _sized(b'\x80' + payload)
+
+
+def locator(path: str) -> str:
+    source = PureWindowsPath(path) if PureWindowsPath(path).drive else PurePosixPath(path)
+    if not source.is_absolute() or not source.name or '\0' in path:
+        raise ValueError('Resolve requires an absolute media file path')
+    return envelope(fields({1: str(source.parent).encode(), 2: source.name.encode()})).hex()
+
+
+def selector(channels: tuple[int, ...]) -> bytes:
+    words = [0x4001 + channel for channel in channels]
+    vector = struct.pack(f'>{2 + len(words)}I', 2, len(words), *words)
+    return dictionary(ChannelsBA=vector, AudioType=int(len(words) == 1))

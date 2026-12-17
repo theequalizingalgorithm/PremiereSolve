@@ -12,3 +12,5 @@ coverage.xml
 docs/refernce tests/
 /results/
 *.plan.json
+*.report.json
+PremiereSolve Feedback.txt

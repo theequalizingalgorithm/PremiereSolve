@@ -14,6 +14,7 @@ from premieresolve.readers.resolve import read_resolve_project
 from premieresolve.readers.archive_inspector import inspect_project
 from premieresolve.writers.fcp7 import write_fcp7_xml
 from premieresolve.writers.premiere import write_premiere_project
+from premieresolve.writers.resolve import write_resolve_project
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -33,9 +34,9 @@ def main(argv: list[str] | None = None) -> int:
         "list-sequences", help="List editorial sequences and IDs for individual export"
     )
     sequences.add_argument("input")
-    convert = commands.add_parser("convert", help="Export interchange XML or Premiere PRPROJ")
+    convert = commands.add_parser("convert", help="Export XML, Premiere PRPROJ or Resolve DRP/DRT")
     convert.add_argument("input")
-    convert.add_argument("--to", required=True, choices=("fcp7-xml", "prproj"))
+    convert.add_argument("--to", required=True, choices=("fcp7-xml", "prproj", "drp", "drt"))
     convert.add_argument("--output")
     convert.add_argument("--allow-lossy", action="store_true")
     convert.add_argument(
@@ -113,10 +114,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.media_folder:
                 project, relink_warnings = relink_missing_media(project, args.media_folder)
                 warnings += relink_warnings
-            output = args.output or str(Path(source).with_suffix(
-                ".prproj" if args.to == "prproj" else ".xml"
-            ))
-            writer = write_premiere_project if args.to == "prproj" else write_fcp7_xml
+            suffix = '.xml' if args.to == 'fcp7-xml' else '.' + args.to
+            output = args.output or str(Path(source).with_suffix(suffix))
+            if args.to in ('drp', 'drt') and Path(output).suffix.lower() != suffix:
+                raise ValueError(f'Resolve output must have the {suffix} extension')
+            writer = {'prproj': write_premiere_project, 'fcp7-xml': write_fcp7_xml,
+                      'drp': write_resolve_project, 'drt': write_resolve_project}[args.to]
             report = writer(
                 project,
                 output,

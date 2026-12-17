@@ -257,7 +257,7 @@ class PremiereSolveWindow:
         while len(label) > 8 and face.measure(label) > width - 185:
             label = label[:-2] + "…"
         title = "SOURCE PROJECT" if not self._format else (
-            "PREMIERE PRO   →   FCP 7 XML" if self._format is ProjectFormat.PREMIERE
+            "PREMIERE PRO   →   DAVINCI RESOLVE" if self._format is ProjectFormat.PREMIERE
             else "DAVINCI RESOLVE   →   PREMIERE PRO")
         self._text(64, 116, title, 12, CYAN, True, tags="banner")
         self._text(62, 154, label, size, bold=True, tags="banner")
@@ -331,7 +331,7 @@ class PremiereSolveWindow:
         self._banner(max(760, self.canvas.winfo_width()))
         self.export_button.configure(state="normal")
         if detected is ProjectFormat.PREMIERE:
-            self.status.set("Ready to export FCP 7 XML.")
+            self.status.set("Ready to export XML and check Resolve archive eligibility.")
         else:
             self.lut_button.configure(state="normal")
             self.status.set("Ready to export a Premiere Pro project.")
@@ -536,7 +536,7 @@ class PremiereSolveWindow:
             from premieresolve.converters.relink import media_availability, reconcile_video_sizes, relink_missing_media
             from premieresolve.converters.luts import link_luts
             from premieresolve.converters.sequence_selection import select_editorial_sequence
-            from premieresolve.converters.resolve_plan import plan_resolve
+            from premieresolve.converters.resolve_feedback import feedback_text
             from premieresolve.writers.fcp7 import write_fcp7_xml
             from premieresolve.writers.premiere import write_premiere_project
 
@@ -593,13 +593,15 @@ class PremiereSolveWindow:
                 folder = package
                 main_report = report.to_dict()
             else:
-                folder = destination
-                output = _unique_file(destination / f"{source.stem}.xml")
-                report = write_fcp7_xml(project, output, source_warnings=warnings, allow_lossy=True)
-                main_report = report.to_dict()
+                folder = _unique_directory(destination / source.stem)
+                folder.mkdir(parents=True)
+                output = folder / f"{source.stem}.xml"
+                try:
+                    report = write_fcp7_xml(project, output, source_warnings=warnings, allow_lossy=True)
+                    main_report = report.to_dict()
+                except (OSError, ValueError) as exc:
+                    main_report = {"succeeded": False, "error": str(exc)}
                 timelines = []
-            if progress:
-                progress(0.96, "Checking media and saving report…")
             summary = {
                 "app_version": __version__,
                 "source": str(source),
@@ -616,12 +618,12 @@ class PremiereSolveWindow:
                 "timelines": timelines,
             }
             if project.native_format == "prproj":
-                if progress:
-                    progress(0.98, "Checking Resolve timeline dependencies…")
-                try:
-                    summary["resolve_plan"] = plan_resolve(project).inventory()
-                except ValueError as exc:
-                    summary["resolve_plan"] = {"stage": "blocked", "error": str(exc)}
+                _export_resolve(project, folder, source.stem, summary, progress)
+                feedback = folder / "PremiereSolve Feedback.txt"
+                feedback.write_text(feedback_text(project, summary), encoding="utf-8")
+                summary["feedback_path"] = str(feedback)
+            if progress:
+                progress(0.96, "Checking media and saving report…")
             report_path = _unique_file(folder / f"{source.stem}.report.json")
             report_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
             summary["report_path"] = str(report_path)
@@ -669,6 +671,10 @@ class PremiereSolveWindow:
             entry["report"].get("succeeded") for entry in summary["timelines"]
         )
         self.status.set(("100% · Exported to " if ok else "Export finished with errors in ") + str(self.export_folder.name))
+        if "resolve_archives" in summary:
+            written = sum(entry["report"]["succeeded"] for entry in summary["timelines"])
+            drp = "written" if summary["resolve_archives"]["drp"]["succeeded"] else "not written"
+            self.status.set(f"100% · DRP {drp} · {written}/{len(summary['timelines'])} DRTs · Feedback saved")
         self._write_output(_summary_lines(summary))
 
     def _write_output(self, lines: list[tuple[str, str]]) -> None:
@@ -690,15 +696,71 @@ class PremiereSolveWindow:
             subprocess.run(["xdg-open", str(self.export_folder)], check=False)
 
 
+def _export_resolve(project, folder, stem, summary, progress):
+    from premieresolve.converters.resolve_plan import plan_resolve
+    from premieresolve.converters.sequence_selection import select_editorial_sequence
+    from premieresolve.writers.resolve import write_resolve_project
+
+    if progress:
+        progress(0.55, "Checking Resolve timeline dependencies…")
+    try:
+        summary["resolve_plan"] = plan_resolve(project).inventory()
+    except ValueError as exc:
+        summary["resolve_plan"] = {"stage": "blocked", "error": str(exc)}
+
+    def export(path, sequence=None):
+        try:
+            if summary["resolve_plan"]["stage"] == "blocked":
+                raise ValueError("Resolve planning failed; see private report")
+            selected = select_editorial_sequence(project, sequence.id) if sequence else project
+            if len(selected.sequences) != 1 or selected.multicam_sources:
+                raise ValueError("Resolve archive requires one editorial sequence without nests or multicams")
+            return write_resolve_project(selected, path, allow_lossy=True).to_dict()
+        except (ValueError, OSError) as exc:
+            return {"succeeded": False, "error": str(exc)}
+
+    archives = {"drp": export(folder / f"{stem}.drp")}
+    summary["resolve_archives"] = archives
+    edits = [item for item in project.sequences if item.is_editorial]
+    timeline_dir = folder / "Timelines"
+    timeline_dir.mkdir()
+    for index, sequence in enumerate(edits, 1):
+        if progress:
+            progress(0.65 + 0.29 * (index - 1) / len(edits), f"Checking Resolve timeline {index} of {len(edits)}…")
+        path = timeline_dir / f"{index:03} - {_safe_name(sequence.name)[:60]}.drt"
+        report = export(path, sequence)
+        summary["timelines"].append({"sequence_name": sequence.name, "path": str(path), "report": report})
+        if len(edits) == 1:
+            archives["drt"] = report
+
+
 def _summary_lines(summary: dict) -> list[tuple[str, str]]:
     """Plain-language export summary: what was written and each item to review."""
     project = summary["project"]
     lines: list[tuple[str, str]] = []
-    lines.append(("heading", "Written" if project.get("succeeded") else "Project export failed"))
+    heading = "Written" if project.get("succeeded") else "Project export failed"
+    if "resolve_plan" in summary:
+        heading = "XML written" if project.get("succeeded") else "XML export failed"
+    lines.append(("heading", heading))
+    if project.get("error"):
+        lines.append(("error", project["error"]))
     lines.append(("muted", summary["folder"]))
     plan = summary.get("resolve_plan")
     if plan:
-        lines.append(("heading", "Resolve preparation · XML export only"))
+        archives = summary.get("resolve_archives", {})
+        written = any(entry["succeeded"] for entry in archives.values()) or any(
+            entry["report"]["succeeded"] for entry in summary["timelines"])
+        lines.append(("heading", "Resolve · verify import in Resolve" if written else "No native Resolve archives written"))
+        lines.append(("muted", "Return PremiereSolve Feedback.txt · keep the full JSON private"))
+        for suffix, entry in archives.items():
+            if suffix == "drt":
+                continue
+            if entry["succeeded"]:
+                lines.append(("muted", entry["output_path"]))
+            else:
+                lines.append(("unsupported", f"{suffix.upper()}: {entry['error']}"))
+        if written:
+            lines.append(("unsupported", "Straight cuts only · check links and sound. No effects, transitions or markers."))
         if "error" in plan:
             lines.append(("unsupported", plan["error"]))
         else:
@@ -707,7 +769,9 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
     for timeline in summary.get("timelines", []):
         report = timeline.get("report", {})
         state = "written" if report.get("succeeded") else "failed"
-        lines.append(("muted", f"  {timeline['sequence_name']}: {state}  ({timeline['path']})"))
+        detail = report.get("error") or timeline["path"]
+        lines.append(("muted" if report.get("succeeded") else "unsupported",
+                      f"  {timeline['sequence_name']}: {state}  ({detail})"))
     media = summary.get("media_availability", {})
     if summary.get("luts"):
         lines.append(("heading", "Color · LUT assignments"))
@@ -722,7 +786,7 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
         if len(media["unavailable"]) > 20:
             lines.append(("muted", "See the full report for the remaining unavailable files."))
     issues = project.get("issues", [])
-    if not issues and not media.get("unavailable"):
+    if not issues and not media.get("unavailable") and not plan:
         lines.append(("muted", "No discrepancies were reported."))
     details = {"omitted-clip-detail", "time-quantized", "sequence-marker-color-not-mapped",
                "sequence-marker-custom-data-not-mapped"}
