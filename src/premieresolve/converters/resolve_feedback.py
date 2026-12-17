@@ -15,6 +15,8 @@ def review_summary(entry: dict) -> str:
               'sampled-volume': 'Check frame-sampled clip volume',
               'disabled-mix': 'Disabled cuts missing mix on re-enable',
               'silent-output': 'Silent multicam outputs',
+              'sole-angle': 'Check inferred single active angles',
+              'compound-audio': 'Check compound audio outputs',
               'mixed-rate-end': 'Mixed-rate out points adjusted',
               'recording-origin': 'Full recording trims rebased',
               'audio-tail': 'Audio ends trimmed to source',

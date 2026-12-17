@@ -15,7 +15,7 @@ from zipfile import ZipFile
 
 from premieresolve.cli import main
 from premieresolve.converters.resolve_audio import level_measurements, map_clip_levels, recording_labels
-from premieresolve.converters.resolve_feedback import review_summary
+from premieresolve.converters.resolve_feedback import _status, review_summary
 from premieresolve.converters.report import ConversionReport
 from premieresolve.desktop import PremiereSolveWindow
 from premieresolve.model import (Clip, ClipKind, Effect, EffectParameter, Keyframe, Marker, MulticamAngle,
@@ -28,7 +28,7 @@ from premieresolve.writers.fcp7 import write_fcp7_xml
 from premieresolve.writers.resolve import _audio_lane, _recording_origins, _review_timing, _verify_graph, write_resolve_project
 from premieresolve.writers.resolve_codec import envelope, fields, sequence_setup
 from premieresolve.writers.resolve_effects import filters
-from premieresolve.writers.resolve import _read_rotation, _read_volume_keys
+from premieresolve.writers.resolve import ResolveBlockers, _read_rotation, _read_volume_keys
 from premieresolve.writers.lumetri import add_lumetri
 from premieresolve.writers.premiere import _Builder
 from test_premiere_reader import _audio_bus_project_xml
@@ -239,6 +239,19 @@ class ResolveWriterTests(unittest.TestCase):
         self.assertEqual(_recording_origins(edit, {asset.id: asset}), {asset.id: Fraction(-3, 2)})
         self.assertEqual(_recording_origins(edit, {asset.id: replace(asset, frame_count=49)}), {})
         self.assertEqual(_recording_origins(edit, {asset.id: replace(asset, start_time=Fraction(10, 7))}), {})
+
+    def test_overrun_reports_actual_source_and_trim_privately(self):
+        asset = replace(self.project.assets[0], frame_count=48, path='/Private/wrong.mov')
+        path = self.folder / 'overrun.drp'
+        with self.assertRaises(ResolveBlockers) as raised:
+            write_resolve_project(replace(self.project, assets=(asset,)), path, allow_lossy=True, review=True)
+        detail, = raised.exception.details
+        self.assertEqual((detail['source_path'], detail['requested_end'], detail['available_end'], detail['unit']),
+                         (asset.path, '72', 48, 'frames'))
+        self.assertEqual((detail['track_kind'], detail['track_number'], detail['record_frame']), ('video', 1, '0'))
+        self.assertEqual(_status({'blockers': raised.exception.counts, 'details': [detail]}),
+                         'blocked: trim exceeds the source duration: 1')
+        self.assertFalse(path.exists())
 
     def test_audio_end_review_does_not_move_start_or_hide_large_overrun(self):
         edit = self.project.sequences[0]
@@ -515,6 +528,14 @@ class ResolveWriterTests(unittest.TestCase):
         self.assertEqual(result.tracks[0].clips[0].selected_video_angle, angle.id)
         self.assertEqual(result.tracks[1].clips[0].selected_audio_lane, ('Audio 1', 0))
         self.assertFalse(result.tracks[1].clips[0].enabled)
+        with ZipFile(path) as archive:
+            documents = {name: ET.fromstring(archive.read(name).replace(b'::', b'__')) for name in archive.namelist()}
+        audio_lane = next(track for document in documents.values() for track in document.iter('Sm2TiTrack')
+                          if read_keyed_dictionary(bytes.fromhex(track.findtext('FieldsBlob'))).get('AngleId') == 'Audio 1')
+        blob = audio_lane.find('FieldsBlob')
+        blob.text = bytes.fromhex(blob.text).replace('Audio 1'.encode('utf-16-be'), 'Audio 2'.encode('utf-16-be')).hex()
+        with self.assertRaisesRegex(ValueError, 'multicam angle or lane channel'):
+            _verify_graph(documents)
         broken = replace(child, tracks=(lane(video), lane(audio)))
         with self.assertRaisesRegex(ValueError, 'audio matrix'):
             write_resolve_project(replace(project, sequences=(root, broken)), self.folder / 'bad.drt', allow_lossy=True)
@@ -542,6 +563,32 @@ class ResolveWriterTests(unittest.TestCase):
         with ZipFile(full) as archive:
             doc = ET.fromstring(archive.read('project.xml').replace(b'::', b'__'))
             self.assertEqual(len(doc.findall('TimelineHandleVec/Element')), 2)
+
+    def test_nested_audio_keeps_explicit_stereo_and_rejects_unknown_outputs(self):
+        edit = self.project.sequences[0]
+        audio = edit.tracks[1]
+        inner = replace(audio.clips[0], id='inner', record_end=Time(3), source_out=Time(4))
+        child = replace(edit, id='nest', name='Nest', tracks=(replace(audio, id='inside', clips=(inner,)),))
+        def export(outputs, path):
+            outer = replace(audio.clips[0], kind=ClipKind.NESTED_SEQUENCE, media_id=None,
+                            nested_sequence_id='nest', sequence_output_channels=outputs, selected_audio_channels=())
+            root = replace(edit, tracks=(replace(audio, clips=(outer,)),))
+            project = replace(self.project, sequences=(child, root), sync_groups=())
+            return write_resolve_project(project, path, allow_lossy=True, timeline_id=root.id)
+
+        for outputs in ((0,), (1,), (0, 1)):
+            path = self.folder / f'compound-{outputs}.drt'
+            report = export(outputs, path)
+            self.assertIn('compound-audio', {issue.code for issue in report.issues})
+            with ZipFile(path) as archive:
+                clips = [clip for name in archive.namelist() if name.startswith('SeqContainer/')
+                         for clip in ET.fromstring(archive.read(name)).iter('Sm2TiAudioClip')]
+                outer, = [clip for clip in clips if not clip.findtext('MediaFilePath')]
+                self.assertEqual(read_audio_selector_words(outer.findtext('VirtualAudioTrackBA')),
+                                 tuple(0x4001 + channel for channel in outputs))
+        for outputs in ((), (2,), (1, 0), (0, 0)):
+            with self.assertRaisesRegex(ValueError, 'Unresolved nested sequence output'):
+                export(outputs, self.folder / 'invalid.drt')
 
     def test_adjustment_title_and_generator(self):
         edit = self.project.sequences[0]
@@ -650,6 +697,26 @@ class ResolveWriterTests(unittest.TestCase):
             documents = {name: ET.fromstring(archive.read(name).replace(b'::', b'__')) for name in archive.namelist()}
         _verify_graph(documents)
         container = next(root for root in documents.values() if root.tag == 'Sm2SequenceContainer')
+        folder = documents['MediaPool/Master/MpFolder.xml']
+        audio = folder.find('.//BtAudioInfo')
+        original = audio.get('DbId')
+        audio.set('DbId', 'other-audio')
+        with self.assertRaisesRegex(ValueError, 'audio channel binding'):
+            _verify_graph(documents)
+        audio.set('DbId', original)
+        for element, error in ((folder.find('.//pActive'), 'active grade version'),
+                               (folder.find('.//Sm2MpVideoClip/MpFolder'), 'folder owner')):
+            original = element.text
+            element.text = 'wrong-owner'
+            with self.assertRaisesRegex(ValueError, error):
+                _verify_graph(documents)
+            element.text = original
+        linked = container.find('.//Sm2TiAudioClip/FieldsBlob')
+        original = linked.text
+        linked.text = envelope(fields({1: fields({1: fields({21: 0})})})).hex()
+        with self.assertRaisesRegex(ValueError, 'nonreciprocal'):
+            _verify_graph(documents)
+        linked.text = original
         container.find('.//MediaRef').text = container.get('DbId')
         with self.assertRaisesRegex(ValueError, 'placement media reference'):
             _verify_graph(documents)

@@ -740,7 +740,7 @@ def _export_resolve(project, folder, stem, summary, progress):
                                for folder in selected.bins))
             writer = backend.destination(project.native_format, path.suffix[1:]).write
             return writer(selected, path, allow_lossy=True, review=True,
-                                         timeline_id=sequence.id if sequence and path.suffix == '.drt' else None).to_dict()
+                          timeline_id=sequence.id if sequence and path.suffix == '.drt' else None).to_dict()
         except ResolveBlockers as exc:
             return {"succeeded": False, "error": str(exc), "blockers": dict(exc.counts), "details": exc.details}
         except (ValueError, OSError) as exc:

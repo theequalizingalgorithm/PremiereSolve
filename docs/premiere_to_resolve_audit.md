@@ -27,6 +27,13 @@ timeline, the 47-frame nest as a compound and 14 multicams. The extra Premiere
 source named `Multicam` is not in that DRT. Both failed 0.3.9 archives contain
 only the two stacked video edits in the nest, not the main edit.
 
+Across all containers the working DRT has 394 multicam video placements, but
+its 2,320 audio placements reference 2,281 audio pool clips and 39 video pool
+clips by placement count, not multicam outputs. It is not a control for
+switchable multicam audio. George and Evan supply single-selector examples;
+Boomers supplies two stereo compound cuts with selector words 0x4001/0x4002.
+Check routing and individual microphones separately from camera switching.
+
 The 23.976 and 24 fps sequence setup records are generated from dimensions
 and rate, not copied from a private project. Both regenerated nested archives
 match the working MTG timeline's 359-byte setup. The original failed exports
@@ -109,7 +116,8 @@ The larger fixture is a **different** project from the two-edit desktop test.
 The archive audit improved from 22 to 31 of 41 individual timelines after
 correcting mixed-rate tails and recording origins, then to 32 after mapping clip volume.
 Its full DRP remains blocked. Review 38 overlong source trims, two-output multicam
-routing, missing camera selections, nested outputs, two generators and a clip reverb.
+routing, two missing camera selections, 48 ambiguous or unassigned audio outputs,
+two Shape graphics and a clip reverb. Four explicit nested outputs pass preflight.
 
 For negative GoPro trims, require a matching media and sequence rate,
 contiguous video spans covering exactly the recording duration, and a
@@ -214,7 +222,9 @@ of one frame and blue for unknown colors. Marker encoding requires `zstandard`
 CLI export requires `--allow-lossy`. The desktop keeps
 the XML and reports archive failures independently.
 
-Before saving, the writer reopens a temporary archive and compares media IDs,
+Before saving, the writer reparses the staged XML and checks folder ownership,
+reciprocal selection groups, active grade versions, marker owners, channel
+bindings, and multicam selections against the referenced source tracks. It compares media IDs,
 paths, timeline dimensions, rate, track placements and source trims. Tests
 also inspect the binary link and selector fields, the container references,
 an unused child-bin source, and a nonzero origin at 24000/1001 fps.

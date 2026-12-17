@@ -19,6 +19,7 @@ from premieresolve.model import ClipKind, MediaAsset, Project, Sequence, Time
 from premieresolve.readers.premiere import TICKS_PER_SECOND
 from premieresolve.readers.resolve import _effect_blocks, read_resolve_project
 from premieresolve.readers.resolve_markers import _fields
+from premieresolve.readers.resolve_audio import _audio_payload, _field_bytes
 from premieresolve.readers.resolve_audio import decode_selector_address, read_audio_selector_words, read_keyed_dictionary
 from premieresolve.writers.resolve_codec import dictionary, envelope, fields, locator, marker_blob, selector
 from premieresolve.writers.resolve_codec import channel_vector, sequence_setup, sequence_version, timeline_media
@@ -69,7 +70,9 @@ def _rate(rate):
 def _project(name, sequence, handles, pool, master, gallery):
     system_id = uuid4().hex[:12].upper()
     settings = {2: sequence.width, 3: sequence.height, 8: 14, 28: 256, 29: 192}
-    if sequence.frame_rate == Fraction(24000, 1001):
+    if sequence.frame_rate == 24:
+        settings[69] = b'24'
+    elif sequence.frame_rate == Fraction(24000, 1001):
         settings.update({15: 46, 69: b'23.976'})
     elif sequence.frame_rate == Fraction(30000, 1001):
         settings[69] = b'29.97'
@@ -220,7 +223,8 @@ def _timing(clip, asset, rate, audio):
     duration = end - start
     if duration <= 0 or finish != trim + duration:
         raise ValueError(f'{clip.id}: unsupported retime or invalid duration')
-    if audio and clip.selected_audio_lane and clip.kind == ClipKind.MULTICAM:
+    if audio and (clip.kind == ClipKind.NESTED_SEQUENCE or
+                  (clip.selected_audio_lane and clip.kind == ClipKind.MULTICAM)):
         extent = asset.frame_count / asset.video_frame_rate
     elif audio:
         if asset.recording_channel_index is not None and clip.selected_audio_channels != (0,):
@@ -699,18 +703,29 @@ def _prepare_sources(project, root_ids, report, *, review=False):
                         if track.kind == 'audio':
                             clip = replace(clip, selected_audio_lane=_audio_lane(child, clip, report if review else None))
                         elif clip.selected_video_angle is None:
-                            lanes = [lane for lane in child.tracks if lane.kind == 'video' and lane.clips]
+                            lanes = [lane for lane in child.tracks if lane.kind == 'video' and lane.enabled
+                                     and not lane.muted and any(item.enabled for item in lane.clips)]
                             if len(lanes) != 1:
                                 raise ValueError('Missing multicam video angle')
                             clip = replace(clip, selected_video_angle=f'{clip.multicam_source_id}:angle:{lanes[0].index}')
                             report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'sole-angle',
-                                'No selected angle; used the only populated video lane.', clip.id))
+                                'No selected angle; used the only enabled, populated video lane.', clip.id))
                         elif not any(lane.kind == 'video' and clip.selected_video_angle ==
                                      f'{clip.multicam_source_id}:angle:{lane.index}' for lane in child.tracks):
                             raise ValueError('Missing multicam video angle')
                     elif clip.kind == ClipKind.NESTED_SEQUENCE:
-                        if track.kind != 'video' or clip.nested_sequence_id not in children:
+                        if clip.nested_sequence_id not in children:
                             raise ValueError('Unresolved nested sequence output')
+                        if track.kind == 'audio':
+                            child = children[clip.nested_sequence_id]
+                            lanes = [lane for lane in child.tracks if lane.kind == 'audio']
+                            if (not lanes or clip.sequence_output_channels not in ((0,), (1,), (0, 1)) or
+                                    any(output > 1 for lane in lanes for side, outputs in lane.direct_audio_matrix
+                                        for output in outputs)):
+                                raise ValueError('Unresolved nested sequence output')
+                            clip = replace(clip, selected_audio_channels=clip.sequence_output_channels)
+                            report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'compound-audio',
+                                'Compound stereo output selected. Check the child mix and channel order.', clip.id))
                     elif clip.kind == ClipKind.TITLE and clip.title_text and clip.title_text.strip():
                         report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'title-style',
                             'Editable text uses Resolve Rich styling, not the original graphic design.', clip.id))
@@ -729,7 +744,27 @@ def _prepare_sources(project, root_ids, report, *, review=False):
             tracks.append(replace(track, clips=tuple(clips)))
         prepared[sequence.id] = replace(sequence, tracks=tuple(tracks), markers=_frame_markers(sequence, report))
     if errors:
-        raise ResolveBlockers(errors)
+        failure = ResolveBlockers(errors)
+        locations = {clip.id: (sequence, track, clip) for sequence in project.sequences
+                     for track in sequence.tracks for clip in track.clips}
+        for detail in failure.details:
+            if detail['clip_id'] not in locations:
+                continue
+            sequence, track, clip = locations[detail['clip_id']]
+            detail.update(sequence=sequence.name, track_kind=track.kind, track_number=track.index + 1,
+                          record_frame=str(clip.record_start.in_rate(sequence.frame_rate)),
+                          instance_name=clip.instance_name, source_id=_reference(clip))
+            if clip.sequence_output_channels:
+                detail['outputs_zero_based'] = list(clip.sequence_output_channels)
+            if detail['reason'] == 'trim exceeds the source duration':
+                asset = media[clip.media_id]
+                audio = track.kind == 'audio'
+                rate = asset.audio_sample_rate if audio else asset.video_frame_rate
+                detail.update(source_path=asset.path, unit='samples' if audio else 'frames',
+                              source_rate=str(rate), requested_end=str(clip.source_out.in_rate(rate)),
+                              available_end=asset.audio_frame_count if audio else asset.frame_count,
+                              action='Check the original media link and source duration in Premiere before re-exporting.')
+        raise failure
     return [prepared[key] for key in root_ids], {key: prepared[item.id] for key, item in children.items()}
 
 
@@ -832,21 +867,97 @@ def _edits(sequence, ids, nested_ids):
             for track in sorted(sequence.tracks, key=lambda item: (item.kind, item.index)) for clip in track.clips]
 
 
+def _verify_links(container):
+    links = {}
+    for item in container.findall('./*/Element/Sm2TiTrack/Items/Element/*'):
+        if item.tag not in ('Sm2TiVideoClip', 'Sm2TiAudioClip', 'Sm2TiGenerator'):
+            continue
+        payload = _field_bytes(_audio_payload(item.findtext('FieldsBlob')), 1)
+        if item.tag != 'Sm2TiGenerator':
+            payload = _field_bytes(payload, 1)
+        groups = [value for number, wire, value in _fields(payload) if number == 1 and wire == 2]
+        peers = read_keyed_dictionary(groups[0]) if groups else {}
+        identity = item.get('DbId')
+        if (not identity or len(groups) > 1 or len(set(peers.values())) != len(peers)
+                or identity in peers.values() or set(peers) != {str(index) for index in range(len(peers))}):
+            raise ValueError('Invalid Resolve linked selection')
+        links[identity] = frozenset(peers.values()) | {identity}
+    for members in links.values():
+        if any(links.get(peer) != members for peer in members):
+            raise ValueError('Incomplete or nonreciprocal Resolve linked selection')
+
+
+def _verify_audio_groups(item):
+    base = _field_bytes(_audio_payload(item.findtext('FieldsBlob')), 1)
+    if item.tag != 'Sm2MpAudioClip':
+        base = _field_bytes(base, 1)
+    if item.tag in ('Sm2MpAudioClip', 'Sm2MpVideoClip'):
+        audio = item.find('EmbeddedAudioVec/Element/BtAudioInfo')
+        if audio is None:
+            if item.tag == 'Sm2MpAudioClip' or any(number == 5 for number, wire, value in _fields(base)):
+                raise ValueError('Missing Resolve embedded audio owner')
+            return
+        owner = audio.get('DbId')
+        tracks = read_keyed_dictionary(bytes.fromhex(audio.findtext('TracksBA', '')))
+        count = read_keyed_dictionary(tracks.get('0') or b'').get('NumChannels')
+    else:
+        owner = item.get('DbId')
+        count = int(item.findtext('.//NumOutputAudioChannels', '0'))
+    groups = read_keyed_dictionary(_field_bytes(base, 5))
+    if not owner or not isinstance(count, int) or count < 1 or not groups:
+        raise ValueError('Invalid Resolve audio group owner or width')
+    for group in groups.values():
+        channels = read_keyed_dictionary(read_keyed_dictionary(group).get('ChannelVecBA') or b'')
+        if not channels or set(channels) != {str(index) for index in range(len(channels))}:
+            raise ValueError('Invalid Resolve channel slots')
+        for entry in channels.values():
+            channel = read_keyed_dictionary(entry)
+            index = channel.get('ChannelIdx', 0)
+            if channel.get('MediaRef') != owner or not isinstance(index, int) or not 0 <= index < count:
+                raise ValueError('Invalid Resolve audio channel binding')
+
+
 def _verify_graph(documents):
     records = {}
     for root in documents.values():
         for item in root.iter():
+            if item.tag in ('ListMgt::LmVersionTable', 'ListMgt__LmVersionTable'):
+                active = item.findtext('pActive')
+                if not active or active not in {version.get('DbId') for version in item.findall('Locals/Element/*')}:
+                    raise ValueError('Invalid Resolve active grade version')
             identity = item.get('DbId')
             if identity is not None:
                 if not identity or identity in records:
                     raise ValueError('Duplicate or empty Resolve record identity')
                 records[identity] = item.tag
-    handles = [entry.text for entry in documents['project.xml'].findall('TimelineHandleVec/Element')]
+    project = documents['project.xml']
+    pool = project.find('MediaPool/Sm2MediaPool')
+    master = documents.get('MediaPool/Master/MpFolder.xml')
+    if (pool is None or master is None or not pool.get('DbId') or not master.get('DbId') or
+            read_keyed_dictionary(bytes.fromhex(pool.findtext('FieldsBlob', ''))).get('RootFolderRef') != master.get('DbId')):
+        raise ValueError('Invalid Resolve media pool root')
+    for member, folder in documents.items():
+        if folder.tag != 'Sm2MpFolder':
+            continue
+        parent = documents.get(member.rsplit('/', 2)[0] + '/MpFolder.xml')
+        if (folder.findtext('MediaPool') != pool.get('DbId') or
+                (folder is not master and (parent is None or folder.findtext('MpFolder') != parent.get('DbId')))):
+            raise ValueError('Invalid Resolve folder hierarchy')
+    for blob in project.iter('Sm2SequenceLockableBlob'):
+        if records.get(blob.findtext('BlobOwner')) != 'Sm2Sequence':
+            raise ValueError('Invalid Resolve marker owner')
+    handles = [entry.text for entry in project.findall('TimelineHandleVec/Element')]
     timelines = set()
     containers = set()
+    angles = {}
+    selections = []
     for root in documents.values():
         if root.tag != 'Sm2MpFolder':
             continue
+        for item in root.findall('MediaVec/Element/*'):
+            if item.findtext('MpFolder') != root.get('DbId'):
+                raise ValueError('Invalid Resolve media folder owner')
+            _verify_audio_groups(item)
         for item in root.iter('Sm2MpTimelineClip'):
             handle = item.find('TimelineSharedHandle/Sm2Timeline')
             if handle is None or handle.findtext('MpTimelineClip') != item.get('DbId'):
@@ -865,12 +976,34 @@ def _verify_graph(documents):
             if not reference or reference in containers or container is None or container.get('DbId') != reference:
                 raise ValueError('Missing or shared Resolve sequence container')
             containers.add(reference)
+            _verify_links(container)
             for track in container.iter('Sm2TiTrack'):
                 if track.findtext('Sequence') != sequence.get('DbId'):
                     raise ValueError('Invalid Resolve track owner')
+                if owner.tag == 'Sm2MpMulticamClip':
+                    angle = read_keyed_dictionary(bytes.fromhex(track.findtext('FieldsBlob', ''))).get('AngleId')
+                    key = owner.get('DbId'), track.findtext('Type'), angle
+                    if not angle or key in angles:
+                        raise ValueError('Missing or duplicate Resolve multicam angle')
+                    angles[key] = 1 if track.findtext('SubType') == '1' else 2
+                for clip in track.findall('Items/Element/*'):
+                    source = clip.findtext('MediaRef')
+                    if records.get(source) != 'Sm2MpMulticamClip':
+                        continue
+                    base = _field_bytes(_audio_payload(clip.findtext('FieldsBlob')), 1)
+                    selected = _field_bytes(base, 3).decode('utf-8')
+                    channel = 0
+                    if clip.tag == 'Sm2TiAudioClip':
+                        word, = read_audio_selector_words(clip.findtext('VirtualAudioTrackBA'))
+                        linked, group, channel = decode_selector_address(word)
+                        if linked or group != 0:
+                            raise ValueError('Invalid Resolve multicam selector group')
+                    selections.append(((source, track.findtext('Type'), selected), channel))
             if any(records.get(entry.text) not in ('Sm2MpVideoClip', 'Sm2MpAudioClip', 'Sm2MpCompoundClip',
                                                    'Sm2MpMulticamClip') for entry in container.iter('MediaRef')):
                 raise ValueError('Unresolved Resolve placement media reference')
+    if any(not 0 <= channel < angles.get(key, 0) for key, channel in selections):
+        raise ValueError('Unresolved Resolve multicam angle or lane channel')
     if len(handles) != len(timelines) or set(handles) != timelines:
         raise ValueError('Invalid Resolve timeline handle inventory')
     if len(containers) != sum(name.startswith('SeqContainer/') for name in documents):
@@ -1086,7 +1219,6 @@ def write_resolve_project(project: Project, output: str | Path, *, source_warnin
         return report
     try:
         documents, ids, nested_ids, originals = _documents(project, roots, assets, target == 'drp', children)
-        _verify_graph(documents)
     except (struct.error, OverflowError) as exc:
         raise ValueError('Resolve metadata exceeds supported field sizes') from exc
     header = b'<?xml version="1.0" encoding="UTF-8"?>\n<!--DbAppVer="20.3.2.0009" DbPrjVer="15"-->\n'
@@ -1095,6 +1227,13 @@ def write_resolve_project(project: Project, output: str | Path, *, source_warnin
         with ZipFile(staged, 'w', compression=ZIP_DEFLATED) as archive:
             for member, root in documents.items():
                 archive.writestr(member, header + ET.tostring(root, encoding='utf-8'))
+        with ZipFile(staged) as archive:
+            try:
+                for member in documents:
+                    documents[member] = ET.fromstring(archive.read(member).replace(b'::', b'__'))
+            except ET.ParseError as exc:
+                raise ValueError('Resolve read-back found invalid archive XML') from exc
+        _verify_graph(documents)
         _verify(staged, originals, assets, ids, nested_ids)
         _publish_archive(staged, path, documents)
     report.output_path = str(path)
