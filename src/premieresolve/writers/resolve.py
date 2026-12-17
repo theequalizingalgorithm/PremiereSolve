@@ -1,6 +1,7 @@
 """Independent Resolve 20 archive writer for editorial timelines and their sources."""
 from collections import Counter
 from dataclasses import replace
+from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
 import re
@@ -22,7 +23,7 @@ from premieresolve.readers.resolve_markers import _fields
 from premieresolve.readers.resolve_audio import _audio_payload, _field_bytes
 from premieresolve.readers.resolve_audio import decode_selector_address, read_audio_selector_words, read_keyed_dictionary
 from premieresolve.writers.resolve_codec import dictionary, envelope, fields, locator, marker_blob, selector
-from premieresolve.writers.resolve_codec import channel_vector, sequence_setup, sequence_version, timeline_media
+from premieresolve.writers.resolve_codec import channel_vector, output_setup, sequence_setup, sequence_version, timeline_media
 from premieresolve.writers.resolve_effects import compose_motion, filters, resolve_motion, static_rotation
 from premieresolve.writers.resolve_grades import input_lut, lut_body
 from premieresolve.writers.resolve_transitions import placement
@@ -67,19 +68,39 @@ def _rate(rate):
     return struct.pack('<dd', float(rate), 0)
 
 
+def _gallery(identity):
+    gallery = _record('Gallery::GyGallery', identity, FieldsBlob=None)
+    view = _record('Gallery::GyView', FieldsBlob=dictionary(CreateTime=datetime.now()),
+                   Stills=None, OneStillPerScene='false', TraceTimeline='false', SortType=0,
+                   ViewName=None, LockSysId=None, DbSavedTime=0)
+    _append(_add(gallery, 'Views'), view)
+    memory = _record('Gallery::GyMemView', FieldsBlob=None)
+    slots = _add(memory, 'Memories')
+    for _ in range(26):
+        _append(slots, _record('Gallery::GyStillRef', FieldsBlob=None, Label=None, TrackIdx=0,
+                               SceneIdx=0, CreateTime=None, Type=0, MasterHint=None, Ref0=None, Ref1=None))
+    _add(gallery, 'MemoryView').append(memory)
+    _populate(gallery, LockSysId=None, DbSavedTime=0)
+    return gallery
+
+
 def _project(name, sequence, handles, pool, master, gallery):
     system_id = uuid4().hex[:12].upper()
     settings = {2: sequence.width, 3: sequence.height, 8: 14, 28: 256, 29: 192}
+    for key in (43, 45):
+        settings[key] = dictionary(UniqueId=_id(), ID=100, DbType='SmPTZRPreset')
+    if sequence.frame_rate in (24, Fraction(24000, 1001)):
+        settings[235] = output_setup(sequence.width, sequence.height, sequence.frame_rate)
     if sequence.frame_rate == 24:
         settings[69] = b'24'
     elif sequence.frame_rate == Fraction(24000, 1001):
         settings.update({15: 46, 69: b'23.976'})
     elif sequence.frame_rate == Fraction(30000, 1001):
         settings[69] = b'29.97'
-    metadata = dict(RenderCacheVersion=1, ProjectFeatures=3, ProjectDbMigrationState=3,
+    metadata = dict(TextRenderItemVecBA=None, GalleryRef=gallery or _id(), ProjectFeatures=3, ProjectDbMigrationState=3,
                     IsProjectAgeInMicroSecs=True, FusionSizingVersion=2)
     if gallery:
-        metadata['GalleryRef'] = gallery
+        metadata['RenderCacheVersion'] = 1
     root = _record('SM_Project', FieldsBlob=dictionary(**metadata), LockId=None, User=_id(),
                    Folder=None, UserId=-1, SysId=system_id, ProjectId=0, UpToDate='true',
                    OrigProjUpToDate='true', RevivalTaskSetID=-1, PlayHeadsSplitDisplay='false',
@@ -96,13 +117,13 @@ def _project(name, sequence, handles, pool, master, gallery):
     config = dictionary(SetupBA=envelope(fields(settings), version=1))
     common = _record('SM_Config', FieldsBlob=config, User=None, ConfigId=0,
                      UserId=0, ProjId=0, SsnId=0, Name='Converted.Cfg', LockSysId=None, DbSavedTime=0)
+    system_fields = None
     if not gallery:
         systems = struct.pack('>III', 1, 1, 24) + system_id.encode('utf-16-be') + bytes(4)
         data = envelope(fields({2: systems, 4: 1, 6: 0}), version=1)
-        _add(common, 'MultiSysData').append(_record('Sm2MultiSysData', FieldsBlob=dictionary(DataBA=data),
-                                                    LockSysId=None, DbSavedTime=0))
-    else:
-        _add(common, 'MultiSysData')
+        system_fields = dictionary(DataBA=data)
+    _add(common, 'MultiSysData').append(_record('Sm2MultiSysData', FieldsBlob=system_fields,
+                                                LockSysId=None, DbSavedTime=0))
     _add(root, 'CommonConfig').append(common)
     _populate(root, DeletedSsnList=None, IsADeliverableProject='false', DeliverableProjectEDLStr=None,
               DeliverableSessionName=None, NumReader=0,
@@ -132,8 +153,16 @@ def _pool_item(tag, identity, name, folder, blob):
                    PinsBA=None, VirtualAudioTracksBA=None)
 
 
+def _source_timecode(asset):
+    rate = asset.video_frame_rate
+    frames = round((asset.start_time or 0) * rate)
+    seconds, frame = divmod(frames, round(rate))
+    minutes, second = divmod(seconds, 60)
+    hour, minute = divmod(minutes, 60)
+    return f'{hour % 24:02}:{minute:02}:{second:02}:{frame:02}'
+
+
 def _media(asset: MediaAsset, identity, folder, rate):
-    path = locator(asset.path or '')
     audio_id = _id()
     channel = asset.recording_channel_index
     name = asset.name
@@ -175,9 +204,10 @@ def _media(asset: MediaAsset, identity, folder, rate):
         geometry = dictionary(UniqueId=_id(), DbType='BtGeometry', Resolution=size,
                               StoredResolution2=size, OutputResolution=size)
         time = dictionary(UniqueId=_id(), DbType='BtVideoTime', FrameRate=_rate(asset.video_frame_rate),
-                          NumFrames=asset.frame_count, StartFrame=0)
+                          NumFrames=asset.frame_count, StartFrame=0, Timecode=_source_timecode(asset))
         _populate(item, MatteVec=None, AudioSource='AUDIO_SOURCE_EMBEDDED', PTZRPresetType=0, SlateTC=-68719476737)
-        _add(item, 'Video').append(_record('BtVideoInfo', FieldsBlob=None, Clip=path, Time=time,
+        _add(item, 'Video').append(_record('BtVideoInfo', FieldsBlob=None,
+            Clip=locator(asset.path or '', video_id=_id()), Time=time,
             Geometry=geometry, Radiometry=None, Proxy=dictionary(UniqueId=_id(), DbType='BtVideoProxy'),
             VideoMetadata=dictionary(UniqueId=_id(), DbType='BtVideoMetadata'), MediaMetadata=None,
             Type='STANDARD_CLIP', Eye='SUB_TRACK_MONO'))
@@ -189,7 +219,7 @@ def _media(asset: MediaAsset, identity, folder, rate):
                            StartTime=float(asset.start_time or 0), SampleRate=asset.audio_sample_rate,
                            NumChannels=asset.audio_channel_count, Duration=asset.audio_frame_count)
         _append(_add(item, 'EmbeddedAudioVec'), _record('BtAudioInfo', audio_id, FieldsBlob=None,
-                Clip=path, TracksBA=dictionary(**{'0': track}), MediaMetadata=None))
+                Clip=locator(asset.path or '', embedded=video), TracksBA=dictionary(**{'0': track}), MediaMetadata=None))
     return item
 
 
@@ -358,7 +388,7 @@ def _transition(spec, origin):
                    AlignmentType=spec.alignment, Position=spec.position)
 
 
-def _timeline(sequence: Sequence, folder, assets, ids, groups, *, source=None, selected_outputs=()):
+def _timeline(sequence: Sequence, folder, assets, ids, groups, *, source=None, selected_outputs=(), profile=None):
     rate = sequence.frame_rate
     if rate not in (24, Fraction(24000, 1001), Fraction(30000, 1001)):
         raise ValueError('Resolve archive profile requires 24, 23.976 or 29.97 fps')
@@ -442,8 +472,9 @@ def _timeline(sequence: Sequence, folder, assets, ids, groups, *, source=None, s
         timeline = _record('Sm2Timeline', handle, FieldsBlob=None, Name=sequence.name, MpTimelineClip=item.get('DbId'))
     _populate(item, MatteVec=None, AudioSource='AUDIO_SOURCE_EMBEDDED', PTZRPresetType=0, SlateTC=-68719476737)
     settings = dict(SeqRef=container_id, IsRenderCacheBAVersioned=True)
-    if rate in (24, Fraction(24000, 1001)):
-        settings['SequenceSetup'] = sequence_setup(sequence.width, sequence.height, rate)
+    setup = profile if sequence.is_multicam and profile is not None else sequence
+    if setup.frame_rate in (24, Fraction(24000, 1001)):
+        settings['SequenceSetup'] = sequence_setup(setup.width, setup.height, setup.frame_rate)
     if source:
         settings['SequenceType'] = 2 if sequence.is_multicam else 1
     if not source or not sequence.is_multicam:
@@ -788,6 +819,7 @@ def _documents(project, roots, assets, full, children):
     timeline_folders = {}
     pending = list(project.bins) if full else []
     folder_ids = {item.id: _id() for item in pending}
+    sibling_counts = Counter()
     while pending:
         ready = [item for item in pending if not item.parent_id or folder_ids.get(item.parent_id) in locations]
         if not ready:
@@ -796,7 +828,8 @@ def _documents(project, roots, assets, full, children):
             parent = folder_ids[item.parent_id] if item.parent_id else master
             identity = folder_ids[item.id]
             safe = re.sub(r'[/\\:\x00-\x1f]', '_', item.name)[:48]
-            folder(identity, item.name, parent, f'{locations[parent][0]}/{len(folders)-1:03}_{safe}')
+            folder(identity, item.name, parent, f'{locations[parent][0]}/{sibling_counts[parent]:03}_{safe}')
+            sibling_counts[parent] += 1
             for asset_id in item.asset_ids:
                 if asset_id in destinations and destinations[asset_id] != identity:
                     raise ValueError('Multiple bin memberships require media aliases')
@@ -827,7 +860,8 @@ def _documents(project, roots, assets, full, children):
     for key, child in children.items():
         destination = timeline_folders.get(child.id, master)
         item, identity, container = _timeline(child, destination, references, ids, project.sync_groups,
-                                              source=key, selected_outputs=selected_outputs.get(key, ()))
+                                              source=key, selected_outputs=selected_outputs.get(key, ()),
+                                              profile=None if full else roots[0])
         _append(locations[destination][1], item)
         containers[f'SeqContainer/{container.get("DbId")}.xml'] = container
         nested_ids[key] = identity
@@ -841,15 +875,15 @@ def _documents(project, roots, assets, full, children):
         containers[f'SeqContainer/{container.get("DbId")}.xml'] = container
         originals[timeline.find('TimelineSharedHandle/Sm2Timeline/Sequence/Sm2Sequence').get('DbId')] = sequence
     name = project.name if full else roots[0].name
-    documents = {'project.xml': _project(name, roots[0], handles, pool, master, gallery), **folders, **containers}
+    documents = {'project.xml': _project(name, roots[0], handles, pool, master, gallery),
+                 **dict(sorted(folders.items())), **containers}
     blobs = documents['project.xml'].find('LockableBlobMap/Sm2LockableBlobMap/LocableBlobSet')
     for owner, item in originals.items():
         if item.markers:
             _append(blobs, _record('Sm2SequenceLockableBlob', FieldsBlob=marker_blob(item.markers, item.frame_rate),
                                    BlobOwner=owner, DbSavedTime=0))
     if full:
-        documents['Gallery.xml'] = _record('Gallery::GyGallery', gallery, FieldsBlob=None,
-                                          Views=None, MemoryView=None, LockSysId=None, DbSavedTime=0)
+        documents['Gallery.xml'] = _gallery(gallery)
     return documents, ids, nested_ids, originals
 
 
@@ -917,7 +951,23 @@ def _verify_audio_groups(item):
                 raise ValueError('Invalid Resolve audio channel binding')
 
 
-def _verify_graph(documents):
+def _verify_media_descriptors(item):
+    video = item.find('Video/BtVideoInfo')
+    for descriptor in item.iter():
+        if descriptor.tag not in ('BtVideoInfo', 'BtAudioInfo'):
+            continue
+        payload = _audio_payload(descriptor.findtext('Clip'))
+        values = {number: value for number, wire, value in _fields(payload)}
+        if not values.get(1) or not values.get(2) or values.get(18) != (16384 if video is not None else 32768):
+            raise ValueError('Invalid Resolve media locator')
+        if descriptor is video:
+            timing = read_keyed_dictionary(bytes.fromhex(video.findtext('Time', '')))
+            if (values.get(6) != values[2] or not isinstance(values.get(7), bytes) or len(values[7]) != 36
+                    or not timing.get('Timecode')):
+                raise ValueError('Incomplete Resolve video descriptor')
+
+
+def _verify_graph(documents, *, full=None):
     records = {}
     for root in documents.values():
         for item in root.iter():
@@ -931,7 +981,36 @@ def _verify_graph(documents):
                     raise ValueError('Duplicate or empty Resolve record identity')
                 records[identity] = item.tag
     project = documents['project.xml']
+    systems = project.findall('CommonConfig/SM_Config/MultiSysData/Sm2MultiSysData')
+    if len(systems) != 1 or not systems[0].get('DbId'):
+        raise ValueError('Missing Resolve system configuration')
+    metadata = read_keyed_dictionary(bytes.fromhex(project.findtext('FieldsBlob', '')))
+    gallery_id = metadata.get('GalleryRef')
+    if not gallery_id or 'TextRenderItemVecBA' not in metadata:
+        raise ValueError('Missing Resolve project metadata')
+    gallery = documents.get('Gallery.xml')
+    if full is not None and (full != (gallery is not None) or full != ('RenderCacheVersion' in metadata)):
+        raise ValueError('Invalid Resolve archive gallery profile')
+    if gallery is not None or 'RenderCacheVersion' in metadata:
+        if not gallery_id or gallery is None or gallery.get('DbId') != gallery_id:
+            raise ValueError('Invalid Resolve gallery reference')
+        views = gallery.findall('Views/Element/*')
+        slots = gallery.findall('MemoryView/*/Memories/Element/*')
+        if (len(views) != 1 or not views[0].get('DbId') or len(slots) != 26 or
+                any(not slot.get('DbId') or slot.tag.replace('::', '__') != 'Gallery__GyStillRef' for slot in slots)):
+            raise ValueError('Invalid Resolve gallery view or memory slots')
     pool = project.find('MediaPool/Sm2MediaPool')
+    config = read_keyed_dictionary(bytes.fromhex(project.findtext('CommonConfig/SM_Config/FieldsBlob', '')))
+    setup = config.get('SetupBA') or b''
+    if len(setup) < 9 or setup[:9] != struct.pack('>IIB', 1, len(setup) - 8, 128):
+        raise ValueError('Invalid Resolve project setup envelope')
+    settings = {number: value for number, wire, value in _fields(setup[9:])}
+    presets = [read_keyed_dictionary(settings.get(key, b'')) for key in (43, 45)]
+    if (any(preset.get('DbType') != 'SmPTZRPreset' or preset.get('ID') != 100 or not preset.get('UniqueId')
+            for preset in presets) or presets[0]['UniqueId'] == presets[1]['UniqueId']):
+        raise ValueError('Invalid Resolve sizing presets')
+    if settings.get(69) in (b'24', b'23.976') and len(settings.get(235, b'')) != 196:
+        raise ValueError('Missing Resolve project output setup')
     master = documents.get('MediaPool/Master/MpFolder.xml')
     if (pool is None or master is None or not pool.get('DbId') or not master.get('DbId') or
             read_keyed_dictionary(bytes.fromhex(pool.findtext('FieldsBlob', ''))).get('RootFolderRef') != master.get('DbId')):
@@ -957,6 +1036,8 @@ def _verify_graph(documents):
         for item in root.findall('MediaVec/Element/*'):
             if item.findtext('MpFolder') != root.get('DbId'):
                 raise ValueError('Invalid Resolve media folder owner')
+            if item.tag in ('Sm2MpVideoClip', 'Sm2MpAudioClip'):
+                _verify_media_descriptors(item)
             _verify_audio_groups(item)
         for item in root.iter('Sm2MpTimelineClip'):
             handle = item.find('TimelineSharedHandle/Sm2Timeline')
@@ -971,6 +1052,10 @@ def _verify_graph(documents):
             if sequence is None or sequence.findtext('Parent') != owner.get('DbId'):
                 raise ValueError('Invalid Resolve sequence parent')
             metadata = read_keyed_dictionary(bytes.fromhex(sequence.findtext('FieldsBlob', '')))
+            if gallery is None and owner.tag != 'Sm2MpCompoundClip' and 235 in settings:
+                profile = metadata.get('SequenceSetup') or b''
+                if len(profile) != 359 or profile[140:336] != settings[235]:
+                    raise ValueError('Inconsistent Resolve timeline output setup')
             reference = metadata.get('SeqRef')
             container = documents.get(f'SeqContainer/{reference}.xml')
             if not reference or reference in containers or container is None or container.get('DbId') != reference:
@@ -1233,7 +1318,7 @@ def write_resolve_project(project: Project, output: str | Path, *, source_warnin
                     documents[member] = ET.fromstring(archive.read(member).replace(b'::', b'__'))
             except ET.ParseError as exc:
                 raise ValueError('Resolve read-back found invalid archive XML') from exc
-        _verify_graph(documents)
+        _verify_graph(documents, full=target == 'drp')
         _verify(staged, originals, assets, ids, nested_ids)
         _publish_archive(staged, path, documents)
     report.output_path = str(path)

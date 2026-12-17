@@ -4,6 +4,7 @@ from queue import Queue
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from zipfile import ZipFile
 
 from premieresolve.converters.sequence_selection import select_editorial_sequence
 from premieresolve.converters.resolve_plan import plan_resolve
@@ -11,6 +12,8 @@ from premieresolve.desktop import PremiereSolveWindow
 from premieresolve.model import ClipKind
 from premieresolve.readers.premiere import TICKS_PER_SECOND, read_premiere_project
 from premieresolve.readers.resolve import read_resolve_project
+from premieresolve.readers.resolve_audio import read_keyed_dictionary
+from premieresolve.readers.resolve_markers import _fields
 from premieresolve.writers.premiere import write_premiere_project
 
 
@@ -18,6 +21,7 @@ REFERENCES = Path(__file__).resolve().parents[1] / "docs" / "refernce tests"
 BOOMERS = REFERENCES / "BIG TESTA" / "92 boomers apply for jobs.drp"
 MTG = REFERENCES / "BIG TESTA" / "MTG_V8_CS_0830.prproj"
 MTG_EDIT = REFERENCES / 'MTGGoProWmarkers and Gameplay.prproj'
+MTG_WORKING = REFERENCES / 'MTG_V25A_ALL_RECORDINGS.drt'
 EVAN = REFERENCES / "EVAN_V7"
 EDIT = "evan multicam edit test"
 
@@ -29,6 +33,30 @@ def _timing(clip):
 
 
 class NativeReferenceTests(unittest.TestCase):
+    def _compare_mtg_profile(self, path):
+        def folder(source):
+            with ZipFile(source) as archive:
+                return ET.fromstring(archive.read('MediaPool/Master/MpFolder.xml').replace(b'::', b'__'))
+
+        reference = folder(MTG_WORKING)
+        sequence = reference.find('.//Sm2MpTimelineClip//Sm2Sequence')
+        expected = read_keyed_dictionary(bytes.fromhex(sequence.findtext('FieldsBlob')))['SequenceSetup']
+        generated = folder(path)
+        for tag in ('Sm2MpTimelineClip', 'Sm2MpMulticamClip'):
+            for item in generated.iter(tag):
+                sequence = item.find('.//Sm2Sequence')
+                self.assertEqual(read_keyed_dictionary(bytes.fromhex(sequence.findtext('FieldsBlob')))['SequenceSetup'],
+                                 expected)
+        if len(list(generated.iter('BtVideoInfo'))) == 1:
+            for source in (reference, generated):
+                video = source.find('.//BtVideoInfo')
+                locator = {key: value for key, wire, value in _fields(bytes.fromhex(video.findtext('Clip'))[9:])}
+                self.assertEqual(locator[2], locator[6])
+                self.assertEqual(len(locator[7]), 36)
+                self.assertEqual((locator[15], locator[16], locator[18]), (12, 100, 16384))
+                timing = read_keyed_dictionary(bytes.fromhex(video.findtext('Time')))
+                self.assertEqual((timing['NumFrames'], timing['Timecode']), (14460, '00:00:00:00'))
+
     @unittest.skipUnless(MTG_EDIT.is_file(), 'Private two-edit MTG project unavailable')
     def test_desktop_exports_complete_mtg_project_and_both_timelines(self):
         window = PremiereSolveWindow.__new__(PremiereSolveWindow)
@@ -47,6 +75,8 @@ class NativeReferenceTests(unittest.TestCase):
             self.assertEqual(len(summary['timelines']), 2)
             for entry, counts in zip(summary['timelines'], [(492, 2219, 10), (2, 0, 0)], strict=True):
                 self.assertTrue(entry['report']['succeeded'], entry['report'].get('error'))
+                if MTG_WORKING.is_file():
+                    self._compare_mtg_profile(entry['path'])
                 restored = read_resolve_project(entry['path']).project
                 edit, = [item for item in restored.sequences if item.is_editorial]
                 self.assertEqual(edit.name, entry['sequence_name'])

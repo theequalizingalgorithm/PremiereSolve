@@ -724,6 +724,61 @@ class ResolveWriterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'sequence container'):
             _verify_graph(documents)
 
+    def test_drt_project_profile_and_independent_media_locators(self):
+        path = self.folder / 'profile.drt'
+        write_resolve_project(self.project, path, allow_lossy=True)
+        with ZipFile(path) as archive:
+            documents = {name: ET.fromstring(archive.read(name).replace(b'::', b'__')) for name in archive.namelist()}
+        project = documents['project.xml']
+        metadata = read_keyed_dictionary(bytes.fromhex(project.findtext('FieldsBlob')))
+        self.assertTrue(metadata['GalleryRef'])
+        self.assertIsNone(metadata['TextRenderItemVecBA'])
+        self.assertNotIn('RenderCacheVersion', metadata)
+        self.assertNotIn('Gallery.xml', documents)
+        with self.assertRaisesRegex(ValueError, 'gallery profile'):
+            _verify_graph(documents, full=True)
+        folder = documents['MediaPool/Master/MpFolder.xml']
+        video = folder.find('.//BtVideoInfo')
+        audio = folder.find('.//BtAudioInfo')
+        locators = [{number: value for number, wire, value in _fields(bytes.fromhex(item.findtext('Clip'))[9:])}
+                    for item in (video, audio)]
+        self.assertEqual(locators[0][6], 'Café + A.mov'.encode())
+        self.assertEqual(locators[0][2], locators[1][2])
+        self.assertNotIn(7, locators[1])
+        self.assertEqual(read_keyed_dictionary(bytes.fromhex(video.findtext('Time')))['Timecode'], '00:00:00:00')
+        video.find('Clip').text = audio.findtext('Clip')
+        with self.assertRaisesRegex(ValueError, 'video descriptor'):
+            _verify_graph(documents, full=False)
+
+    def test_full_project_initializes_gallery_memory_and_system_records(self):
+        path = self.folder / 'gallery.drp'
+        write_resolve_project(self.project, path, allow_lossy=True)
+        with ZipFile(path) as archive:
+            documents = {name: ET.fromstring(archive.read(name).replace(b'::', b'__')) for name in archive.namelist()}
+        project = documents['project.xml']
+        gallery = documents['Gallery.xml']
+        self.assertEqual(read_keyed_dictionary(bytes.fromhex(project.findtext('FieldsBlob')))['GalleryRef'],
+                         gallery.get('DbId'))
+        view = gallery.find('Views/Element/Gallery__GyView')
+        timestamp = read_keyed_dictionary(bytes.fromhex(view.findtext('FieldsBlob')))['CreateTime']
+        day, millis, spec = struct.unpack('>IIb', timestamp)
+        self.assertGreater(day, 2440587)
+        self.assertLess(millis, 86400000)
+        self.assertEqual(spec, -1)
+        memory = gallery.find('MemoryView/Gallery__GyMemView/Memories')
+        self.assertEqual(len({slot.get('DbId') for slot in memory.iter('Gallery__GyStillRef')}), 26)
+        systems = project.find('CommonConfig/SM_Config/MultiSysData')
+        self.assertEqual(systems.findtext('Sm2MultiSysData/FieldsBlob'), '')
+        for parent, message in ((memory, 'memory slots'), (systems, 'system configuration')):
+            entry = parent[0]
+            parent.remove(entry)
+            with self.assertRaisesRegex(ValueError, message):
+                _verify_graph(documents)
+            parent.insert(0, entry)
+        gallery.set('DbId', 'unrelated')
+        with self.assertRaisesRegex(ValueError, 'gallery reference'):
+            _verify_graph(documents)
+
     def test_unused_media_only_in_full_project(self):
         unused = replace(self.project.assets[0], id='unused', name='B.mov', path='/Volumes/Shoot/B.mov')
         project = replace(self.project, assets=(*self.project.assets, unused), bins=(
@@ -734,6 +789,10 @@ class ResolveWriterTests(unittest.TestCase):
             result = read_resolve_project(path).project
             self.assertEqual(unused.path in {item.path for item in result.assets}, suffix == 'drp')
             if suffix == 'drp':
+                with ZipFile(path) as archive:
+                    self.assertEqual([name for name in archive.namelist() if name.endswith('MpFolder.xml')], [
+                        'MediaPool/Master/000_Shoot/000_.._Extras/MpFolder.xml',
+                        'MediaPool/Master/000_Shoot/MpFolder.xml', 'MediaPool/Master/MpFolder.xml'])
                 extras = next(item for item in result.bins if item.name == '../Extras')
                 self.assertEqual(len(extras.asset_ids), 1)
                 self.assertEqual(extras.parent_id, next(item.id for item in result.bins if item.name == 'Shoot'))

@@ -1,5 +1,6 @@
 """Binary fields used in Resolve media and sequence XML records."""
 import struct
+from datetime import datetime
 from fractions import Fraction
 from pathlib import PurePosixPath, PureWindowsPath
 
@@ -12,7 +13,13 @@ def dictionary(**values) -> bytes:
     result = bytearray(struct.pack('>II', 1, len(values)))
     for key, value in sorted(values.items(), reverse=True):
         result.extend(_sized(key.encode('utf-16-be')))
-        if isinstance(value, bytes):
+        if value is None:
+            kind, payload = 12, struct.pack('>I', 0xffffffff)
+        elif isinstance(value, datetime):
+            day = value.toordinal() + 1721425
+            millis = ((value.hour * 60 + value.minute) * 60 + value.second) * 1000 + value.microsecond // 1000
+            kind, payload = 16, struct.pack('>IIb', day, millis, -1)
+        elif isinstance(value, bytes):
             kind, payload = 12, _sized(value)
         elif isinstance(value, str):
             kind, payload = 10, _sized(value.encode('utf-16-be'))
@@ -70,15 +77,20 @@ def timeline_media(identity, extents, multicam_channels=None):
     return envelope(fields({1: fields({1: source, 2: struct.pack('>qq', 5, -1)})}))
 
 
-def sequence_setup(width, height, rate):
+def output_setup(width, height, rate):
     if rate not in (24, Fraction(24000, 1001)):
         raise ValueError('Unsupported Resolve sequence setup rate')
     fractional = int(rate != 24)
     geometry = struct.pack('>4Q', width, height, 0, 0) + struct.pack('<f', 1)
+    return (struct.pack('>11Q', 5, 43 + fractional, 0, 0, 0, 0, 0, 10, 0, 0, 0) + geometry +
+            struct.pack('>8q', -1, 1, 545, 0, 0, 0, 0, 0) + struct.pack('<ff', .5, .5))
+
+
+def sequence_setup(width, height, rate):
+    output = output_setup(width, height, rate)
+    geometry = struct.pack('>4Q', width, height, 0, 0) + struct.pack('<f', 1)
     timing = (struct.pack('>Q', 6) + geometry +
-              struct.pack('>7q', int(rate), 0, -1, fractional, -2, 1, 0))
-    output = (struct.pack('>11Q', 5, 43 + fractional, 0, 0, 0, 0, 0, 10, 0, 0, 0) + geometry +
-              struct.pack('>8q', -1, 1, 545, 0, 0, 0, 0, 0) + struct.pack('<ff', .5, .5))
+              struct.pack('>7q', int(rate), 0, -1, int(rate != 24), -2, 1, 0))
     options = fields({2: 14, 3: 0, 4: 14, 45: 2, 48: 4, 52: 1})
     return struct.pack('>3Q', 3, 0, 0) + b''.join(
         struct.pack('>Q', len(block)) + block for block in (timing, output, options))
@@ -124,11 +136,15 @@ def marker_blob(markers, rate):
     return dictionary(BlobData=struct.pack('>I', 10001) + _sized(b'\x81' + compressed))
 
 
-def locator(path: str) -> str:
+def locator(path: str, *, video_id=None, embedded=False) -> str:
     source = PureWindowsPath(path) if PureWindowsPath(path).drive else PurePosixPath(path)
     if not source.is_absolute() or not source.name or '\0' in path:
         raise ValueError('Resolve requires an absolute media file path')
-    return envelope(fields({1: str(source.parent).encode(), 2: source.name.encode()})).hex()
+    values = {1: str(source.parent).encode(), 2: source.name.encode(), 15: 12, 16: 100,
+              18: 16384 if video_id or embedded else 32768}
+    if video_id:
+        values.update({6: source.name.encode(), 7: video_id.encode()})
+    return envelope(fields(values)).hex()
 
 
 def selector(channels: tuple[int, ...], *, discrete=False) -> bytes:

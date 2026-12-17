@@ -21,6 +21,50 @@ Keep reports private: they can include paths, marker notes and titles.
 
 ## MTG two-edit import and channel audit
 
+**0.3.10 host result: DRP and both DRTs failed before timeline access.**
+Resolve 20 and 21 were reported on Apple Silicon; exact builds and a native
+crash trace are still unknown. The DRP failed without an error dialog. The
+conversion JSON reports writing files, not a host import. It has 2,905 unique
+placements across 17 sequences (14 at 23.976, three at 29.97), and 262 media
+identities across 128 distinct paths. The reported media, multicam, nested,
+bin-media and link-member references resolve. No machine crash trace is in
+that report. Zero paths found is a relinking issue, not proof of a crash cause.
+
+The 0.3.10 DRP writer left the gallery views, memory view and system data
+empty. The native George, Evan and Boomers DRPs each have a gallery view,
+one memory view with 26 distinct empty still slots, and a system data record
+with an empty payload. The revised writer builds these records with fresh IDs,
+emits the view creation time as a typed date, numbers bin directories per
+parent, and writes child folders before their parent. These are observed
+structural differences, not a confirmed crash fix. DRTs do not contain a
+gallery member, so that change alone cannot explain both DRT failures.
+
+### Differential against MTG V25 and the native Evan DRT
+
+The supplied 0.3.10 archives passed CRC checks (30 DRP members, 19 main DRT,
+three standalone nest DRT). Their project version headers match V25. The
+standalone 47-frame edit has two video placements from one source, no audio
+edits, no multicam, no transitions and no markers. Its source still has an
+embedded audio descriptor. Both cuts have motion filters absent on the V25
+compound; the compound is not an identical standalone host control. The
+standalone editorial setup and render-cache bytes already matched the V25
+editorial record before this change.
+
+| Record | Native evidence | Writer correction |
+| --- | --- | --- |
+| Project dictionary | Both DRTs have `GalleryRef` without a gallery member, a null byte array `TextRenderItemVecBA`, and no `RenderCacheVersion`. | Generate a fresh reference, distinguish null from empty, reserve the cache version and gallery member for DRP. |
+| Configuration | Both DRTs have two independent `SmPTZRPreset` records at fields 43/45 and field 235 equals the 196-byte output section of their editorial setup. | Generate both presets and the matching 24/23.976 output block; check on read-back. |
+| Video locator | All 102 V25 video records repeat the basename, include a locator UUID and have `BtVideoTime.Timecode`. These were missing from 117/117 main DRT and DRP video records and the standalone record. | Generate distinct audio/video descriptors and a nominal non-drop label from the source origin. Keep numeric media timing separate. Drop-frame display is not inferred. |
+| Mixed-rate multicams | All 14 V25 multicams use the editorial setup, including three with independent 29.97 clocks and HD geometry. Evan confirms the split. | In DRTs inherit the editorial setup, retaining actual child rate and resolution. Do not substitute a project profile for an unrelated compound. |
+
+The desktop regression compares regenerated DRT records directly with V25
+when both private fixtures exist. This does not run Resolve. Remaining
+differences include opaque project settings (including field 226), codec and
+radiometry data unavailable offline, motion filters, and audio group layouts.
+No workstation paths, codec guesses, private blobs or reference IDs are used
+as defaults. A matching macOS crash report or Resolve diagnostic log is needed
+to identify the failing import stage rather than infer it from structure.
+
 The smaller Premiere project has 17 sequence objects: two editorial sequences
 and 15 multicam sources. The previously working DRT contains one editorial
 timeline, the 47-frame nest as a compound and 14 multicams. The extra Premiere
