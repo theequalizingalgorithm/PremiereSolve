@@ -2,7 +2,7 @@
 
 The desktop app reads a Premiere project once and includes a `resolve_plan`
 in its private export report. Alongside FCP7 XML it now attempts independent
-DRP export for a single sequence and a DRT for each eligible editorial timeline.
+DRP export for all editorial sequences together and a DRT for each eligible editorial timeline.
 The export folder contains an editable `PremiereSolve Feedback.txt` with summary
 counts and per-timeline outcomes. Raw diagnostics stay in the private JSON.
 To inspect
@@ -45,7 +45,7 @@ sequence outputs. The latter require tracing through the source sequence and
 its routing before assigning physical channels. Never infer a microphone from
 an output index or automatically resynchronize the editor's placements.
 
-## Single-timeline archive writer
+## Native archive writer
 
 The first profile writes a Resolve 20 project document, media pool folders,
 timeline handle, sequence container and tracks from the typed project. No
@@ -54,11 +54,69 @@ includes unused assets. A DRT carries the selected timeline's media in Master.
 Explicit Premiere links are encoded as reciprocal peer IDs; overlapping clips
 alone are not evidence of a link. Native link behavior remains unconfirmed.
 
-Use 24 or 24000/1001 fps, same-rate video, whole-frame cuts, absolute paths,
-known source dimensions and durations, and explicit mono/stereo selections.
-Unsupported track states, nested or multicam sequences, missing source metadata
-and retimes block this profile. Effects, transitions, markers, proxies and
-mixing are omitted. CLI export requires `--allow-lossy`. The desktop keeps
+Use 24, 24000/1001 or 30000/1001 fps timelines, whole-frame video cuts, absolute paths and known
+source dimensions and durations. A 1x cut keeps its media rate separately from
+the timeline clock. Each DRT has one editorial root. Nested video and multicam
+sources have their own sequence containers. A multicam audio output requires
+an unambiguous direct matrix and static balance feeding a mono lane. The writer
+does not guess missing panner values, source angles or physical channels.
+Unresolved routes and unsupported retimes block native export. A failed DRP
+does not prevent the desktop from checking each DRT independently. The writer
+does not silently remove failed timelines to create a partial DRP.
+Empty editorial timelines retain their tracks and clock with a warning. Check
+29.97 playback and timecode display in Resolve; the archive check verifies the
+sequence clock, not the project's timecode display mode.
+
+### Audio measurements and processing order
+
+The private inventory separates clip inserts, track inserts and master effects
+in stack order. Raw values and UI unit labels are distinct: a normalized plugin
+slider labelled dB or ms is not necessarily a physical measurement. Internal
+Volume and matching left/right Channel Volume use `20 log10(value / 0.177827939391)`
+relative to unity. Add that result to `20 log10(source amplitude)` for clip gain.
+Zero amplitude disables the clip rather than writing 0 dB. The report lists
+relative dB in key order, with silence represented by null and its index.
+
+Simple linear ramps from/to silence at the source trim become fade handles.
+Audio edits retain fractional frame positions; read-back compares positions
+at Premiere tick precision. Mixed mono/stereo placements retain selectors.
+Constant Gain, Constant Power and Exponential Fade request 0, +3 and -3 dB
+crossfade presets respectively. Custom Fade requests 0 dB. These are preset
+approximations, not proof of matching curves. Listen across both sides of cuts.
+
+Interior automation, unequal channel levels, active unmapped inserts and
+non-unity mixer faders block native export. Limiter, reverb and restoration
+controls are inventoried, not applied. Verify mappings against paired exports
+with known settings at the same mixer stage before enabling a new processor.
+
+Rich text preserves decoded text, not original typography and graphic design.
+Black Video and Solid Color use Resolve's default color. Fade, dip, flash, wipe
+and slide presets are requested with edit timing. Archive checks verify the
+serialized records, not Resolve's recognition of each preset, direction, curve,
+color or asymmetric cut. Custom parameters stay in the private inventory.
+
+Position and scale are converted per placement. Premiere scale is divided by
+the source-to-timeline fit percentage (including nested source dimensions).
+Scale-to-frame policy 1 uses the fitted image as 100%. Uniform scale drives
+both axes. Premiere source-clock keys are compared in clip-relative time on
+read-back. Keys must fall on whole frames and are written as linear; ease,
+spatial handles, rotation, anchor, crop and opacity are not reproduced. A single
+key reads back as a constant. A fixed Motion effect and a centered animated
+Transform can share one editable position/zoom track. Unsupported stacks block.
+
+The private inventory keeps effect order, enable state, parameter IDs, values,
+key timing and raw wheel-vector values. A recognized static Lumetri input LUT
+becomes a local Resolve correction on its original clip or adjustment clip,
+never on the underlying footage. The node references a `.cube` **by filename**;
+the LUT is not installed or embedded. Verify the LUT, color space and look in
+Resolve. Animated grades, modified wheel or basic correction controls and
+multiple active LUTs block native export rather than substituting a partial look.
+No numerical color-wheel equivalence or general node-tree conversion is claimed.
+Other unsupported effects, proxies and mixing are not transferred.
+Timeline markers use whole frames (rounding is reported), a minimum duration
+of one frame and blue for unknown colors. Marker encoding requires `zstandard`
+(included in the desktop build) or Python's `compression.zstd`.
+CLI export requires `--allow-lossy`. The desktop keeps
 the XML and reports archive failures independently.
 
 Before saving, the writer reopens a temporary archive and compares media IDs,

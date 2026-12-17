@@ -21,6 +21,7 @@ from premieresolve.model import (
     Time,
 )
 from premieresolve.validation import validate_project
+from premieresolve.writers.resolve_transitions import placement
 
 
 def write_fcp7_xml(
@@ -301,14 +302,6 @@ def _write_sequence(
                     f"Output bus routing for {track.name or track.id!r} is not mapped",
                     f"{location}.tracks[{track.index}]",
                 )
-            if track.transitions:
-                _add_issue(
-                    report,
-                    IssueSeverity.UNSUPPORTED,
-                    "track-transitions-not-exported",
-                    f"Transitions on {track.name or track.id!r} are not mapped",
-                    f"{location}.tracks[{track.index}]",
-                )
             for clip_index, clip in enumerate(track.clips):
                 clip_location = f"{location}.tracks[{track.index}].clips[{clip_index}]"
                 if not _clip_supported(clip, project, report, clip_location):
@@ -329,6 +322,56 @@ def _write_sequence(
                     file_nodes,
                     report,
                 )
+            if track.transitions:
+                _write_transitions(track_node, track, sequence.frame_rate, report)
+
+
+def _write_transitions(node, track, rate, report):
+    items = {item.get('id'): item for item in node.findall('clipitem')}
+    for index, transition in enumerate(track.transitions):
+        location = f'{track.id}.transitions[{index}]'
+        try:
+            spec = placement(transition, track, rate)
+        except ValueError as exc:
+            _add_issue(report, IssueSeverity.UNSUPPORTED, 'transition-not-exported', str(exc), location)
+            continue
+        sides = {param.name: str(param.value).casefold() in ('true', '1') for param in transition.parameters}
+        neighbors = []
+        for clip in track.clips:
+            if clip.record_end.in_rate(rate) == spec.cut and sides.get('HasOutgoingClip', True):
+                neighbors.append((items.get(f'clip-{_xml_id(clip.id)}'), 'end'))
+            if clip.record_start.in_rate(rate) == spec.cut and sides.get('HasIncomingClip', True):
+                neighbors.append((items.get(f'clip-{_xml_id(clip.id)}'), 'start'))
+        if not neighbors or any(item is None for item, edge in neighbors):
+            _add_issue(report, IssueSeverity.UNSUPPORTED, 'transition-missing-clip',
+                       'Transition references an edit absent from the XML.', location)
+            continue
+        entry = ET.Element('transitionitem')
+        _text(entry, 'start', str(spec.start))
+        _text(entry, 'end', str(spec.start + spec.duration))
+        _text(entry, 'alignment', ('start', 'end', 'center')[spec.alignment])
+        _write_rate(ET.SubElement(entry, 'rate'), _rate(rate))
+        effect = ET.SubElement(entry, 'effect')
+        label = {'Cross Fade +3DB': 'Cross Fade (+3dB)', 'Cross Fade 0DB': 'Cross Fade (0dB)',
+                 'Cross Fade -3DB': 'Cross Fade (-3dB)', 'Dip To Color Dissolve': 'Dip to Color Dissolve',
+                 'Dip To White': 'Dip to Color Dissolve'}.get(spec.preset, spec.preset)
+        _text(effect, 'name', label)
+        _text(effect, 'effectid', label)
+        _text(effect, 'effecttype', 'transition')
+        _text(effect, 'mediatype', track.kind)
+        if label == 'Dip to Color Dissolve':
+            parameter = ET.SubElement(effect, 'parameter')
+            _text(parameter, 'parameterid', 'color')
+            _text(parameter, 'name', 'Color')
+            color = ET.SubElement(parameter, 'value')
+            _text(color, 'alpha', '255')
+            for component in ('red', 'green', 'blue'):
+                _text(color, component, '255' if spec.preset == 'Dip To White' else '0')
+        incoming = next((item for item, edge in neighbors if edge == 'start'), None)
+        offset = list(node).index(incoming) if incoming is not None else list(node).index(neighbors[0][0]) + 1
+        node.insert(offset, entry)
+        _add_issue(report, IssueSeverity.LOSS, 'transition-preset',
+                   f'{transition.name} mapped to {label}; check alignment, handles and custom controls.', location)
 
 
 def _clip_supported(

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import gzip
+import base64
+import struct
 from dataclasses import dataclass, replace
 from fractions import Fraction
 import json
@@ -47,6 +49,16 @@ class _ObjectGraph:
     def __init__(self, root: ET.Element):
         self.by_id: dict[str, ET.Element] = {}
         self.by_uid: dict[str, ET.Element] = {}
+        self.binary_values: dict[str, bytes] = {}
+        for value in root.iter('StartKeyframeValue'):
+            identity = value.get('BinaryHash')
+            if identity and value.text and value.text.strip():
+                try:
+                    decoded = base64.b64decode(''.join(value.text.split()), validate=True)
+                except ValueError:
+                    continue
+                if self.binary_values.setdefault(identity, decoded) != decoded:
+                    raise ValueError('Conflicting Premiere binary values')
         for element in root:
             object_id = element.get("ObjectID")
             if object_id is not None:
@@ -225,6 +237,81 @@ def _read_audio_buses(
     return list(buses_by_id.values()), bus_by_group
 
 
+def _audio_effects(owner, graph, warnings, location):
+    if owner is None:
+        return ()
+    chain = graph.resolve(owner.find('ComponentOwner/Components'))
+    if chain is None:
+        return ()
+    effects = []
+    for reference in chain.findall('ComponentChain/Components/Component'):
+        component = graph.resolve(reference)
+        if component is None or component.tag == 'AudioMeter':
+            continue
+        core = component.find('AudioComponent/Component')
+        identifier = component.findtext('FilterMatchName') or component.tag
+        controls = []
+        if core is not None:
+            for ref in core.findall('Params/Param'):
+                record = graph.resolve(ref)
+                if record is None:
+                    continue
+                control = _read_effect_parameter(record, warnings, location)
+                encoded = (record.findtext('Keyframes') or '').split(';')
+                if len(control.keyframes) != sum(bool(key.strip()) for key in encoded):
+                    raise ValueError(f'{location}: malformed audio automation on {control.name}')
+                current = record.findtext('CurrentValue')
+                controls.append(replace(control, units=record.findtext('UnitsString'),
+                                        current_value=_parse_parameter_value(current) if current else None))
+        enabled = core is None or (core.findtext('Enabled') not in ('false', '0')
+                                   and core.findtext('Bypass') not in ('true', '1')
+                                   and core.findtext('Disabled') not in ('true', '1'))
+        for control in controls:
+            if control.name == 'Bypass' and not control.keyframes:
+                state = control.current_value if control.current_value is not None else control.value
+                if state in ('true', 1):
+                    enabled = False
+        effects.append(Effect(component.findtext('AudioComponent/Component/DisplayName') or identifier,
+                              native_identifier=identifier, parameters=tuple(controls), enabled=enabled,
+                              raw_native_data=ET.tostring(component, encoding='utf-8')))
+    return tuple(effects)
+
+
+def _direct_patch(track, graph):
+    panner = graph.resolve(track.find('AudioTrack/Panner'))
+    if panner is None or panner.tag != 'StereoTo16ChannelPanProcessor':
+        return (), None
+    processor = panner.find('DirectPanProcessor')
+    if processor is None:
+        return (), None
+    try:
+        rows = json.loads(processor.findtext('Matrix') or 'null')
+        if not isinstance(rows, list) or len(rows) != 2:
+            return (), None
+        matrix = []
+        for channel, outputs in rows:
+            if (type(channel) is not int or channel not in (0, 1) or not isinstance(outputs, list)
+                    or any(type(output) is not int or not 0 <= output < 32 for output in outputs)):
+                return (), None
+            matrix.append((channel, tuple(outputs)))
+        if len({channel for channel, outputs in matrix}) != 2:
+            return (), None
+    except (TypeError, ValueError):
+        return (), None
+    parameter = graph.resolve(processor.find('PanProcessor/AudioComponent/Component/Params/Param'))
+    balance = None
+    if (parameter is not None and parameter.findtext('Name') == 'Balance'
+            and not parameter.findtext('Keyframes')):
+        try:
+            value = float(parameter.findtext('CurrentValue') or '')
+            initial = float((parameter.findtext('StartKeyframe') or '').split(',')[1])
+            if value == initial and 0 <= value <= 1:
+                balance = value
+        except (ValueError, IndexError):
+            pass
+    return tuple(matrix), balance
+
+
 def _read_sequences(
     root: ET.Element,
     graph: _ObjectGraph,
@@ -244,6 +331,7 @@ def _read_sequences(
         if sequence_element.tag != "Sequence" or sequence_element.get("ObjectUID") is None:
             continue
         track_list: list[Track] = []
+        master_effects = ()
         timebase: int | None = None
         width = height = 0
         groups = sequence_element.findall("TrackGroups/TrackGroup")
@@ -262,9 +350,12 @@ def _read_sequences(
                     width, height = rectangle
             kind = "video" if group_type == "VideoTrackGroup" else "audio"
             if kind == "audio":
+                master = graph.resolve(group.find('MasterTrack'))
+                if master is not None:
+                    master_effects = _audio_effects(master.find('AudioTrack'), graph, warnings, 'Master audio')
                 warnings.append(
                     f"Sequence {sequence_element.findtext('Name') or 'Sequence'!r}: "
-                    "audio track bus/patch state is not decoded"
+                    "only explicit direct output patches are decoded; verify mixer routing"
                 )
             for track_position, track_ref in enumerate(
                 group.findall("TrackGroup/Tracks/Track")
@@ -273,6 +364,13 @@ def _read_sequences(
                 if track_element is None:
                     continue
                 track_index = _integer(track_ref.get("Index"), track_position)
+                matrix, balance = _direct_patch(track_element, graph) if kind == 'audio' else ((), None)
+                inserts = _audio_effects(track_element.find('AudioTrack'), graph, warnings,
+                                         f'Audio track {track_index + 1}') if kind == 'audio' else ()
+                fader_mute = any(effect.enabled and effect.native_identifier == 'AudioFader'
+                                 and param.name == 'Mute' and not param.keyframes
+                                 and (param.current_value if param.current_value is not None else param.value) in ('true', 1)
+                                 for effect in inserts for param in effect.parameters)
                 clips = _read_track_clips(
                     track_element, kind, graph, media_by_id, warnings,
                     sequence_element.findtext("Name") or "Sequence",
@@ -285,9 +383,12 @@ def _read_sequences(
                         id=f"{sequence_element.get('ObjectUID')}:{kind}:{track_index}",
                         kind=kind,
                         index=track_index,
+                        direct_audio_matrix=matrix,
+                        static_balance=balance,
+                        audio_effects=inserts,
                         name=track_element.findtext("ClipTrack/Track/Node/Properties/MZ.TrackName")
                         or f"{kind.title()} {track_index + 1}",
-                        muted=track_element.findtext("ClipTrack/Track/IsMuted") in {"true", "1"},
+                        muted=fader_mute or track_element.findtext("ClipTrack/Track/IsMuted") in {"true", "1"},
                         transitions=_read_transitions(track_element, graph, warnings),
                         output_bus_id=(
                             audio_bus_by_group.get(_stable_object_id(group))
@@ -312,6 +413,7 @@ def _read_sequences(
                 width=width,
                 height=height,
                 tracks=tuple(track_list),
+                master_audio_effects=master_effects,
                 markers=_read_markers(
                     sequence_element,
                     graph,
@@ -338,9 +440,22 @@ def _read_transitions(track: ET.Element, graph: _ObjectGraph, warnings: list[str
             warnings.append(f"Skipped transition {reference.get('ObjectRef')!r} with invalid timing")
             continue
         identifier = core.findtext("MatchName")
+        parameters = []
+        for tag in ('HasOutgoingClip', 'HasIncomingClip', 'FadeShapeValue'):
+            value = item.findtext(tag) if tag == 'FadeShapeValue' else core.findtext(tag)
+            if value is not None:
+                parameters.append(EffectParameter(tag, _parse_parameter_value(value)))
+        component = graph.resolve(item.find('VideoFilterComponent'))
+        if component is not None:
+            for param in component.findall('Component/Params/Param'):
+                record = graph.resolve(param)
+                if record is not None:
+                    control = _read_effect_parameter(record, warnings, identifier or 'Transition')
+                    if control is not None:
+                        parameters.append(control)
         transitions.append(Transition(
             core.findtext("DisplayName") or identifier or "Unknown transition", start, end,
-            native_identifier=identifier, alignment=_time_from_ticks(core.findtext("Alignment")),
+            native_identifier=identifier, alignment=_time_from_ticks(core.findtext("Alignment")), parameters=tuple(parameters),
         ))
     return tuple(transitions)
 
@@ -624,12 +739,16 @@ def _read_clip_effects(
         "opacity": [],
     }
     has_transform = False
+    uniform_scale = None
     for component_reference in chain.findall("ComponentChain/Components/Component"):
         component = graph.resolve(component_reference)
         if component is None:
             continue
         display_name = component.findtext("Component/DisplayName") or "Unknown effect"
         native_identifier = component.findtext("MatchName")
+        enabled = (component.findtext('Component/Bypass') not in ('true', '1')
+                   and component.findtext('Component/Disabled') not in ('true', '1')
+                   and component.findtext('Component/Enabled') not in ('false', '0'))
         is_motion = (
             display_name.casefold() == "motion"
             or native_identifier in ("AE.ADBE Motion", "AE.ADBE Geometry2")
@@ -642,9 +761,38 @@ def _read_clip_effects(
             parameter = _read_effect_parameter(record, warnings, owner_name)
             if parameter is None:
                 continue
+            binary = record.find('StartKeyframeValue')
+            if binary is not None:
+                data = graph.binary_values.get(binary.get('BinaryHash'))
+                if data is None and binary.text:
+                    try:
+                        data = base64.b64decode(''.join(binary.text.split()), validate=True)
+                    except ValueError:
+                        warnings.append(f'{owner_name}: unreadable binary effect parameter')
+                parameter = replace(parameter, binary_value=data)
             if native_identifier == "AE.ADBE Text" and parameter.name == "Source Text":
-                parameter = replace(parameter, value=decode_source_text(record.findtext("StartKeyframeValue") or ""))
+                parameter = replace(parameter, value=decode_source_text(base64.b64encode(parameter.binary_value or b'').decode()))
+            if native_identifier == 'AE.ADBE Lumetri' and parameter.parameter_id in (4, 24, 47, 95):
+                data = parameter.binary_value
+                if data:
+                    try:
+                        if parameter.parameter_id == 47:
+                            wheels = struct.unpack('<12d', data)
+                            if not all(map(math.isfinite, wheels)):
+                                raise ValueError('Invalid wheel values')
+                            parameter = replace(parameter, name='Color Wheels & Match', value=wheels)
+                        else:
+                            path = data.decode('utf-16-le').rstrip('\0') if data != b'\xfe\xfe' else ''
+                            label = {4: 'Input LUT', 24: 'Creative Look', 95: 'Input LUT name'}[parameter.parameter_id]
+                            parameter = replace(parameter, name=label, value=path)
+                    except (ValueError, struct.error):
+                        warnings.append(f'{owner_name}: undecoded Lumetri parameter {parameter.parameter_id}')
             parameters.append(parameter)
+            if not enabled:
+                continue
+            if is_motion and parameter.parameter_id == (11 if native_identifier == 'AE.ADBE Geometry2' else 4):
+                uniform_scale = parameter.value in ('true', 1, '1')
+                continue
             normalized_name = parameter.name.casefold().replace("_", " ")
             target = None
             if "position" in normalized_name:
@@ -664,6 +812,7 @@ def _read_clip_effects(
             Effect(
                 name=display_name,
                 native_identifier=native_identifier,
+                enabled=enabled,
                 parameters=tuple(parameters),
                 raw_native_data=ET.tostring(component, encoding="utf-8"),
             )
@@ -675,6 +824,7 @@ def _read_clip_effects(
             rotation=tuple(transform_parameters["rotation"]),
             anchor=tuple(transform_parameters["anchor"]),
             opacity=tuple(transform_parameters["opacity"]),
+            uniform_scale=uniform_scale,
         )
         if has_transform
         else None
@@ -723,6 +873,7 @@ def _read_effect_parameter(
         value=value,
         keyframes=tuple(keyframes),
         raw_native_data=ET.tostring(record, encoding="utf-8"),
+        parameter_id=_integer(record.findtext('ParameterID')),
     )
 
 
@@ -854,9 +1005,12 @@ def _read_track_clips(
         selected_angle = None
         channels = []
         gain_db = 0.0
+        silent = False
         if kind == "audio" and source_clip is not None and source is not None:
             try:
-                gain_db = 20 * math.log10(float(source_clip.findtext("Gain", "1")))
+                amplitude = float(source_clip.findtext('Gain', '1'))
+                silent = amplitude == 0
+                gain_db = 0.0 if silent else 20 * math.log10(amplitude)
                 if not math.isfinite(gain_db):
                     raise ValueError
             except ValueError:
@@ -876,9 +1030,11 @@ def _read_track_clips(
             selected_index = _integer(core.findtext("SelectedTrackIndex"))
             if selected_index is not None and selected_index >= 0:
                 selected_angle = f"{multicam_source_id}:angle:{selected_index}"
-        effects, transform = _read_clip_effects(
-            item, graph, warnings, f"{sequence_name} clip {name!r}"
-        )
+        location = f"{sequence_name} clip {name!r}"
+        if kind == 'audio':
+            effects, transform = _audio_effects(clip_track, graph, warnings, location), None
+        else:
+            effects, transform = _read_clip_effects(item, graph, warnings, location)
         title_text = None
         if path == "1196574294":
             title_text = next((parameter.value for effect in effects if effect.native_identifier == "AE.ADBE Text"
@@ -888,7 +1044,7 @@ def _read_track_clips(
         clips.append(
             Clip(
                 id=clip_id,
-                enabled=clip_track.findtext("IsMuted") not in {"true", "1"},
+                enabled=not silent and clip_track.findtext("IsMuted") not in {"true", "1"},
                 media_id=media_id,
                 record_start=record_start,
                 record_end=record_end,
@@ -899,6 +1055,7 @@ def _read_track_clips(
                 sequence_output_channels=tuple(channels) if nested_sequence_id or multicam_source_id else (),
                 audio_gain_db=gain_db,
                 instance_name=subclip.findtext("Name"),
+                scale_to_frame_policy=_integer(source_clip.findtext('ScaleToFramePolicy')) if source_clip is not None else None,
                 nested_sequence_id=nested_sequence_id,
                 multicam_source_id=multicam_source_id,
                 transform=transform,
@@ -1144,11 +1301,17 @@ def _media_asset(
         )
     use_alternate = media.findtext("UseAlternateStart") in {"1", "true"}
     start = _time_from_ticks(media.findtext("AlternateStart" if use_alternate else "Start"))
+    samples = _stream_count(audio_stream)
+    if samples is None and sample_rate and video_stream is not None and audio_stream is not None:
+        duration = _integer(audio_stream.findtext('Duration'))
+        if duration and duration > 0 and duration == _integer(video_stream.findtext('Duration')):
+            samples = round(Fraction(duration, audio_frame_ticks)) or None
+            warnings.append(f'Media {name!r}: shared A/V duration rounded to nearest audio sample')
     return MediaAsset(
         id=_stable_object_id(media),
         start_time=start.seconds if start is not None else None,
         frame_count=_stream_count(video_stream),
-        audio_frame_count=_stream_count(audio_stream),
+        audio_frame_count=samples,
         name=name,
         path=path,
         video_frame_rate=video_frame_rate,

@@ -52,6 +52,38 @@ def envelope(payload: bytes, version: int = 2) -> bytes:
     return struct.pack('>I', version) + _sized(b'\x80' + payload)
 
 
+def marker_blob(markers, rate):
+    from premieresolve.readers.resolve_markers import _COLORS
+
+    colors = {name.casefold(): code for code, name in _COLORS.items()}
+    entries = bytearray()
+    for marker in sorted(markers, key=lambda item: item.time.seconds):
+        frame = marker.time.in_rate(rate)
+        duration = marker.duration.in_rate(rate) if marker.duration else 1
+        if frame.denominator != 1 or duration.denominator != 1:
+            raise ValueError('Timeline marker requires a whole-frame position and duration')
+        position = int(frame) * 2 if frame >= 0 else -int(frame) * 2 - 1
+        body = fields({1: colors.get((marker.color or 'Blue').casefold(), 2)})
+        for text in (marker.comment or '', str(max(1, duration)), marker.name):
+            body += fields({3: text.encode('utf-8')})
+        if marker.custom_data is not None:
+            body += fields({6: marker.custom_data.encode('utf-8')})
+        wrapped = struct.pack('>I', 2) + _sized(fields({1: body}))
+        entries.extend(fields({2: fields({1: fields({1: position}), 2: wrapped})}))
+    payload = fields({2: bytes(entries)})
+    try:
+        import zstandard
+    except ImportError:
+        try:
+            from compression import zstd
+        except ImportError as exc:
+            raise ValueError('Timeline markers require zstandard') from exc
+        compressed = zstd.compress(payload)
+    else:
+        compressed = zstandard.ZstdCompressor().compress(payload)
+    return dictionary(BlobData=struct.pack('>I', 10001) + _sized(b'\x81' + compressed))
+
+
 def locator(path: str) -> str:
     source = PureWindowsPath(path) if PureWindowsPath(path).drive else PurePosixPath(path)
     if not source.is_absolute() or not source.name or '\0' in path:
@@ -59,7 +91,7 @@ def locator(path: str) -> str:
     return envelope(fields({1: str(source.parent).encode(), 2: source.name.encode()})).hex()
 
 
-def selector(channels: tuple[int, ...]) -> bytes:
-    words = [0x4001 + channel for channel in channels]
+def selector(channels: tuple[int, ...], *, discrete=False) -> bytes:
+    words = [((channel + 1) << 14) | 1 if discrete else 0x4001 + channel for channel in channels]
     vector = struct.pack(f'>{2 + len(words)}I', 2, len(words), *words)
     return dictionary(ChannelsBA=vector, AudioType=int(len(words) == 1))

@@ -7,7 +7,8 @@ DaVinci Resolve 20/21.
 
 **This is an early development foundation, not a native bidirectional converter.**
 It reads PRPROJ and Resolve projects and exports FCP7 XML, native PRPROJ,
-and limited single-timeline Resolve archives for import testing.
+and Resolve archives for import testing: one project with all editorial timelines
+and separate timeline archives with their dependencies.
 The PRPROJ output **may not open in Premiere** and can omit multicams, audio,
 edits, timing and other features. It must not be used for production handoffs.
 DRP and DRT imports have not been confirmed in Resolve. Native output will only be called
@@ -38,8 +39,8 @@ the reader recovered from MTG and what still needs testing in Resolve.
   interpolation/tangent data is retained in raw parameter records but is not
   normalized. The reader distinguishes direct recording selectors from sequence
   output selectors, reads clip gain, source clocks, stream lengths, attached proxies,
-  track names, mute states and transition timing. It does not yet trace mixer
-  outputs back to the contributing microphones. Premiere linked track
+  track names, mute states and transition timing. Direct multicam output matrices
+  with unambiguous static balance can be traced to a mono lane. Premiere linked track
   item groups are represented with relative timeline offsets; other sync
   mechanisms are unverified.
 - Export a limited FCP7 XML interchange file from supported basic clips.
@@ -174,7 +175,7 @@ Read the report and retain the original project and media.
 For missing media, add `--media-folder /path/to/media` and review the reported
 filename matches; a matching name alone does not prove media identity.
 
-For a single straight-cut Premiere timeline at 24 or 24000/1001 fps:
+For Premiere projects at 24, 24000/1001 or 30000/1001 fps (CLI DRT requires one editorial root):
 
 ```sh
 python -m premieresolve convert edit.prproj --to drp --allow-lossy
@@ -182,6 +183,10 @@ python -m premieresolve convert edit.prproj --to drt --allow-lossy
 ```
 
 The DRP includes unused media; the DRT includes only timeline dependencies.
+The desktop checks each numbered timeline independently. Clip gain, static
+volume, mute and simple edge fades map to Resolve audio controls. Active
+inserts without verified Fairlight mappings block the affected native export;
+the private report lists clip, track and master controls separately.
 For limitations and verification see the [Resolve import checklist](docs/premiere_to_resolve_audit.md).
 For Premiere → Resolve planning without exporting, run
 `python -m premieresolve resolve-plan edit.prproj --output edit.plan.json`.
@@ -216,7 +221,7 @@ python -m unittest discover -s tests -v
 The Tk desktop alpha accepts dropped `.prproj`, `.drp`, and `.drt` files and
 automatically selects FCP7 XML for Premiere input or PRPROJ for Resolve input.
 Premiere exports go into a new folder named after the input. The app attempts
-a DRP for a single supported sequence and checks each editorial sequence for
+a DRP for the whole project and checks each editorial sequence for
 individual DRT export under `Timelines/`, even in larger projects. XML remains
 available when native archive checks fail. Fill in `PremiereSolve Feedback.txt`
 after testing in Resolve. It contains counts and outcome categories, not paths,

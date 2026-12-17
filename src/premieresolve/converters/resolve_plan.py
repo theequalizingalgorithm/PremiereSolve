@@ -2,6 +2,7 @@
 from dataclasses import asdict, dataclass
 from graphlib import CycleError, TopologicalSorter
 
+from premieresolve.converters.resolve_audio import insert_blockers, level_measurements, map_clip_levels
 from premieresolve.model import Project, Sequence
 from premieresolve.validation import validate_project
 
@@ -34,6 +35,7 @@ class ResolvePlan:
                 "start_seconds": str(asset.start_time) if asset.start_time is not None else None,
                 "video_rate": str(asset.video_frame_rate) if asset.video_frame_rate else None,
                 "frames": asset.frame_count, "sample_rate": asset.audio_sample_rate,
+                "width": asset.width, "height": asset.height,
                 "samples": asset.audio_frame_count, "channels": asset.audio_channel_count,
                 "audio_references": [asdict(reference) for reference in asset.audio_source_references],
             } for asset in self.project.assets],
@@ -47,6 +49,20 @@ class ResolvePlan:
                              "offset_seconds": {key: str(value) for key, value in group.offsets}}
                             for group in self.project.sync_groups],
         }
+
+
+def _effect_inventory(effect, index, clip=None):
+    trim = clip.source_in.seconds if clip and clip.source_in else 0
+    return {
+        'stack_index': index, 'enabled': effect.enabled,
+        'identifier': effect.native_identifier or effect.name, 'name': effect.name,
+        'controls': [{'id': param.parameter_id, 'name': param.name, 'value': param.value,
+                      'current_value': param.current_value, 'units_label': param.units,
+                      'binary_bytes': len(param.binary_value or b''), **level_measurements(effect, param),
+                      'keys': [{'seconds': str(key.time.seconds), 'clip_seconds': str(key.time.seconds - trim) if clip else None,
+                                'value': key.value, 'interpolation': key.interpolation}
+                               for key in param.keyframes]} for param in effect.parameters],
+    }
 
 
 def _sequence_inventory(sequence: Sequence) -> dict[str, object]:
@@ -65,10 +81,28 @@ def _sequence_inventory(sequence: Sequence) -> dict[str, object]:
                 "effects": [effect.native_identifier or effect.name for effect in clip.effects],
             }
             if track.kind == "audio":
+                blockers = list(insert_blockers(clip.effects, 'clip'))
+                entry['audio_effects'] = [_effect_inventory(effect, index, clip) for index, effect in enumerate(clip.effects)]
+                entry['audio_blockers'] = blockers
+                try:
+                    mapped = map_clip_levels(clip)
+                except ValueError as exc:
+                    blockers.append(str(exc))
+                else:
+                    entry['planned_fairlight_levels'] = {
+                        'gain_db': mapped.audio_gain_db, 'enabled': mapped.enabled,
+                        'fade_in_frames': str(mapped.fade_in.in_rate(sequence.frame_rate)) if mapped.fade_in else '0',
+                        'fade_out_frames': str(mapped.fade_out.in_rate(sequence.frame_rate)) if mapped.fade_out else '0',
+                    }
                 entry.update(gain_db=clip.audio_gain_db, source_channels=clip.selected_audio_channels,
                              sequence_outputs=clip.sequence_output_channels,
                              needs_signal_trace=not bool(clip.media_id and clip.selected_audio_channels))
-            elif clip.title_text:
+            else:
+                entry['scale_to_frame_policy'] = clip.scale_to_frame_policy
+                entry['uniform_scale'] = clip.transform.uniform_scale if clip.transform else None
+                key = 'adjustment_effects' if clip.kind.value == 'adjustment' else 'video_effects'
+                entry[key] = [_effect_inventory(effect, index, clip) for index, effect in enumerate(clip.effects)]
+            if clip.title_text:
                 entry["text"] = clip.title_text
             elif clip.multicam_source_id:
                 entry["selected_angle"] = clip.selected_video_angle
@@ -76,7 +110,11 @@ def _sequence_inventory(sequence: Sequence) -> dict[str, object]:
         tracks.append({
             "id": track.id, "name": track.name, "kind": track.kind, "index": track.index,
             "muted": track.muted, "output_bus_id": track.output_bus_id, "clips": entries,
+            "direct_audio_matrix": track.direct_audio_matrix, "static_balance": track.static_balance,
+            'audio_effects': [_effect_inventory(effect, index) for index, effect in enumerate(track.audio_effects)],
+            'audio_blockers': list(insert_blockers(track.audio_effects, 'track')),
             "transitions": [{"name": transition.name, "identifier": transition.native_identifier,
+                             "controls": [{"name": param.name, "value": param.value} for param in transition.parameters],
                              "record_frames": [str(time.in_rate(sequence.frame_rate)) for time in
                                                (transition.record_start, transition.record_end)],
                              "alignment_frames": str(transition.alignment.in_rate(sequence.frame_rate))
@@ -84,6 +122,8 @@ def _sequence_inventory(sequence: Sequence) -> dict[str, object]:
         })
     return {
         "id": sequence.id, "name": sequence.name, "editorial": sequence.is_editorial,
+        'master_audio_effects': [_effect_inventory(effect, index) for index, effect in enumerate(sequence.master_audio_effects)],
+        'master_audio_blockers': list(insert_blockers(sequence.master_audio_effects, 'master')),
         "rate": str(sequence.frame_rate), "size": [sequence.width, sequence.height],
         "zero_seconds": str(sequence.zero_point.seconds) if sequence.zero_point else None,
         "markers": [{"name": marker.name, "note": marker.comment, "color": marker.color,

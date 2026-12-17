@@ -699,7 +699,7 @@ class PremiereSolveWindow:
 def _export_resolve(project, folder, stem, summary, progress):
     from premieresolve.converters.resolve_plan import plan_resolve
     from premieresolve.converters.sequence_selection import select_editorial_sequence
-    from premieresolve.writers.resolve import write_resolve_project
+    from premieresolve.writers.resolve import ResolveBlockers, write_resolve_project
 
     if progress:
         progress(0.55, "Checking Resolve timeline dependencies…")
@@ -713,9 +713,10 @@ def _export_resolve(project, folder, stem, summary, progress):
             if summary["resolve_plan"]["stage"] == "blocked":
                 raise ValueError("Resolve planning failed; see private report")
             selected = select_editorial_sequence(project, sequence.id) if sequence else project
-            if len(selected.sequences) != 1 or selected.multicam_sources:
-                raise ValueError("Resolve archive requires one editorial sequence without nests or multicams")
-            return write_resolve_project(selected, path, allow_lossy=True).to_dict()
+            return write_resolve_project(selected, path, allow_lossy=True,
+                                         timeline_id=sequence.id if sequence else None).to_dict()
+        except ResolveBlockers as exc:
+            return {"succeeded": False, "error": str(exc), "blockers": dict(exc.counts), "details": exc.details}
         except (ValueError, OSError) as exc:
             return {"succeeded": False, "error": str(exc)}
 
@@ -729,7 +730,8 @@ def _export_resolve(project, folder, stem, summary, progress):
             progress(0.65 + 0.29 * (index - 1) / len(edits), f"Checking Resolve timeline {index} of {len(edits)}…")
         path = timeline_dir / f"{index:03} - {_safe_name(sequence.name)[:60]}.drt"
         report = export(path, sequence)
-        summary["timelines"].append({"sequence_name": sequence.name, "path": str(path), "report": report})
+        summary["timelines"].append({"sequence_name": sequence.name, "sequence_id": sequence.id,
+                                     "timeline_number": index, "path": str(path), "report": report})
         if len(edits) == 1:
             archives["drt"] = report
 
@@ -760,7 +762,7 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
             else:
                 lines.append(("unsupported", f"{suffix.upper()}: {entry['error']}"))
         if written:
-            lines.append(("unsupported", "Straight cuts only · check links and sound. No effects, transitions or markers."))
+            lines.append(("unsupported", "Verify transition presets, framing, linear keys, titles, local LUT nodes, links and sound. Custom effects, proxies and mixing are not transferred."))
         if "error" in plan:
             lines.append(("unsupported", plan["error"]))
         else:
@@ -770,8 +772,9 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
         report = timeline.get("report", {})
         state = "written" if report.get("succeeded") else "failed"
         detail = report.get("error") or timeline["path"]
+        prefix = f"{timeline['timeline_number']:03} · " if 'timeline_number' in timeline else ''
         lines.append(("muted" if report.get("succeeded") else "unsupported",
-                      f"  {timeline['sequence_name']}: {state}  ({detail})"))
+                      f"  {prefix}{timeline['sequence_name']}: {state}  ({detail})"))
     media = summary.get("media_availability", {})
     if summary.get("luts"):
         lines.append(("heading", "Color · LUT assignments"))

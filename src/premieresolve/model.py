@@ -58,6 +58,10 @@ class EffectParameter:
     value: KeyframeValue | None = None
     keyframes: tuple[Keyframe, ...] = ()
     raw_native_data: bytes | None = None
+    parameter_id: int | None = None
+    binary_value: bytes | None = None
+    units: str | None = None
+    current_value: KeyframeValue | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +81,7 @@ class Transform:
     rotation: tuple[EffectParameter, ...] = ()
     anchor: tuple[EffectParameter, ...] = ()
     opacity: tuple[EffectParameter, ...] = ()
+    uniform_scale: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +261,7 @@ class Clip:
     title_size: float | None = None
     sequence_output_channels: tuple[int, ...] = ()
     instance_name: str | None = None
+    scale_to_frame_policy: int | None = None
 
     def __post_init__(self) -> None:
         if self.record_end.seconds <= self.record_start.seconds:
@@ -292,6 +298,9 @@ class Track:
     clips: tuple[Clip, ...] = ()
     transitions: tuple[Transition, ...] = ()
     multicam_audio_lane: tuple[str, int] | None = None
+    direct_audio_matrix: tuple[tuple[int, tuple[int, ...]], ...] = ()
+    static_balance: float | None = None
+    audio_effects: tuple[Effect, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +318,7 @@ class Sequence:
     zero_point: Time | None = None
     record_origin: Time | None = None
     is_compound: bool = False
+    master_audio_effects: tuple[Effect, ...] = ()
 
     @property
     def is_editorial(self) -> bool:
