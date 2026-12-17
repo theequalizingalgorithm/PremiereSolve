@@ -19,7 +19,11 @@ def dictionary(**values) -> bytes:
             kind, payload = 1, bytes([value])
         elif isinstance(value, float):
             kind, payload = 6, struct.pack('>d', value)
-        elif key == 'Duration' or not -(2**31) <= value < 2**31:
+        elif key == 'ProjectFeatures':
+            kind, payload = 5, struct.pack('>Q', value)
+        elif key == 'Type':
+            kind, payload = 3, struct.pack('>I', value)
+        elif key in ('Duration', 'ProjectDbMigrationState') or not -(2**31) <= value < 2**31:
             kind, payload = 4, struct.pack('>q', value)
         else:
             kind, payload = 2, struct.pack('>i', value)
@@ -50,6 +54,22 @@ def fields(values: dict[int, int | bytes]) -> bytes:
 
 def envelope(payload: bytes, version: int = 2) -> bytes:
     return struct.pack('>I', version) + _sized(b'\x80' + payload)
+
+
+def timeline_media(identity, extents):
+    channels = dictionary(**{'0': dictionary(MediaRef=identity),
+                             '1': dictionary(MediaRef=identity, ChannelIdx=1)})
+    output = dictionary(Type=0, MediaExtents=extents, ChannelVecBA=channels)
+    source = fields({1: fields({6: 4}), 5: dictionary(**{'0': output})})
+    return envelope(fields({1: fields({1: source, 2: struct.pack('>qq', 5, -1)})}))
+
+
+def sequence_version(width, height, revision):
+    aspect = struct.pack('<f', 1)
+    geometry = (fields({1: width, 2: height}) + b'\x1d' + aspect + fields({4: width, 5: height})
+                + b'\x35' + aspect + fields({7: width, 8: height, 9: 0xffffffff}))
+    graph = fields({2: 1, 3: geometry, 12: revision})
+    return b'\x80' + fields({1: graph, 2: 1, 4: revision})
 
 
 def marker_blob(markers, rate):

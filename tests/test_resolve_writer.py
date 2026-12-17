@@ -3,6 +3,8 @@ from dataclasses import replace
 from fractions import Fraction
 import gzip
 import io
+import struct
+import zlib
 from pathlib import Path
 from queue import Queue
 import tempfile
@@ -193,16 +195,72 @@ class ResolveWriterTests(unittest.TestCase):
         video = edit.tracks[0]
         clip = replace(video.clips[0], record_start=Time(0), record_end=Time.at_rate(47, rate),
                        source_in=Time(Fraction(1110109, 4800)), source_out=Time(Fraction(233233, 1000)))
+        def motion(identifier, values):
+            return Effect(identifier, identifier, parameters=tuple(
+                EffectParameter(str(code), value, parameter_id=code) for code, value in values.items()))
+
+        clip = replace(clip, effects=(
+            motion('AE.ADBE Motion', {1: '0.625:0.5', 2: 75, 3: 100, 4: 'true', 6: '0.5:0.5'}),
+            motion('AE.ADBE Geometry2', {1: '0.5:0.5', 2: '0.5:0.5', 3: 100, 4: 100, 11: 'true'})))
         tracks = (replace(video, clips=()), *(replace(video, id=str(index), index=index,
-                  clips=(replace(clip, id=f'cut-{index}'),)) for index in (1, 2)))
-        asset = replace(self.project.assets[0], video_frame_rate=Fraction(30000, 1001), frame_count=14460)
-        project = replace(self.project, sequences=(replace(edit, frame_rate=rate, tracks=tracks),),
+                  clips=(replace(clip, id=f'cut-{index}'),)) for index in (1, 2)), replace(edit.tracks[1], clips=()))
+        asset = replace(self.project.assets[0], video_frame_rate=Fraction(30000, 1001), frame_count=14460,
+                        audio_frame_count=23159136, audio_sample_rate=48000, audio_channel_count=2)
+        project = replace(self.project, sequences=(replace(edit, frame_rate=rate, width=3840, height=2160, tracks=tracks),),
                           assets=(asset,), sync_groups=())
         path = self.folder / 'stack.drt'
         write_resolve_project(project, path, allow_lossy=True)
         restored = read_resolve_project(path).project
         self.assertEqual(restored.assets[0].video_frame_rate, asset.video_frame_rate)
-        self.assertEqual([len(track.clips) for track in restored.sequences[0].tracks], [0, 1, 1])
+        self.assertEqual([len(track.clips) for track in restored.sequences[0].tracks], [0, 1, 1, 0])
+        self.assertEqual(restored.sequences[0].tracks[2].clips[0].transform.position[0].value, .125)
+        with ZipFile(path) as archive:
+            folder = ET.fromstring(archive.read('MediaPool/Master/MpFolder.xml').replace(b'ListMgt::', b'ListMgt__'))
+            timeline = folder.find('MediaVec/Element/Sm2MpTimelineClip')
+            self.assertEqual(folder.find('MediaVec/Element/*'), timeline)
+            sequence = timeline.find('TimelineSharedHandle/Sm2Timeline/Sequence/Sm2Sequence')
+            payload = bytes.fromhex(timeline.findtext('FieldsBlob'))
+            self.assertEqual(struct.unpack('>II', payload[:8]), (2, len(payload) - 8))
+            video_record = _fields(payload[9:])[0][2]
+            source = {number: data for number, wire, data in _fields(_fields(video_record)[0][2])}
+            output = read_keyed_dictionary(read_keyed_dictionary(source[5])['0'])
+            self.assertEqual(output['MediaExtents'].hex(), sequence.findtext('MediaExtents'))
+            channels = read_keyed_dictionary(output['ChannelVecBA'])
+            self.assertEqual(set(channels), {'0', '1'})
+            for index, data in channels.items():
+                channel = read_keyed_dictionary(data)
+                self.assertEqual(channel['MediaRef'], timeline.get('DbId'))
+                self.assertEqual(channel.get('ChannelIdx', 0), int(index))
+            table = sequence.find('pLmVerTable/ListMgt__LmVersionTable')
+            version = table.find('Locals/Element/ListMgt__LmVersion')
+            self.assertEqual(table.findtext('pActive'), version.get('DbId'))
+            self.assertEqual(version.findtext('HasCorrection'), 'false')
+            self.assertEqual(version.findtext('VerType'), '1')
+            for field in ('RenderCacheBA', 'AuxRenderCacheBA'):
+                cache = bytes.fromhex(sequence.findtext(field))
+                self.assertEqual(zlib.decompress(cache[4:]), b'\x03\x00\x01\x00' + bytes(32))
+
+    def test_motion_keys_beyond_edit_and_crossing_both_trims(self):
+        rate = Fraction(24000, 1001)
+        edit = self.project.sequences[0]
+        video = edit.tracks[0]
+        level = EffectParameter('Scale', 140, tuple(Keyframe(Time.at_rate(frame, rate), value)
+                                for frame, value in ((25906, 140), (26247, 182))))
+        position = EffectParameter('Position', '0.5:0.5', (
+            Keyframe(Time.at_rate(5498, rate), '0.25:0.5'), Keyframe(Time.at_rate(5686, rate), '0.75:0.5')))
+        clip = replace(video.clips[0], record_end=Time.at_rate(47, rate), source_in=Time.at_rate(5545, rate),
+                       source_out=Time.at_rate(5592, rate), scale_to_frame_policy=1,
+                       transform=Transform(scale=(level,), position=(position,)))
+        edit = replace(edit, frame_rate=rate, tracks=(replace(video, clips=(clip,)),))
+        asset = replace(self.project.assets[0], video_frame_rate=Fraction(30000, 1001), frame_count=14460)
+        project = replace(self.project, sequences=(edit,), assets=(asset,), sync_groups=())
+        path = self.folder / 'trim.drt'
+        report = write_resolve_project(project, path, allow_lossy=True)
+        self.assertTrue(any(issue.code == 'trimmed-motion' for issue in report.issues))
+        motion = read_resolve_project(path).project.sequences[0].tracks[0].clips[0].transform
+        self.assertEqual((motion.scale[0].value, motion.scale[0].keyframes), (1.4, ()))
+        self.assertEqual([(key.time.frames, key.value) for key in motion.position[0].keyframes],
+                         [(0, -.125), (47, 0)])
 
     def test_marker_text_and_duration(self):
         try:
@@ -412,7 +470,14 @@ class ResolveWriterTests(unittest.TestCase):
                 self.assertEqual(kind, 'export', summary)
                 self.assertFalse(summary['resolve_archives']['drp']['succeeded'])
                 self.assertEqual([item['report']['succeeded'] for item in summary['timelines']], [True, False])
+                standalone = summary['timelines'][0]['timeline_project']
+                self.assertTrue(standalone['succeeded'], standalone)
+                self.assertNotIn('timeline_project', summary['timelines'][1])
+                self.assertTrue(standalone['output_path'].endswith(' - Timeline Only.drp'))
+                restored = read_resolve_project(standalone['output_path']).project
+                self.assertEqual([sequence.name for sequence in restored.sequences], [edit.name])
                 feedback = Path(summary['feedback_path']).read_text()
+                self.assertIn('Timeline 1 only — DRP: written, import not verified', feedback)
                 self.assertIn('Timeline 1:', feedback)
                 self.assertIn('DRT: blocked: unsupported timeline frame rate', feedback)
                 for private in ('Café', 'Interview', 'Slate', 'private note', str(self.folder)):
@@ -427,8 +492,12 @@ class ResolveWriterTests(unittest.TestCase):
                                    '--output', str(path)]), 0)
         with ZipFile(path) as archive:
             project = ET.fromstring(archive.read('project.xml').replace(b'ListMgt::', b'ListMgt__'))
-            folder = ET.fromstring(archive.read('MediaPool/Master/MpFolder.xml'))
+            folder = ET.fromstring(archive.read('MediaPool/Master/MpFolder.xml').replace(b'ListMgt::', b'ListMgt__'))
             pool = project.find('MediaPool/Sm2MediaPool')
+            self.assertEqual(project.findtext('.//Sm2MediaPoolLockableBlob/BlobOwner'), pool.get('DbId'))
+            metadata = bytes.fromhex(project.findtext('FieldsBlob'))
+            for key, kind in [('ProjectFeatures', 5), ('ProjectDbMigrationState', 4)]:
+                self.assertEqual(metadata.split(key.encode('utf-16-be'))[1][:4], struct.pack('>I', kind))
             self.assertEqual(read_keyed_dictionary(bytes.fromhex(pool.findtext('FieldsBlob')))['RootFolderRef'],
                              folder.get('DbId'))
             handle = folder.find('.//Sm2Timeline')

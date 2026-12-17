@@ -63,6 +63,10 @@ does not guess missing panner values, source angles or physical channels.
 Unresolved routes and unsupported retimes block native export. A failed DRP
 does not prevent the desktop from checking each DRT independently. The writer
 does not silently remove failed timelines to create a partial DRP.
+If the full project is blocked, each successful DRT also gets an independent
+`Timeline Only.drp` attempt in `Timelines/`. This project includes the selected
+timeline and its dependencies, not the other edits or unused media. Import it
+through Project Manager. The full DRP status remains blocked in both reports.
 Empty editorial timelines retain their tracks and clock with a warning. Check
 29.97 playback and timecode display in Resolve; the archive check verifies the
 sequence clock, not the project's timecode display mode.
@@ -99,7 +103,9 @@ Position and scale are converted per placement. Premiere scale is divided by
 the source-to-timeline fit percentage (including nested source dimensions).
 Scale-to-frame policy 1 uses the fitted image as 100%. Uniform scale drives
 both axes. Premiere source-clock keys are compared in clip-relative time on
-read-back. Keys must fall on whole frames and are written as linear; ease,
+read-back. Outside the visible edit, the nearest value is held or a linear
+segment is sampled at the trim boundary. Original keys remain in the private
+inventory. Visible keys must fall on whole frames and are written as linear; ease,
 spatial handles, rotation, anchor, crop and opacity are not reproduced. A single
 key reads back as a constant. A fixed Motion effect and a centered animated
 Transform can share one editable position/zoom track. Unsupported stacks block.

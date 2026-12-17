@@ -697,6 +697,7 @@ class PremiereSolveWindow:
 
 
 def _export_resolve(project, folder, stem, summary, progress):
+    from dataclasses import replace
     from premieresolve.converters.resolve_plan import plan_resolve
     from premieresolve.converters.sequence_selection import select_editorial_sequence
     from premieresolve.writers.resolve import ResolveBlockers, write_resolve_project
@@ -704,7 +705,9 @@ def _export_resolve(project, folder, stem, summary, progress):
     if progress:
         progress(0.55, "Checking Resolve timeline dependencies…")
     try:
-        summary["resolve_plan"] = plan_resolve(project).inventory()
+        plan = plan_resolve(project)
+        summary["resolve_plan"] = plan.inventory()
+        dependencies = {item.editorial_id: item for item in plan.timelines}
     except ValueError as exc:
         summary["resolve_plan"] = {"stage": "blocked", "error": str(exc)}
 
@@ -713,8 +716,16 @@ def _export_resolve(project, folder, stem, summary, progress):
             if summary["resolve_plan"]["stage"] == "blocked":
                 raise ValueError("Resolve planning failed; see private report")
             selected = select_editorial_sequence(project, sequence.id) if sequence else project
+            if sequence and path.suffix == '.drp':
+                required = set(dependencies[sequence.id].media_ids)
+                selected = replace(selected, name=path.stem,
+                    sequences=tuple(replace(item, is_compound=True) if item.is_editorial and item.id != sequence.id
+                                    else item for item in selected.sequences),
+                    assets=tuple(asset for asset in selected.assets if asset.id in required),
+                    bins=tuple(replace(folder, asset_ids=tuple(key for key in folder.asset_ids if key in required))
+                               for folder in selected.bins))
             return write_resolve_project(selected, path, allow_lossy=True,
-                                         timeline_id=sequence.id if sequence else None).to_dict()
+                                         timeline_id=sequence.id if sequence and path.suffix == '.drt' else None).to_dict()
         except ResolveBlockers as exc:
             return {"succeeded": False, "error": str(exc), "blockers": dict(exc.counts), "details": exc.details}
         except (ValueError, OSError) as exc:
@@ -730,8 +741,11 @@ def _export_resolve(project, folder, stem, summary, progress):
             progress(0.65 + 0.29 * (index - 1) / len(edits), f"Checking Resolve timeline {index} of {len(edits)}…")
         path = timeline_dir / f"{index:03} - {_safe_name(sequence.name)[:60]}.drt"
         report = export(path, sequence)
-        summary["timelines"].append({"sequence_name": sequence.name, "sequence_id": sequence.id,
-                                     "timeline_number": index, "path": str(path), "report": report})
+        entry = {"sequence_name": sequence.name, "sequence_id": sequence.id,
+                 "timeline_number": index, "path": str(path), "report": report}
+        if not archives['drp']['succeeded'] and report['succeeded']:
+            entry['timeline_project'] = export(path.with_name(f'{path.stem} - Timeline Only.drp'), sequence)
+        summary['timelines'].append(entry)
         if len(edits) == 1:
             archives["drt"] = report
 
@@ -775,6 +789,10 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
         prefix = f"{timeline['timeline_number']:03} · " if 'timeline_number' in timeline else ''
         lines.append(("muted" if report.get("succeeded") else "unsupported",
                       f"  {prefix}{timeline['sequence_name']}: {state}  ({detail})"))
+        standalone = timeline.get('timeline_project')
+        if standalone:
+            lines.append(('muted' if standalone['succeeded'] else 'unsupported',
+                          f"  {prefix}Timeline-only DRP: {standalone.get('output_path') or standalone.get('error')}"))
     media = summary.get("media_availability", {})
     if summary.get("luts"):
         lines.append(("heading", "Color · LUT assignments"))

@@ -82,6 +82,26 @@ def compose_motion(effects, source, sequence):
                             mapped(width, 'Scale Width', lambda value: _number(value) * horizontal)))
 
 
+def _visible_keys(keys, duration):
+    if not keys:
+        return ()
+    if any(left.time.seconds >= right.time.seconds for left, right in zip(keys, keys[1:])):
+        raise ValueError('Motion requires distinct, ordered keys')
+    if keys[0].time.seconds >= duration:
+        return (Keyframe(Time(0), keys[0].value),)
+    if keys[-1].time.seconds <= 0:
+        return (Keyframe(Time(0), keys[-1].value),)
+    visible = [key for key in keys if 0 <= key.time.seconds <= duration]
+    for left, right in zip(keys, keys[1:]):
+        start, end = left.time.seconds, right.time.seconds
+        for boundary in (0, duration):
+            if start < boundary < end:
+                fraction = float((boundary - start) / (end - start))
+                value = left.value + fraction * (right.value - left.value)
+                visible.append(Keyframe(Time(boundary), value))
+    return tuple(sorted(visible, key=lambda key: key.time.seconds))
+
+
 def resolve_motion(clip, fit):
     transform = clip.transform
     if clip.scale_to_frame_policy == 1:
@@ -104,8 +124,9 @@ def resolve_motion(clip, fit):
         if parameter is None:
             return EffectParameter('', default)
         keys = tuple(Keyframe(Time(key.time.seconds - trim), convert(key.value)) for key in parameter.keyframes)
+        keys = _visible_keys(keys, clip.record_end.seconds - clip.record_start.seconds)
         value = keys[0].value if keys else convert(parameter.value)
-        return EffectParameter('', value, keys)
+        return EffectParameter('', value, keys if len(keys) > 1 else ())
 
     def zoom(value):
         return _number(value) / (100 * fit)

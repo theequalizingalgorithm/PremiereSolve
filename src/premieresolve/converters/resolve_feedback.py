@@ -74,4 +74,6 @@ def feedback_text(project: Project, summary: dict) -> str:
         lines.append(f'Timeline {index}: {sequence.width}x{sequence.height} @ {sequence.frame_rate} fps | '
                      f"video {counts['video']}, audio {counts['audio']}, markers {len(sequence.markers)}, "
                      f"transitions {transitions}, source Lumetri effects {grades} | DRT: {_status(entry['report'])}")
+        if 'timeline_project' in entry:
+            lines.append(f"Timeline {index} only — DRP: {_status(entry['timeline_project'])}")
     return '\n'.join(lines) + '\n'

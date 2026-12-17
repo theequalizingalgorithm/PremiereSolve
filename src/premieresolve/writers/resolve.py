@@ -20,6 +20,7 @@ from premieresolve.readers.premiere import TICKS_PER_SECOND
 from premieresolve.readers.resolve import read_resolve_project
 from premieresolve.readers.resolve_audio import decode_selector_address, read_audio_selector_words
 from premieresolve.writers.resolve_codec import dictionary, envelope, fields, locator, marker_blob, selector
+from premieresolve.writers.resolve_codec import sequence_version, timeline_media
 from premieresolve.writers.resolve_effects import compose_motion, filters, resolve_motion
 from premieresolve.writers.resolve_grades import input_lut, lut_body
 from premieresolve.writers.resolve_transitions import placement
@@ -54,8 +55,10 @@ def _record(tag, identity=None, **values):
     return node
 
 
-def _append(vector, child):
-    _add(vector, 'Element').append(child)
+def _append(vector, child, *, first=False):
+    element = ET.Element('Element')
+    element.append(child)
+    vector.insert(0 if first else len(vector), element)
 
 
 def _rate(rate):
@@ -88,18 +91,24 @@ def _project(name, sequence, handles, pool, master, gallery):
     config = dictionary(SetupBA=envelope(fields(settings), version=1))
     _add(root, 'CommonConfig').append(_record('SM_Config', FieldsBlob=config, User=None, ConfigId=0,
         UserId=0, ProjId=0, SsnId=0, Name='Converted.Cfg', LockSysId=None, DbSavedTime=0, MultiSysData=None))
-    _populate(root, DeletedSsnList=None, IsADeliverableProject='false', NumReader=0,
+    _populate(root, DeletedSsnList=None, IsADeliverableProject='false', DeliverableProjectEDLStr=None,
+              DeliverableSessionName=None, NumReader=0,
               ClipInfoSeed=0, ReelSeed=0, EDLSeed=0, RenderTextEnabled='true', RenderTextGanged='true',
-              RenderTextPrefixed='true', IsAutoSave='false', ProjRef=None, Thumbnails=None)
+              RenderTextPrefixed='true', activeStereoLeftSession=None, activeStereoRightSession=None,
+              IsAutoSave='false', ProjRef=None, Thumbnails=None)
     _add(root, 'MediaPool').append(_record('Sm2MediaPool', pool, FieldsBlob=dictionary(RootFolderRef=master),
                                           SmartFolderVec=None, StereoSource=2))
     _populate(root, ProjectVersion=15, GroupList=None)
     _add(root, 'GroupListObj').append(_record('Sm2GroupList', FieldsBlob=None, GroupList=None,
                                              LockSysId=None, DbSavedTime=0))
     _add(root, 'IsLiveCollaborationEnabled', 'false')
-    _add(root, 'LockableBlobMap').append(_record('Sm2LockableBlobMap', FieldsBlob=None, LocableBlobSet=None))
+    lockables = _record('Sm2LockableBlobMap', FieldsBlob=None, LocableBlobSet=None)
+    _append(lockables.find('LocableBlobSet'), _record('Sm2MediaPoolLockableBlob', FieldsBlob=None,
+                                                     BlobOwner=pool, DbSavedTime=0))
+    _add(root, 'LockableBlobMap').append(lockables)
     _add(root, 'PowerNodeList').append(_record('ListMgt::LmPowerNodeList', FieldsBlob=None,
                                              PowerNodes=None, LockSysId=None, DbSavedTime=0))
+    _populate(root, Notes=None, FaceTaggingClipVec=None, FaceTaggingPeopleVec=None)
     return root
 
 
@@ -132,7 +141,7 @@ def _media(asset: MediaAsset, identity, folder, rate):
         _add(item, 'Video').append(_record('BtVideoInfo', FieldsBlob=None, Clip=path, Time=time,
             Geometry=geometry, Radiometry=None, Proxy=dictionary(UniqueId=_id(), DbType='BtVideoProxy'),
             VideoMetadata=dictionary(UniqueId=_id(), DbType='BtVideoMetadata'), MediaMetadata=None,
-            Type='STANDARD_CLIP'))
+            Type='STANDARD_CLIP', Eye='SUB_TRACK_MONO'))
     if not video or asset.audio_sample_rate or asset.audio_channel_count or asset.audio_frame_count:
         if not (asset.audio_sample_rate and asset.audio_frame_count and asset.audio_frame_count > 0
                 and asset.audio_channel_count and 0 < asset.audio_channel_count <= 64):
@@ -265,13 +274,16 @@ def _reference(clip):
     return clip.media_id or clip.multicam_source_id or clip.nested_sequence_id
 
 
-def _local_grade(item, sequence, name):
-    version = _record('ListMgt::LmVersion', FieldsBlob=None, Name='Version 1', HasCorrection='true',
-                      VerType=0, ImplVersion=1, IncludedInRecording='true', FlatPassEnabled='false',
-                      RGBAOutputEnabled='false', Body=lut_body(name, sequence.width, sequence.height),
+def _local_grade(item, sequence, name=None):
+    kind = int(name is None)
+    body = (sequence_version(sequence.width, sequence.height, 0) if name is None
+            else lut_body(name, sequence.width, sequence.height))
+    version = _record('ListMgt::LmVersion', FieldsBlob=None, Name='Version 1', HasCorrection=str(name is not None).lower(),
+                      VerType=kind, ImplVersion=1, IncludedInRecording='true', FlatPassEnabled='false',
+                      RGBAOutputEnabled='false', Body=body,
                       UseVersionClipProcParams='true')
     table = _record('ListMgt::LmVersionTable', FieldsBlob=dictionary(ActiveVersionType=0),
-                    VerType=0, pActive=version.get('DbId'))
+                    VerType=kind, pActive=version.get('DbId'))
     _append(_add(table, 'Locals'), version)
     _add(table, 'DbSavedTime', 0)
     wrapper = ET.Element('pLmVerTable')
@@ -351,29 +363,34 @@ def _timeline(sequence: Sequence, folder, assets, ids, groups, *, source=None):
     if not length and source:
         raise ValueError('A nonempty nested source is required')
     _populate(container, SubtitleTrackVec=None, GeometryTrackVec=None, DbSavedTime=0)
+    extents = struct.pack('<dd', float(origin / rate), float(length / rate))
     if source:
         handle = ids[source]
         tag = 'Sm2MpMulticamClip' if sequence.is_multicam else 'Sm2MpCompoundClip'
         item = timeline = _pool_item(tag, handle, sequence.name, folder, None)
-        _populate(item, MatteVec=None, AudioSource='AUDIO_SOURCE_EMBEDDED', PTZRPresetType=0, SlateTC=-68719476737)
     else:
-        item = _pool_item('Sm2MpTimelineClip', _id(), sequence.name, folder, None)
+        pool_id = _id()
+        item = _pool_item('Sm2MpTimelineClip', pool_id, sequence.name, folder, timeline_media(pool_id, extents))
         timeline = _record('Sm2Timeline', handle, FieldsBlob=None, Name=sequence.name, MpTimelineClip=item.get('DbId'))
+    _populate(item, MatteVec=None, AudioSource='AUDIO_SOURCE_EMBEDDED', PTZRPresetType=0, SlateTC=-68719476737)
     metadata = dictionary(SeqRef=container_id, IsRenderCacheBAVersioned=True, FirstMainBusFormat=2,
                           DolbyVisionVersion=4)
-    _add(timeline, 'Sequence').append(_record('Sm2Sequence', identity, FieldsBlob=metadata,
-        UniqueSequenceId=_id(), MediaExtents=struct.pack('<dd', float(origin / rate), float(length / rate)),
+    cache = struct.pack('>I', 36) + zlib.compress(struct.pack('<HH', 3, 1) + bytes(32))
+    record = _record('Sm2Sequence', identity, FieldsBlob=metadata,
+        UniqueSequenceId=_id(), MediaExtents=extents,
         FrameRate=_rate(rate), Resolution=struct.pack('>QQ', sequence.width, sequence.height),
-        VideoTrackVec=None, AudioTrackVec=None, Parent=handle, LastChangedTime=0, RenderCacheBA=None,
-        AuxRenderCacheBA=None, UIElementsState=None, NumOutputAudioChannels=2, OutputAudioGain=0,
-        PinsBA=None, ImportExportMetadataBA=None, LockSysId=None, DbSavedTime=0))
-    if source:
-        _populate(item, VideoMetadata=dictionary(UniqueId=_id(), DbType='BtVideoMetadata'), MediaMetadata=None)
-        return item, identity, container
-    _populate(timeline, OfflineFrameOffset=0, PTZRPresetType=0, VideoStereoSource=0, Type=0,
-              EnableLTC='false', LTCSyncDelay=0, EnableAudio='false', AudioSyncDelay=0)
-    _add(item, 'TimelineSharedHandle').append(timeline)
-    return item, handle, container
+        VideoTrackVec=None, AudioTrackVec=None, Parent=handle, LastChangedTime=0, RenderCacheBA=cache,
+        AuxRenderCacheBA=cache, UIElementsState=None, NumOutputAudioChannels=2, OutputAudioGain=0,
+        PinsBA=None, ImportExportMetadataBA=None, LockSysId=None, DbSavedTime=0)
+    _local_grade(record, sequence)
+    _add(timeline, 'Sequence').append(record)
+    if not source:
+        _populate(timeline, OfflineFrameOffset=0, PTZRPresetType=0, VideoStereoSource=0, Type=0,
+                  ImportExportMetadataBA=None, EnableLTC='false', LTCSyncDelay=0, EnableAudio='false',
+                  AudioSyncDelay=0, ModTimeInSecs=0, CreateTimeInSecs=0)
+        _add(item, 'TimelineSharedHandle').append(timeline)
+    _populate(item, VideoMetadata=dictionary(UniqueId=_id(), DbType='BtVideoMetadata'), MediaMetadata=None)
+    return item, identity if source else handle, container
 
 
 def _audio_lane(sequence, clip):
@@ -461,6 +478,12 @@ def _prepare_sources(project, root_ids, report):
                             clip = replace(clip, transform=compose_motion(motion, source, sequence))
                             report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'composed-motion',
                                 'Fixed Motion and animated Transform combined into one editable position/zoom track.', clip.id))
+                        if clip.transform and clip.source_in and clip.source_out and any(
+                                not clip.source_in.seconds <= key.time.seconds <= clip.source_out.seconds
+                                for axis in (*clip.transform.position, *clip.transform.scale) for key in axis.keyframes):
+                            report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'trimmed-motion',
+                                'Motion keys outside the edit are held or interpolated at the trim boundaries. '
+                                'Original keys remain in the private inventory.', clip.id))
                         grades = [effect for effect in active if effect.native_identifier == 'AE.ADBE Lumetri']
                         names = tuple(name for effect in grades if (name := input_lut(effect)))
                         if len(names) > 1:
@@ -571,7 +594,7 @@ def _documents(project, roots, assets, full, children):
     for sequence in roots:
         destination = timeline_folders.get(sequence.id, master)
         timeline, handle, container = _timeline(sequence, destination, references, ids, project.sync_groups)
-        _append(locations[destination][1], timeline)
+        _append(locations[destination][1], timeline, first=not full)
         handles.append(handle)
         containers[f'SeqContainer/{container.get("DbId")}.xml'] = container
         originals[timeline.find('TimelineSharedHandle/Sm2Timeline/Sequence/Sm2Sequence').get('DbId')] = sequence
