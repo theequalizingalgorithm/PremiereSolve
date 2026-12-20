@@ -1,3 +1,3 @@
 """PremiereSolve offline project inspection and conversion foundation."""
 
-__version__ = "0.3.13"
+__version__ = "0.3.14"
