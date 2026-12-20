@@ -38,6 +38,7 @@ def review_summary(entry: dict) -> str:
               'discrete-levels': 'Independent channel levels on linked multicam lanes',
               'adaptive-recording': 'Linked WAV groups on adaptive tracks',
               'camera-bank': 'Nested camera banks exposed on outer multicams',
+              'camera-gap': 'Selected camera cuts with incomplete enabled picture',
               'nested-camera-review': 'Nested camera banks requiring angle review',
               'video-alias': 'Same-bin video aliases sharing media',
               'sole-angle': 'Check inferred single active angles',

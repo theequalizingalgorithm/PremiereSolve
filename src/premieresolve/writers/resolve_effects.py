@@ -28,6 +28,17 @@ def _block(kind, slots):
     return fields({1: body})
 
 
+def _animated_axis(identifier, points):
+    payload = b''.join(struct.pack('<iId', int(frame), 0x000c0000, value) for frame, value in points)
+    return fields({1: identifier, 10: struct.pack('>i', -len(payload)) + payload})
+
+
+def dissolve_filter(kind, slot, duration):
+    slots = [b''] * 5
+    slots[slot] = _animated_axis(139, ((0, 0.0), (duration, 1.0)))
+    return envelope(_block(kind, slots))
+
+
 def _axis(identifier, parameter, rate, origin):
     keys = parameter.keyframes
     if not keys:
@@ -35,9 +46,7 @@ def _axis(identifier, parameter, rate, origin):
     frames = [key.time.in_rate(rate) + origin for key in keys]
     if any(frame.denominator != 1 for frame in frames) or frames != sorted(set(frames)):
         raise ValueError('Motion requires distinct, ordered whole-frame keys')
-    payload = b''.join(struct.pack('<iId', int(frame), 0x000c0000, key.value)
-                       for frame, key in zip(frames, keys, strict=True))
-    return fields({1: identifier, 10: struct.pack('>i', -len(payload)) + payload})
+    return _animated_axis(identifier, zip(frames, (key.value for key in keys), strict=True))
 
 
 def _point(value, index):

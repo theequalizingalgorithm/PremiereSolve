@@ -15,6 +15,7 @@ _VIDEO = {
 }
 _AUDIO = {'constant power': 'Cross Fade +3DB', 'constant gain': 'Cross Fade 0DB',
           'exponential fade': 'Cross Fade -3DB', 'custom fade': 'Cross Fade 0DB'}
+_DISSOLVES = {'Cross Dissolve': (18, 4), 'Dip To Color Dissolve': (22, 3)}
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class TransitionPlacement:
     cut: Fraction
     alignment: int
     position: int
+    dissolve: tuple[int, int] | None = None
 
 
 def placement(transition, track, rate):
@@ -64,4 +66,8 @@ def placement(transition, track, rate):
             or (sides.get('HasIncomingClip') and not incoming) or (sides.get('HasOutgoingClip') and not outgoing)):
         raise ValueError('Transition does not match the edit')
     alignment = 0 if round(cut) == start else 1 if round(cut) == end else 2
-    return TransitionPlacement(preset, start, end - start, cut, alignment, 2 if audio else 1)
+    one_sided = transition.name.strip().casefold() in ('fade in', 'fade out')
+    two_sided = incoming and outgoing and not one_sided and all(sides.values())
+    dissolve = _DISSOLVES.get(preset) if two_sided else None
+    position = 2 if audio or dissolve else 1
+    return TransitionPlacement(preset, start, end - start, cut, alignment, position, dissolve)

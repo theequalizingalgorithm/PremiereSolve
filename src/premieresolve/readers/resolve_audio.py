@@ -121,23 +121,27 @@ def read_audio_info_sample_rate(text: str) -> int:
     return rates.pop()
 
 
-def read_audio_info_channel_count(text: str) -> int:
-    """Return the physical channel count shared by every track of a native audio-info record."""
+def read_audio_info_channel_count(text: str, *, embedded: bool = False) -> int:
+    """Count discrete embedded mono tracks, otherwise return the shared track width."""
     try:
         data = bytes.fromhex(text)
     except ValueError as exc:
         raise ValueError("audio track metadata is not hexadecimal") from exc
     counts: set[int] = set()
-    for track_data in read_keyed_dictionary(data).values():
+    tracks = read_keyed_dictionary(data)
+    discrete = embedded and len(tracks) > 1 and set(tracks) == {str(index) for index in range(len(tracks))}
+    for slot, track_data in tracks.items():
         if not isinstance(track_data, bytes):
             raise ValueError("invalid audio track metadata")
-        count = read_keyed_dictionary(track_data).get("NumChannels")
+        track = read_keyed_dictionary(track_data)
+        discrete = discrete and track.get('IdxTrack') == int(slot) and track.get('CodecName') == 'Linear PCM'
+        count = track.get("NumChannels")
         if not isinstance(count, int) or count <= 0:
             raise ValueError("audio track has no valid channel count")
         counts.add(count)
     if len(counts) != 1:
         raise ValueError("audio tracks disagree on channel count")
-    return counts.pop()
+    return len(tracks) if discrete and counts == {1} else counts.pop()
 
 
 def read_audio_info_frame_count(text: str) -> int:

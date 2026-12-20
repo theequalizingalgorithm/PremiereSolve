@@ -217,7 +217,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                 continue
             try:
                 rate = read_audio_info_sample_rate(info.findtext("TracksBA") or "")
-                channels = read_audio_info_channel_count(info.findtext("TracksBA") or "")
+                channels = read_audio_info_channel_count(info.findtext("TracksBA") or "", embedded=True)
                 frames = read_audio_info_frame_count(info.findtext("TracksBA") or "")
             except ValueError:
                 continue

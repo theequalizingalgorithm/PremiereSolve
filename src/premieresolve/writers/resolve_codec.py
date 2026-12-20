@@ -50,7 +50,7 @@ def _map(values, *, display=False):
             kind, payload = 6, struct.pack('>d', value)
         elif key == 'ProjectFeatures':
             kind, payload = 5, struct.pack('>Q', value)
-        elif key in ('Type', 'SampleRate'):
+        elif key in ('Type', 'SampleRate', 'BitDepth'):
             kind, payload = 3, struct.pack('>I', value)
         elif key in ('Duration', 'ProjectDbMigrationState', 'LastModTimeForCache') or not -(2**31) <= value < 2**31:
             kind, payload = 4, struct.pack('>q', value)
@@ -99,8 +99,8 @@ def envelope(payload: bytes, version: int = 2, *, compress=False) -> bytes:
     return struct.pack('>I', version) + _sized(b'\x80' + payload)
 
 
-def channel_vector(identity, indices):
-    return dictionary(**{str(slot): dictionary(MediaRef=identity, **({'ChannelIdx': index} if index else {}))
+def channel_vector(identity, indices, *, explicit_zero=False):
+    return dictionary(**{str(slot): dictionary(MediaRef=identity, **({'ChannelIdx': index} if index or explicit_zero else {}))
                          for slot, index in enumerate(indices)})
 
 
@@ -164,17 +164,27 @@ def marker_blob(markers, rate):
     return dictionary(BlobData=struct.pack('>I', 10001) + _sized(b'\x81' + compressed))
 
 
-def locator(path: str, *, video_id=None, embedded=False, codec=None) -> str:
+XAVC_VIDEO_CODECS = frozenset(('xavc_intra', 'xavc_intraRaw', 'xavcRaw'))
+
+
+def media_path(path: str):
     source = PureWindowsPath(path) if PureWindowsPath(path).drive else PurePosixPath(path)
     if not source.is_absolute() or not source.name or '\0' in path:
         raise ValueError('Resolve requires an absolute media file path')
+    return source
+
+
+def locator(path: str, *, video_id=None, embedded=False, codec=None, audio_codec=None) -> str:
+    source = media_path(path)
     values = {1: str(source.parent).encode(), 2: source.name.encode(), 15: 12, 16: 100,
               18: 16384 if video_id or embedded else 32768}
+    if embedded and audio_codec:
+        values[5] = audio_codec.encode('ascii')
     if video_id:
         values.update({6: source.name.encode(), 7: video_id.encode()})
         if codec:
             values[5] = codec.encode('ascii')
-    if codec == 'xavc_intra' and (video_id or embedded):
+    if (video_id and codec in XAVC_VIDEO_CODECS) or (embedded and codec == 'xavc_intra'):
         values[18] = 16396
     return envelope(fields(values)).hex()
 

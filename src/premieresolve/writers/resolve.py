@@ -26,10 +26,10 @@ from premieresolve.writers.resolve_retime import curve_points, read_curve, write
 from premieresolve.readers.resolve_markers import _COLORS, _decompress, _fields
 from premieresolve.readers.resolve_audio import _audio_payload, _field_bytes
 from premieresolve.readers.resolve_audio import decode_selector_address, read_audio_selector_words, read_keyed_dictionary
-from premieresolve.writers.resolve_codec import dictionary, envelope, fields, locator, marker_blob, selector
+from premieresolve.writers.resolve_codec import XAVC_VIDEO_CODECS, dictionary, envelope, fields, locator, marker_blob, media_path, selector
 from premieresolve.writers.resolve_mixer import studio_model, verify_studio_model
 from premieresolve.writers.resolve_codec import channel_vector, output_setup, sequence_setup, sequence_version, timeline_media
-from premieresolve.writers.resolve_effects import compensate_anchor, compose_motion, filters, resolve_motion, resolve_rotation
+from premieresolve.writers.resolve_effects import compensate_anchor, compose_motion, dissolve_filter, filters, resolve_motion, resolve_rotation
 from premieresolve.writers.resolve_defaults import project_defaults
 from premieresolve.writers.resolve_grades import input_lut, lut_body
 from premieresolve.writers.resolve_transitions import placement
@@ -184,10 +184,16 @@ def _video_descriptor(asset):
                 'BT.709,8-bit,Display-Referred', 'Sony S-Log3/S-Gamut3', 'Sony S-Log3/S-Gamut3.Cine'):
             size = 33193984
             color = {1: 420, 2: 2, 17: 50, 18: 15990886, 19: 0}
-    elif (codec == 'xi41' and profile == 'Sony S-Log3/S-Gamut3' and raster == (3840, 2160)
-          and Path(asset.path or '').suffix.lower() == '.mxf'):
-        codec, size = 'xavc_intra', 22134784
-        color = {1: 120, 2: 2, 14: 2, 15: 30, 16: 54, 17: 50, 18: 15990886, 19: 0}
+    elif raster == (3840, 2160) and Path(asset.path or '').suffix.lower() == '.mxf':
+        if codec == 'xi41' and profile in ('Sony S-Log3/S-Gamut3', 'Sony S-Log3/S-Gamut3.Cine'):
+            cine = profile == 'Sony S-Log3/S-Gamut3.Cine'
+            codec, size = 'xavc_intraRaw' if cine else 'xavc_intra', 22134784
+            color = {1: 120, 2: 2, 14: 2, 15: 32 if cine else 30, 16: 54, 17: 50, 18: 15990886, 19: 0}
+        elif codec == 'avl0' and profile == '1012,1001,1,Narrow,YCC,8-bit,Scene-Referred':
+            codec, size = 'xavcRaw', 16605184
+            color = {1: 120, 2: 2, 5: 16, 14: 2, 15: 32, 16: 54, 17: 50, 18: 13107302, 19: 0}
+        else:
+            codec = None
     else:
         codec = None
     return codec, size, b'\x80' + fields(color) if color else None
@@ -198,6 +204,10 @@ def _media(asset: MediaAsset, identity, folder, rate, *, adaptive=False):
     name = asset.name
     base = fields({1: fields({6: 4})})
     video = asset.video_frame_rate is not None
+    codec, frame_size, radiometry = _video_descriptor(asset) if video else (None, None, None)
+    mono_tracks = (asset.audio_sample_rate == 48000 and
+                   (codec, asset.audio_channel_count) in (('xavcRaw', 4), ('xavc_intraRaw', 8)))
+    pcm = {'CodecName': 'Linear PCM', 'BitDepth': 2} if mono_tracks else {}
     if asset.recording_channel_index is not None:
         raise ValueError(f'{name}: unbound recording stream')
     groups = []
@@ -213,8 +223,8 @@ def _media(asset: MediaAsset, identity, folder, rate, *, adaptive=False):
             layout = {'Type': 0} if len(indices) == 2 else {}
             if asset.audio_sample_rate != 48000:
                 layout['SampleRate'] = asset.audio_sample_rate
-            outputs[str(index)] = dictionary(MediaExtents=extents, ChannelVecBA=channel_vector(audio_id, indices),
-                                             **layout)
+            channels = channel_vector(audio_id, indices, explicit_zero=mono_tracks)
+            outputs[str(index)] = dictionary(MediaExtents=extents, ChannelVecBA=channels, **layout, **pcm)
         base += fields({5: dictionary(**outputs)})
     if video:
         if not (asset.width and asset.height and asset.frame_count and asset.frame_count > 0):
@@ -228,9 +238,7 @@ def _media(asset: MediaAsset, identity, folder, rate, *, adaptive=False):
         tracks = {str(index): selector((index,), discrete=not adaptive) if len(groups) > 1 else selector(tuple(range(len(indices))))
                   for index, indices in enumerate(groups)}
         item.find('VirtualAudioTracksBA').text = dictionary(**tracks).hex()
-    codec = None
     if video:
-        codec, frame_size, radiometry = _video_descriptor(asset)
         size = struct.pack('>QQ', asset.width, asset.height)
         geometry = dictionary(UniqueId=_id(), DbType='BtGeometry', Resolution=size,
                               StoredResolution2=size, OutputResolution=size,
@@ -247,11 +255,13 @@ def _media(asset: MediaAsset, identity, folder, rate, *, adaptive=False):
         if not (asset.audio_sample_rate and asset.audio_frame_count and asset.audio_frame_count > 0
                 and asset.audio_channel_count and 0 < asset.audio_channel_count <= 64):
             raise ValueError(f'{asset.name}: incomplete audio channel metadata')
-        track = dictionary(UniqueId=_id(), DbType='BtAudioTrack', IdxTrack=0,
-                           StartTime=float(asset.start_time or 0), SampleRate=asset.audio_sample_rate,
-                           NumChannels=asset.audio_channel_count, Duration=asset.audio_frame_count)
+        tracks = {str(index): dictionary(UniqueId=_id(), DbType='BtAudioTrack', IdxTrack=index,
+                  StartTime=float(asset.start_time or 0), SampleRate=asset.audio_sample_rate,
+                  NumChannels=1 if mono_tracks else asset.audio_channel_count, Duration=asset.audio_frame_count, **pcm)
+                  for index in range(asset.audio_channel_count if mono_tracks else 1)}
         _append(_add(item, 'EmbeddedAudioVec'), _record('BtAudioInfo', audio_id, FieldsBlob=None,
-                Clip=locator(asset.path or '', embedded=video, codec=codec), TracksBA=dictionary(**{'0': track}), MediaMetadata=None))
+                Clip=locator(asset.path or '', embedded=video, codec=codec, audio_codec=pcm.get('CodecName')),
+                TracksBA=dictionary(**tracks), MediaMetadata=None))
     return item
 
 
@@ -439,13 +449,18 @@ def _local_grade(item, sequence, name=None):
 
 def _transition(spec, origin):
     blob = None
-    if spec.preset == 'Cross Fade 0DB':
+    effect = None
+    if spec.dissolve or spec.preset == 'Cross Fade 0DB':
         settings = struct.pack('<HH', 3, 1) + bytes(40)
-        blob = envelope(fields({2: struct.pack('>I', len(settings)) + zlib.compress(settings)}))
+        metadata = {2: struct.pack('>I', len(settings)) + zlib.compress(settings)}
+        if spec.dissolve:
+            metadata[1] = fields({21: origin + spec.start})
+            effect = dissolve_filter(*spec.dissolve, spec.duration)
+        blob = envelope(fields(metadata))
     return _record('Sm2TiTransition', FieldsBlob=blob, PrettyType=spec.preset,
                    Name=spec.preset.replace('DB', ' dB'), Start=origin + spec.start, Duration=spec.duration,
                    LinkedItemSync=None, WasDisbanded='false', MarkersBA=None, UiMemento=0, Flags=0,
-                   PriorityIndex=0, EffectFiltersBA=None, ImportExportMetadataBA=None,
+                   PriorityIndex=0, EffectFiltersBA=effect, ImportExportMetadataBA=None,
                    RenderTextEnabled='true', RenderTextGanged='true', RenderTextPrefixed='true',
                    AlignmentType=spec.alignment, Position=spec.position)
 
@@ -1151,7 +1166,49 @@ def _prepare_sources(project, root_ids, report, *, review=False, mix_links=None)
             child = _pair_multicam_tracks(child, selected_lanes.get(key, ()), report)
         outputs[key] = child
     _expose_camera_banks(outputs, prepared.values(), project.sync_groups, report)
-    return [prepared[key] for key in root_ids], outputs
+    roots = [prepared[key] for key in root_ids]
+    _check_camera_coverage(roots, outputs, report)
+    return roots, outputs
+
+
+def _check_camera_coverage(roots, children, report):
+    lanes = {(key, f'Camera {track.index + 1}'): track for key, child in children.items()
+             for track in child.tracks if child.is_multicam and track.kind == 'video'}
+
+    def covered(cut, start, end, visited):
+        key = cut.multicam_source_id, cut.selected_video_angle
+        lane = lanes.get(key)
+        if not lane or key in visited or not lane.enabled or lane.muted:
+            return False
+        cursor = start
+        for item in sorted(lane.clips, key=lambda clip: clip.record_start.seconds):
+            if not item.enabled or item.record_end.seconds <= cursor:
+                continue
+            if item.record_start.seconds > cursor:
+                return False
+            stop = min(end, item.record_end.seconds)
+            if item.multicam_source_id:
+                offset = item.source_in.seconds - item.record_start.seconds
+                if not covered(item, cursor + offset, stop + offset, visited | {key}):
+                    return False
+            cursor = stop
+            if cursor >= end:
+                return True
+        return False
+
+    for sequence in (*roots, *children.values()):
+        for track in sequence.tracks:
+            if track.kind != 'video' or not track.enabled or track.muted:
+                continue
+            for cut in track.clips:
+                if not cut.enabled or not cut.multicam_source_id or not cut.source_in or not cut.source_out:
+                    continue
+                if not covered(cut, cut.source_in.seconds, cut.source_out.seconds, set()):
+                    child = children[cut.multicam_source_id]
+                    frame = round(cut.record_start.in_rate(sequence.frame_rate))
+                    report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'camera-gap',
+                        f'{sequence.name} frame {frame}: {child.name} / {cut.selected_video_angle} lacks enabled '
+                        'picture for part or all of the cut. Kept the selected angle.', cut.id))
 
 
 def _expose_camera_banks(children, sequences, groups, report):
@@ -1165,13 +1222,17 @@ def _expose_camera_banks(children, sequences, groups, report):
     linked = {member for group in groups for member in group.member_ids}
     for key, outer in children.items():
         selected = selections.get(key, set())
-        if not outer.is_multicam or len(selected) < 2:
+        if not outer.is_multicam or not selected:
             continue
         video = {track.index: track for track in outer.tracks if track.kind == 'video'}
+        if selected <= {f'Camera {index + 1}' for index, track in video.items() if track.clips}:
+            continue
         cuts = [clip for track in video.values() for clip in track.clips]
         if len(cuts) != 1 or cuts[0].kind != ClipKind.MULTICAM:
             continue
         wrapper, = cuts
+        if len(selected) == 1 and wrapper.selected_video_angle not in selected:
+            continue
         inner = children[wrapper.multicam_source_id]
         angles = {track.index: track for track in inner.tracks if track.kind == 'video'}
         populated = {f'Camera {index + 1}' for index, track in angles.items() if track.clips}
@@ -1552,9 +1613,13 @@ def _verify_transition_cuts(sequence, lane, items, clips):
         return round(frame * TICKS_PER_SECOND / rate)
 
     expected = Counter()
+    dissolves = {}
     for transition in lane.transitions:
         spec = placement(transition, lane, rate)
-        expected[spec.preset, origin + spec.start, spec.duration, ticks(origin + spec.cut)] += 1
+        key = spec.preset, origin + spec.start, spec.duration, ticks(origin + spec.cut)
+        expected[key] += 1
+        if spec.dissolve:
+            dissolves[key] = spec.dissolve
     slot = 0
     for item in items:
         if item.tag != 'Sm2TiTransition':
@@ -1571,7 +1636,14 @@ def _verify_transition_cuts(sequence, lane, items, clips):
         matches = [cut for cut in set(map(ticks, boundaries)) if expected[(*key, cut)]]
         if len(matches) != 1:
             raise ValueError('Resolve read-back changed transition cut against adjacent edits')
-        expected[(*key, matches[0])] -= 1
+        identity = (*key, matches[0])
+        if identity in dissolves:
+            metadata = _field_bytes(_audio_payload(item.findtext('FieldsBlob')), 1)
+            if (len(boundaries) != 1 or not 0 < slot < len(clips) or item.findtext('Position') != '2'
+                    or _fields(metadata) != [(21, 0, key[1])]
+                    or item.findtext('EffectFiltersBA') != dissolve_filter(*dissolves[identity], key[2]).hex()):
+                raise ValueError('Resolve read-back changed two-sided dissolve or progress curve')
+        expected[identity] -= 1
     if any(expected.values()):
         raise ValueError('Resolve read-back lost a transition cut')
 
@@ -1590,6 +1662,13 @@ def _verify_audio_groups(item):
         tracks = read_keyed_dictionary(bytes.fromhex(audio.findtext('TracksBA', '')))
         stream = read_keyed_dictionary(tracks.get('0') or b'')
         count = stream.get('NumChannels')
+        if len(tracks) > 1:
+            for index in range(len(tracks)):
+                current = read_keyed_dictionary(tracks.get(str(index)) or b'')
+                if (current.get('IdxTrack') != index or current.get('NumChannels') != 1 or
+                        any(current.get(key) != stream.get(key) for key in ('StartTime', 'SampleRate', 'Duration'))):
+                    raise ValueError('Invalid Resolve embedded mono track layout')
+            count = len(tracks)
     else:
         owner = item.get('DbId')
         count = int(item.findtext('.//NumOutputAudioChannels', '0'))
@@ -1629,16 +1708,23 @@ def _verify_audio_groups(item):
 
 def _verify_media_descriptors(item):
     video = item.find('Video/BtVideoInfo')
-    flags = 16384 if video is not None else 32768
+    codec = None
+    location = None
     for descriptor in item.iter():
         if descriptor.tag not in ('BtVideoInfo', 'BtAudioInfo'):
             continue
         payload = _audio_payload(descriptor.findtext('Clip'))
         values = {number: value for number, wire, value in _fields(payload)}
-        if descriptor is video and values.get(5) == b'xavc_intra':
+        if descriptor is video:
+            codec = values.get(5, b'').decode('ascii')
+        flags = 16384 if video is not None else 32768
+        if (descriptor is video and codec in XAVC_VIDEO_CODECS) or codec == 'xavc_intra':
             flags = 16396
         if not values.get(1) or not values.get(2) or values.get(18) != flags:
             raise ValueError('Invalid Resolve media locator')
+        if location is not None and location != (values[1], values[2]):
+            raise ValueError('Resolve embedded audio path disagrees with video locator')
+        location = values[1], values[2]
         if descriptor is video:
             proxy = read_keyed_dictionary(bytes.fromhex(video.findtext('Proxy', '')))
             if proxy.get('DbType') != 'BtVideoProxy' or proxy.get('DataManagerID') != 50:
@@ -1797,6 +1883,7 @@ def _verify_graph(documents, *, full=None, originals=None, groups=()):
     pending = [(master, [])]
     pool_sources = set()
     inventory = []
+    camera_lists = {}
     while pending:
         folder, parents = pending.pop()
         identity = folder.get('DbId')
@@ -1811,6 +1898,8 @@ def _verify_graph(documents, *, full=None, originals=None, groups=()):
             if item.tag in ('Sm2MpTimelineClip', 'Sm2MpMulticamClip'):
                 kind = 'timeline' if item.tag == 'Sm2MpTimelineClip' else 'multicam'
                 inventory.append({'kind': kind, 'name': item.findtext('Name'), 'bins': path})
+                if kind == 'multicam':
+                    camera_lists[item.get('DbId')] = inventory[-1]['angles'] = []
     if folders:
         raise ValueError('Unreachable Resolve media pool folder')
     if not sources.keys() <= pool_sources:
@@ -1887,8 +1976,22 @@ def _verify_graph(documents, *, full=None, originals=None, groups=()):
                         raise ValueError('Invalid Resolve multicam track format')
                     angle_order[kind].append(angle)
                     angles[key] = width
+                    if kind == '0':
+                        placements = []
+                        camera_lists[owner.get('DbId')].append({'angle': angle, 'placements': placements})
                 for clip in track.findall('Items/Element/*'):
                     source = clip.findtext('MediaRef')
+                    camera_shot = (owner.tag == 'Sm2MpMulticamClip' and track.findtext('Type') == '0'
+                                   and clip.tag == 'Sm2TiVideoClip')
+                    if camera_shot and source in sources:
+                        if records[source] == 'Sm2MpVideoClip':
+                            location = _audio_payload(sources[source].findtext('Video/BtVideoInfo/Clip'))
+                            placement = media_path(clip.findtext('MediaFilePath') or '')
+                            if (_field_bytes(location, 1), _field_bytes(location, 2)) != (
+                                    str(placement.parent).encode(), placement.name.encode()):
+                                raise ValueError('Resolve camera placement path disagrees with pool locator')
+                        placements.append({'source': sources[source].findtext('Name'), 'path': clip.findtext('MediaFilePath'),
+                                           'start': clip.findtext('Start'), 'duration': clip.findtext('Duration')})
                     if source in sources:
                         if source not in clocks:
                             clocks[source] = _source_clock(sources[source])
@@ -1914,6 +2017,8 @@ def _verify_graph(documents, *, full=None, originals=None, groups=()):
                         continue
                     base = _field_bytes(_audio_payload(clip.findtext('FieldsBlob')), 1)
                     selected = _field_bytes(base, 3).decode('utf-8')
+                    if camera_shot:
+                        placements[-1]['selected_angle'] = selected
                     channel = 0
                     if clip.tag == 'Sm2TiAudioClip':
                         raw = clip.findtext('VirtualAudioTrackBA')

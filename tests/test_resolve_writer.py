@@ -41,6 +41,10 @@ from premieresolve.writers.resolve_retime import read_curve
 from premieresolve.readers.premiere import _title_geometry
 from premieresolve.writers.resolve import ResolveBlockers, _read_rotation, _read_volume_keys
 from premieresolve.writers.resolve import _bind_recordings, _recording_bank, _video_aliases
+from premieresolve.writers.resolve import _check_camera_coverage, _expose_camera_banks, _video_descriptor
+from premieresolve.writers.resolve import _media, _verify_media_descriptors, _verify_audio_groups
+from premieresolve.writers.resolve_codec import locator
+from premieresolve.writers.resolve_transitions import placement
 from premieresolve.writers.lumetri import add_lumetri
 from premieresolve.writers.premiere import _Builder
 from test_premiere_reader import _audio_bus_project_xml
@@ -80,6 +84,57 @@ class ResolveWriterTests(unittest.TestCase):
         self.source = self.folder / 'Cut.prproj'
         self.source.write_bytes(gzip.compress(_linked_edit()))
         self.project = read_premiere_project(self.source).project
+
+    def test_mxf_camera_descriptors_require_matching_profile_and_raster(self):
+        for codec, profile, native, size in (
+                ('avl0', '1012,1001,1,Narrow,YCC,8-bit,Scene-Referred', 'xavcRaw', 16605184),
+                ('xi41', 'Sony S-Log3/S-Gamut3.Cine', 'xavc_intraRaw', 22134784)):
+            asset = replace(self.project.assets[0], path='/other/interview.mXf', video_codec=codec,
+                            video_color_profile=profile, width=3840, height=2160)
+            self.assertEqual(_video_descriptor(asset)[:2], (native, size))
+            for changes in ({'width': 2048}, {'video_color_profile': None}, {'path': '/other/interview.mov'}):
+                self.assertEqual(_video_descriptor(replace(asset, **changes)), (None, None, None))
+
+    def test_embedded_mxf_track_layout_and_locator(self):
+        asset = replace(self.project.assets[0], path=r'E:\Card A\Clip.MXF', video_codec='xi41',
+                        video_color_profile='Sony S-Log3/S-Gamut3.Cine', width=3840, height=2160,
+                        audio_channel_count=8, audio_frame_count=48000, audio_sample_rate=48000)
+        for rate, count, expected in ((48000, 8, 8), (44100, 8, 1), (48000, 2, 1)):
+            item = _media(replace(asset, audio_sample_rate=rate, audio_channel_count=count), 'clip', 'bin', 24)
+            _verify_media_descriptors(item)
+            self.assertEqual(_verify_audio_groups(item), (1,) * count if count > 2 else (2,))
+            audio, = item.iter('BtAudioInfo')
+            tracks = read_keyed_dictionary(bytes.fromhex(audio.findtext('TracksBA')))
+            self.assertEqual(len(tracks), expected)
+            audio.find('Clip').text = locator(r'E:\Card B\Clip.MXF', embedded=True)
+            with self.assertRaisesRegex(ValueError, 'embedded audio path disagrees'):
+                _verify_media_descriptors(item)
+
+    def test_single_selected_outer_camera_and_nested_gap(self):
+        edit, = self.project.sequences
+        video = edit.tracks[0]
+        shot = replace(video.clips[0], record_end=Time(3), source_out=Time(4))
+        inner = replace(edit, id='inner', is_multicam=True, tracks=(replace(video, clips=(shot,)),
+                        replace(video, id='second', index=1, clips=(replace(shot, id='second-shot'),))))
+        wrapper = replace(shot, id='wrapper', media_id=None, kind=ClipKind.MULTICAM, source_in=Time(0),
+                          source_out=Time(3), multicam_source_id='inner', selected_video_angle='Camera 2')
+        outer = replace(edit, id='outer', is_multicam=True, tracks=(replace(video, clips=(wrapper,)),
+                        replace(video, id='empty', index=1, clips=())))
+        cut = replace(wrapper, id='cut', multicam_source_id='outer')
+        root = replace(edit, tracks=(replace(video, clips=(cut,)),))
+        children = {'outer': outer, 'inner': inner}
+        report = ConversionReport('prproj', 'drp')
+        _expose_camera_banks(children, [root], (), report)
+        self.assertEqual(children['outer'].tracks[1].clips[0].id, 'second-shot')
+        _check_camera_coverage([root], children, report)
+        self.assertEqual([issue.code for issue in report.issues], ['camera-bank'])
+        children['outer'] = outer
+        children['inner'] = replace(inner, tracks=(inner.tracks[0], replace(inner.tracks[1], clips=(
+            replace(shot, record_start=Time(1)),))))
+        root = replace(root, tracks=(replace(video, clips=(replace(cut, selected_video_angle='Camera 1'),)),))
+        _check_camera_coverage([root], children, report)
+        self.assertEqual(report.issues[-1].code, 'camera-gap')
+        self.assertIs(children['outer'], outer)
 
     def test_media_aliases_require_same_bin_path_and_interpretation(self):
         asset, = self.project.assets
@@ -920,6 +975,13 @@ class ResolveWriterTests(unittest.TestCase):
         self.assertAlmostEqual(right.audio_gain_db, -6.02059991328)
         with ZipFile(path) as archive:
             documents = {name: ET.fromstring(archive.read(name).replace(b'::', b'__')) for name in archive.namelist()}
+        camera_path = next(clip.find('MediaFilePath') for document in documents.values()
+                           for clip in document.iter('Sm2TiVideoClip') if clip.findtext('MediaFilePath'))
+        original = camera_path.text
+        camera_path.text = '/different-camera/' + Path(original).name
+        with self.assertRaisesRegex(ValueError, 'camera placement path disagrees'):
+            _verify_graph(documents)
+        camera_path.text = original
         audio_lane = next(track for document in documents.values() for track in document.iter('Sm2TiTrack')
                           if track.findtext('Type') == '1' and
                           read_keyed_dictionary(bytes.fromhex(track.findtext('FieldsBlob'))).get('AngleId') == 'Camera 1')
@@ -1027,6 +1089,19 @@ class ResolveWriterTests(unittest.TestCase):
         self.assertAlmostEqual(text.title_size, 52.1, places=5)
         self.assertEqual(black.kind, ClipKind.GENERATOR)
 
+    def test_one_sided_fade_at_shared_cut_is_not_a_cross_blend(self):
+        video = self.project.sequences[0].tracks[0]
+        first = replace(video.clips[0], record_end=Time(1))
+        second = replace(video.clips[0], id='incoming', record_start=Time(1))
+        track = replace(video, clips=(first, second))
+        fade = Transition('Cross Dissolve', Time(1), Time.at_rate(32, 24), alignment=Time(0),
+                          parameters=(EffectParameter('HasOutgoingClip', 'false'),
+                                      EffectParameter('HasIncomingClip', 'true')))
+        for entry in (fade, replace(fade, name='Fade In', parameters=())):
+            spec = placement(entry, track, 24)
+            self.assertEqual(spec.position, 1)
+            self.assertIsNone(spec.dissolve)
+
     def test_native_transition_items_and_unknown_preset(self):
         edit = self.project.sequences[0]
         for index, name in enumerate(('Cross Dissolve', 'Dip to Black', 'Dip to White', 'Flash', 'Wipe',
@@ -1056,6 +1131,19 @@ class ResolveWriterTests(unittest.TestCase):
                 member, = [entry for entry in archive.namelist() if entry.startswith('SeqContainer/')]
                 root = ET.fromstring(archive.read(member))
                 item, = root.iter('Sm2TiTransition')
+                if name in ('Cross Dissolve', 'Dip to Black'):
+                    self.assertEqual(item.findtext('Position'), '2')
+                    self.assertTrue(item.findtext('FieldsBlob'))
+                    block, = _fields(bytes.fromhex(item.findtext('EffectFiltersBA'))[9:])
+                    settings = _fields(block[2])
+                    kind, slot = (18, 4) if name == 'Cross Dissolve' else (22, 3)
+                    self.assertEqual(settings[:2], [(1, 0, kind), (7, 0, 2)])
+                    params = [value for number, wire, value in settings if number == 9]
+                    self.assertEqual([index for index, value in enumerate(params) if value], [slot])
+                    progress, keys = _fields(params[slot])
+                    self.assertEqual(progress, (1, 0, 139))
+                    self.assertEqual(list(struct.iter_unpack('<iId', keys[2][4:])),
+                                     [(0, 0x000c0000, 0.0), (8, 0x000c0000, 1.0)])
                 self.assertEqual((item.findtext('Start'), item.findtext('Duration'), item.findtext('AlignmentType')),
                                  ('20', '8', '2'))
 

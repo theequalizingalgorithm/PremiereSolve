@@ -274,7 +274,61 @@ Do not infer its microphone names or reproduce that routing by dropping the
 Premiere audio selections. The offline test recovers 38 of 134 WAV stream names;
 the remaining labels need recording metadata or editor confirmation.
 
+### Native dissolve differential
+
+Resolve's `Timeline 2.drt` has two centered 24-frame transitions at absolute
+frames 86468 and 86551. Both have `AlignmentType=2` and `Position=2`, not
+the writer's former video default `Position=1`. Both encode start frame in
+field 21 of the base record and a compressed 44-byte settings record.
+The filters distinguish the effects: Cross Dissolve uses type 18 and slot 4;
+Dip To Color Dissolve uses type 22 and slot 3 (zero-based). Parameter 139
+progresses from 0 at local frame zero to 1 at the transition duration.
+
+The writer applies these profiles to adjacent two-sided dissolves only,
+retaining the original cut and scaling the end key to the actual duration.
+An explicit one-sided fade must not blend an adjacent clip. The MTG edit
+has three dissolves (start/cut/duration: 30/35/18, 79/90/24, 128/143/30).
+The first two are asymmetric; confirm them in Resolve along with the third
+cut into a multicam. The reference does not establish an exact Premiere
+Ease In/Out curve equivalent or which missing field caused the black dip.
+
 ### Third differential: match individual cuts, not archive totals
+
+The 0.3.13 camera investigation matched 391 editorial switches to V25A by
+track, start, multicam name and selected angle. Three further switches feed
+the George, Evan and Nigel GoPro sources into `SCENE 3 ALL`. None of these
+counts establishes that Resolve can decode or relink a given camera.
+
+Of 102 video paths, 19 MXF video locators lacked the reference codec, frame
+size and XAVC flags: nine `avl0` (C) and ten `xi41` S-Gamut3.Cine (D).
+The writer now maps the observed UHD MXF profiles to `xavcRaw` and
+`xavc_intraRaw` respectively, without inferring settings from filenames.
+The test compares all 102 locator codecs, flags, frame sizes and scalar
+radiometry fields. Camera-specific nested radiometry records are not copied.
+The private archive report lists source placements per angle. A `camera-gap`
+warning identifies a selected cut without continuous enabled coverage on its
+lane or nested multicam. It does not fill gaps or switch cameras. The writer
+rejects direct camera placements whose directory or filename disagrees with
+the referenced pool locator, without needing the media online.
+
+The editor identified C and D as missing. Saved 0.3.10–0.3.12 DRTs also
+lack those descriptor fields, so the discrepancy alone does not explain
+why the cameras worked previously. The rebuilt offline DRP and DRT each
+match all 26 V25A C/D placements (13 per camera) by multicam, angle, pool
+path, track and clip flags, timing and rate. Three additional placements
+belong to the retained inner `Multicam` and match `GAMEPLAY SCENE 2`.
+The editor reports that Resolve can find C/D files but does not complete
+the Media Pool relink. The old writer declared a single multichannel stream.
+V25A instead has 116 indexed mono PCM tracks across 19 MXFs. For the two
+observed UHD profiles with 48 kHz audio (four channels on `xavcRaw`, eight
+on `xavc_intraRaw`), infer this layout and the reference PCM depth code 2.
+Premiere supplies channel count and rate, not an independent depth check.
+Keep one pool item per file and require identical embedded and video paths.
+Compare source timecode, frame count, rate, stream index, width, format,
+start at sample precision and duration in both exports. Exclude generated IDs
+and file-specific MXF metadata present on only two reference recordings;
+do not synthesize source Mob IDs. Host verification still needs direct pool
+playback after relink, then the same shots inside the multicam angle viewer.
 
 * V25A's 447 ordinary video placements match the generated DRT by track,
   start and duration. Premiere also supplies 43 adjustment clips and two titles.
