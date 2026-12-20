@@ -42,6 +42,8 @@ def _wav_labels(path, count):
                     if len(raw) != size or b'<!DOCTYPE' in raw:
                         return {}
                     root = ET.fromstring(raw.rstrip(b'\0'))
+                    for element in root.iter():
+                        element.tag = element.tag.rsplit('}', 1)[-1]
                     labels = {}
                     for track in root.findall('.//TRACK_LIST/TRACK'):
                         index = int(track.findtext('INTERLEAVE_INDEX', '0')) - 1
@@ -59,12 +61,13 @@ def recording_labels(project):
     cache = {}
     assets = []
     for asset in project.assets:
-        if asset.recording_channel_index is not None and asset.path:
-            key = (asset.path, len(asset.audio_channel_names))
+        if (asset.path and asset.path.lower().endswith(('.wav', '.wave', '.bwf')) and not asset.video_frame_rate
+                and 0 < (asset.audio_channel_count or 0) <= 64):
+            key = (asset.path, asset.audio_channel_count)
             if key not in cache:
                 cache[key] = _wav_labels(*key)
-            names = tuple(label or cache[key].get(index, '')
-                          for index, label in enumerate(asset.audio_channel_names))
+            prior = asset.audio_channel_names or ('',) * asset.audio_channel_count
+            names = tuple(cache[key].get(index) or label for index, label in enumerate(prior))
             asset = replace(asset, audio_channel_names=names)
         assets.append(asset)
     return replace(project, assets=tuple(assets))

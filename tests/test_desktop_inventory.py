@@ -310,6 +310,16 @@ class DesktopWindowTests(unittest.TestCase):
                 window._set_input(Path('next.prproj'))
             self.assertFalse(window.review_luts.get())
             self.assertFalse(window.lut_option.winfo_ismapped())
+            root.update()
+            self.assertTrue(window.auto_option.winfo_ismapped())
+            self.assertFalse(window.auto_media.get())
+            window.auto_option.invoke()
+            self.assertTrue(window.auto_media.get())
+            with patch('premieresolve.desktop.detect_format', return_value=ProjectFormat.RESOLVE_PROJECT):
+                window._set_input(source)
+            root.update()
+            self.assertFalse(window.auto_option.winfo_ismapped())
+            self.assertFalse(window.auto_media.get())
 
     def test_inventory_menu_shows_private_source_paths(self) -> None:
         try:

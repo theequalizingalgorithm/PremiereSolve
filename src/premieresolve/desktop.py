@@ -103,6 +103,7 @@ class PremiereSolveWindow:
         self.media_roots: list[str] = []
         self.lut_overrides: dict[str, str] = {}
         self.include_inventory = tk.BooleanVar(root)
+        self.auto_media = tk.BooleanVar(root)
         self.review_luts = tk.BooleanVar(root)
         self._banner_level = self._banner_target = 0.0
         self._banner_timer = None
@@ -161,6 +162,8 @@ class PremiereSolveWindow:
         style.map("Option.TCheckbutton", foreground=[("disabled", "#8195b2"), ("active", CYAN), ("selected", TEXT)])
         self.inventory_option = self._option("Include media list", self.include_inventory,
             "Adds original paths and timeline usage to the private report. No media is copied.")
+        self.auto_option = self._option("Auto media", self.auto_media,
+            "Check original paths, the project folder and selected folders for metadata. Keep Premiere paths.")
         self.lut_option = self._option("Review LUTs first", self.review_luts,
             "Review or replace color lookups before export. Automatic matching runs either way.")
         self.open_button = GlassButton(self.canvas, "Open folder", self._open_export_folder, state="disabled")
@@ -306,6 +309,9 @@ class PremiereSolveWindow:
         self._update_status()
         self._text(58, 558, "Options", 17, bold=True)
         self.inventory_option.place_on(image, 156, 541, 184, 34)
+        self.auto_option.place_on(image, 352, 541, 180, 34)
+        if self._format is not ProjectFormat.PREMIERE:
+            self.auto_option.place_forget()
         self.lut_option.place_on(image, 352, 541, 180, 34)
         if self._format not in (ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE):
             self.lut_option.place_forget()
@@ -380,6 +386,8 @@ class PremiereSolveWindow:
             return
         self.lut_overrides.clear()
         self.review_luts.set(False)
+        self.auto_media.set(False)
+        self.auto_option.place_forget()
         if self._format:
             self.include_inventory.set(False)
         self.lut_option.place_forget()
@@ -409,6 +417,7 @@ class PremiereSolveWindow:
         self._banner(max(760, self.canvas.winfo_width()))
         self.export_button.configure(state="normal")
         if detected is ProjectFormat.PREMIERE:
+            self.auto_option.place(x=352, y=541, width=180, height=34)
             self.status.set("Ready to export XML and check Resolve archive eligibility.")
         else:
             self.tools.entryconfigure(1, state="normal")
@@ -474,7 +483,7 @@ class PremiereSolveWindow:
         threading.Thread(
             target=self._export_worker,
             args=(source, destination, tuple(self.media_roots), self._queue_progress, self.lut_overrides.copy(),
-                  self.include_inventory.get()),
+                  self.include_inventory.get(), self.auto_media.get()),
             daemon=True,
         ).start()
 
@@ -608,7 +617,7 @@ class PremiereSolveWindow:
         self.tools.entryconfigure(0, state="normal" if not busy and self._format else "disabled")
         self.tools.entryconfigure(1, state="normal" if not busy and self._format in (
             ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE) else "disabled")
-        for control in (self.inventory_option, self.lut_option, self.tools_button, self.browse_button, self.folder_button,
+        for control in (self.inventory_option, self.auto_option, self.lut_option, self.tools_button, self.browse_button, self.folder_button,
                         self.media_button, self.fields[0]):
             control.configure(state=state)
         self.fields[1].configure(state="disabled" if busy else "readonly")
@@ -634,7 +643,7 @@ class PremiereSolveWindow:
         self.result_queue.put(("progress", (fraction, label)))
 
     def _export_worker(self, source: Path, destination: Path, media_folder: str | tuple[str, ...],
-                       progress=None, lut_overrides=None, include_inventory=False) -> None:
+                       progress=None, lut_overrides=None, include_inventory=False, auto_media=False) -> None:
         try:
             from premieresolve.converters.relink import media_availability, reconcile_video_sizes, relink_missing_media
             from premieresolve.converters.luts import link_luts
@@ -656,17 +665,22 @@ class PremiereSolveWindow:
                     available.append(folder)
                 else:
                     warnings += (f"Media folder not found: {folder}. This folder was skipped.",)
-            search_roots = available
-            automatic = project.native_format == 'prproj' and not any(roots)
-            if automatic:
-                parent = source.resolve().parent
-                if len(parent.parts) > 2 and parent != Path.home().resolve() and parent.is_dir():
-                    search_roots = [parent]
-            if search_roots:
+            availability = None
+            if project.native_format == 'prproj' and auto_media:
+                from premieresolve.converters.relink import supplement_media
+                if progress:
+                    progress(0.22, 'Checking local media references…')
+                project, availability = supplement_media(project, source, available)
+            elif project.native_format == 'prproj' and not available:
+                availability = {'mode': 'project-only', 'total': len(project.assets), 'found': None, 'unavailable': []}
+            elif available:
                 if progress:
                     progress(0.22, "Searching media folders…")
-                project, relink_warnings = relink_missing_media(project, *search_roots, automatic=automatic)
+                project, relink_warnings = relink_missing_media(project, *available)
                 warnings += relink_warnings
+                if project.native_format == 'prproj':
+                    from premieresolve.converters.resolve_audio import recording_labels
+                    project = recording_labels(project)
             if project.native_format in {"drp", "drt"}:
                 if progress:
                     progress(0.30, "Checking local footage dimensions…")
@@ -722,7 +736,7 @@ class PremiereSolveWindow:
                 "source": str(source),
                 "folder": str(folder),
                 "project": main_report,
-                "media_availability": media_availability(project),
+                "media_availability": availability or media_availability(project),
                 "luts": lut_report,
                 "timeline_markers": [
                     {"sequence": sequence.name, "frame": round(marker.time.in_rate(sequence.frame_rate)),
@@ -820,7 +834,6 @@ class PremiereSolveWindow:
 
 
 def _export_resolve(project, folder, stem, summary, progress):
-    from premieresolve.converters.resolve_audio import recording_labels
     from premieresolve.converters.resolve_plan import plan_resolve
     from premieresolve.writers.resolve import ResolveBlockers
 
@@ -828,11 +841,10 @@ def _export_resolve(project, folder, stem, summary, progress):
 
     if progress:
         progress(0.55, "Checking Resolve timeline dependencies…")
-    project = recording_labels(project)
     summary['recording_channels'] = [
-        {'asset_id': asset.id, 'channel': asset.recording_channel_index + 1,
-         'name': asset.audio_channel_names[asset.recording_channel_index]}
-        for asset in project.assets if asset.recording_channel_index is not None]
+        {'asset_id': asset.id, 'channel': index + 1, 'name': name}
+        for asset in project.assets for index, name in enumerate(asset.audio_channel_names)
+        if asset.recording_channel_index in (None, index)]
     try:
         plan = plan_resolve(project)
         summary["resolve_plan"] = plan.inventory()
@@ -898,6 +910,12 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
                 continue
             if entry["succeeded"]:
                 lines.append(("muted", entry["output_path"]))
+                for kind, heading in [('timeline', 'Media Pool · Timelines'), ('multicam', 'Media Pool · Multicams')]:
+                    items = [item for item in entry.get('media_pool', []) if item['kind'] == kind]
+                    if items:
+                        lines.append(('heading', f'{heading} ({len(items)})'))
+                        for item in items:
+                            lines.append(('muted', ' › '.join([*item['bins'], item['name']])))
                 if review := review_summary(entry):
                     lines.append(('unsupported', f'DRP review: {review}'))
             else:
@@ -928,7 +946,15 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
         for entry in summary["luts"][:20]:
             lines.append(("muted" if entry["status"] == "linked" else "unsupported",
                           f"{entry['name']} · {entry['clips']} clip(s) · {entry['status']}"))
-    if media.get("total"):
+    if media.get('mode') == 'project-only':
+        lines.append(('heading', f"Project-only conversion · {media['total']} media references"))
+        lines.append(('muted', 'Original paths preserved. Relink in Resolve on the editing computer.'))
+    elif media.get('mode') == 'auto':
+        lines.append(('heading', f"Auto media · {media['found']} of {media['total']} source paths matched"))
+        lines.append(('muted', 'Premiere paths preserved. Unmatched sources use project metadata.'))
+        if media.get('warning'):
+            lines.append(('unsupported', media['warning']))
+    elif media.get("total"):
         lines.append(("heading", f"Media found on this computer: {media['found']} of {media['total']}"))
         for asset in media["unavailable"][:20]:
             usage = "Timeline" if asset["used_in_timeline"] else "Pool only"

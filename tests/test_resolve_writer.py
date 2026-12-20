@@ -40,7 +40,7 @@ from premieresolve.writers.resolve import _RATE_LABELS
 from premieresolve.writers.resolve_retime import read_curve
 from premieresolve.readers.premiere import _title_geometry
 from premieresolve.writers.resolve import ResolveBlockers, _read_rotation, _read_volume_keys
-from premieresolve.writers.resolve import _recording_bank, _video_aliases
+from premieresolve.writers.resolve import _bind_recordings, _recording_bank, _video_aliases
 from premieresolve.writers.lumetri import add_lumetri
 from premieresolve.writers.premiere import _Builder
 from test_premiere_reader import _audio_bus_project_xml
@@ -114,6 +114,24 @@ class ResolveWriterTests(unittest.TestCase):
         wrong = {**assets, '2': replace(assets['2'], recording_channel_index=1)}
         self.assertIsNone(_recording_bank(child, wrong, links))
 
+    def test_sparse_recordings_keep_independent_channel_choices_and_distinct_paths(self):
+        edit, = self.project.sequences
+        audio = edit.tracks[1]
+        base = replace(self.project.assets[0], video_frame_rate=None, audio_channel_count=4,
+                       audio_channel_names=('Mix', '', 'Host', 'Guest'), name='Renamed')
+        assets = {key: replace(base, id=key, path=path, recording_channel_index=index)
+                  for key, path, index in [('guest', '/one/take.wav', 3), ('host', '/one/take.wav', 2),
+                                           ('other', '/two/take.wav', 3)]}
+        track = replace(audio, clips=tuple(replace(audio.clips[0], id=key, media_id=key, selected_audio_channels=(0,))
+                                           for key in assets))
+        roots, _, _, _ = _bind_recordings(assets, [replace(edit, tracks=(track,))], {}, set())
+        self.assertEqual(len(assets), 2)
+        self.assertEqual({asset.name for asset in assets.values()}, {'take.wav'})
+        clips = roots[0].tracks[0].clips
+        self.assertEqual([clip.selected_audio_channels for clip in clips], [(3,), (2,), (3,)])
+        self.assertEqual(clips[0].media_id, clips[1].media_id)
+        self.assertNotEqual(clips[0].media_id, clips[2].media_id)
+
     def test_native_display_catalog(self):
         self.assertEqual(hashlib.sha256(display_catalog()).hexdigest(),
                          '16f15bd43254bb1620cd21a633c3f8e6159f658b10ba8d0357ab68ca44246c5a')
@@ -142,6 +160,17 @@ class ResolveWriterTests(unittest.TestCase):
             self.assertEqual(struct.unpack_from('>2Q', raw, 228), (width, height))
             self.assertEqual(struct.unpack_from('>Q', raw, 336), (15,))
 
+    def test_single_stream_polywav_uses_explicit_offline_channel_selection_for_labels(self):
+        root = ET.fromstring(_linked_edit())
+        media = root.find('Media[@ObjectUID="media-uid"]')
+        media.find('FilePath').text = '/remote/take.wav'
+        media.remove(media.find('VideoStream'))
+        ET.SubElement(root.find('SubClip[@ObjectID="sub"]'), 'Name').text = 'Guest'
+        self.source.write_bytes(gzip.compress(ET.tostring(root)))
+        asset, = read_premiere_project(self.source).project.assets
+        self.assertEqual(asset.audio_channel_names, ('', 'Guest'))
+        self.assertIsNone(asset.recording_channel_index)
+
     def test_polywav_stream_name_and_physical_channel_are_independent(self):
         recording = self.folder / 'Take.wav'
         payload = b'''<BWFXML><TRACK_LIST>
@@ -163,28 +192,68 @@ class ResolveWriterTests(unittest.TestCase):
               <AudioMediaSource ObjectID="source-{index}"><MediaSource><Media ObjectURef="channel-{index}"/></MediaSource></AudioMediaSource>
               </Records>'''))
         self.source.write_bytes(gzip.compress(ET.tostring(root)))
+        window = PremiereSolveWindow.__new__(PremiereSolveWindow)
+        window.result_queue = Queue()
+        with patch('premieresolve.converters.relink.relink_missing_media', side_effect=AssertionError), \
+                patch('premieresolve.converters.relink.media_availability', side_effect=AssertionError), \
+                patch('premieresolve.converters.resolve_audio._wav_labels', side_effect=AssertionError):
+            window._export_worker(self.source, self.folder, '')
+        kind, summary = window.result_queue.get_nowait()
+        self.assertEqual(kind, 'export', summary)
+        self.assertEqual(summary['media_availability']['mode'], 'project-only')
+        self.assertEqual({entry['channel']: entry['name'] for entry in summary['recording_channels']},
+                         {1: '', 2: 'Guest B'})
+        for suffix in ('drp', 'drt'):
+            report = summary['resolve_archives'][suffix]
+            self.assertTrue(report['succeeded'], report)
+            restored = read_resolve_project(report['output_path']).project
+            take, = [item for item in restored.assets if item.name == 'Take.wav']
+            self.assertEqual((take.path, take.audio_channel_count), (str(recording), 2))
         project = recording_labels(read_premiere_project(self.source).project)
         asset = next(item for item in project.assets if item.id == 'channel-1')
-        self.assertEqual(asset.audio_channel_names, ('Recorder A', 'Guest B'))
+        self.assertEqual(asset.audio_channel_names, ('Recorder A', 'Recorder B'))
         self.assertEqual(asset.recording_channel_index, 1)
+        remote = '/Volumes/Edit/Audio/Take.wav'
+        self.source.write_bytes(gzip.compress(ET.tostring(root).replace(str(recording).encode(), remote.encode())))
+        audio = bytes(4 * 48000 * 4)
+        body = (b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, 1, 2, 48000, 192000, 4, 16)
+                + b'data' + struct.pack('<I', len(audio)) + audio + body[4:])
+        recording.write_bytes(b'RIFF' + struct.pack('<I', len(body)) + body)
+        for present in (True, False):
+            if not present:
+                recording.unlink()
+            window._export_worker(self.source, self.folder, '', auto_media=True)
+            kind, summary = window.result_queue.get_nowait()
+            self.assertEqual(kind, 'export', summary)
+            self.assertEqual(summary['media_availability']['mode'], 'auto')
+            self.assertEqual(summary['media_availability']['found'], int(present))
+            self.assertEqual({entry['channel']: entry['name'] for entry in summary['recording_channels']},
+                             {1: 'Recorder A', 2: 'Recorder B'} if present else {1: '', 2: 'Guest B'})
+            for suffix in ('drp', 'drt'):
+                report = summary['resolve_archives'][suffix]
+                self.assertTrue(report['succeeded'], report)
+                restored = read_resolve_project(report['output_path']).project
+                take, = [item for item in restored.assets if item.name == 'Take.wav']
+                self.assertEqual((take.path, take.audio_channel_count), (remote, 2))
         path = self.folder / 'take.drt'
         write_resolve_project(project, path, allow_lossy=True)
         with ZipFile(path) as archive:
             folder = ET.fromstring(archive.read('MediaPool/Master/MpFolder.xml').replace(b'ListMgt::', b'ListMgt__'))
             item = folder.find('.//Sm2MpAudioClip')
-            self.assertEqual(item.findtext('Name'), 'Take.wav - Guest B')
+            self.assertEqual(item.findtext('Name'), 'Take.wav')
             info = item.find('.//BtAudioInfo')
             tracks = read_keyed_dictionary(bytes.fromhex(info.findtext('TracksBA')))
             self.assertEqual(read_keyed_dictionary(tracks['0'])['NumChannels'], 2)
             base = _fields(bytes.fromhex(item.findtext('FieldsBlob'))[9:])[0][2]
             groups = read_keyed_dictionary(dict((key, value) for key, wire, value in _fields(base))[5])
             slots = read_keyed_dictionary(read_keyed_dictionary(groups['0'])['ChannelVecBA'])
-            self.assertEqual(read_keyed_dictionary(slots['0']), {'MediaRef': info.get('DbId'), 'ChannelIdx': 1})
+            self.assertEqual(read_keyed_dictionary(slots['0']), {'MediaRef': info.get('DbId')})
+            self.assertEqual(read_keyed_dictionary(slots['1']), {'MediaRef': info.get('DbId'), 'ChannelIdx': 1})
             container = ET.fromstring(archive.read(next(name for name in archive.namelist() if name.startswith('SeqContainer/'))))
             clip = container.find('.//Sm2TiAudioClip')
             self.assertEqual(clip.findtext('Name'), 'Guest B')
             self.assertEqual(clip.findtext('MediaRef'), item.get('DbId'))
-            self.assertEqual(read_audio_selector_words(clip.findtext('VirtualAudioTrackBA')), (0x4001,))
+            self.assertEqual(read_audio_selector_words(clip.findtext('VirtualAudioTrackBA')), (0x4002,))
 
     def test_premiere_audio_chain_to_resolve_gain_and_trimmed_fades(self):
         keys = ''.join(f'{TICKS_PER_SECOND * quarter // 4},{value},0;'
@@ -1244,6 +1313,38 @@ class ResolveWriterTests(unittest.TestCase):
                 extras = next(item for item in result.bins if item.name == '../Extras')
                 self.assertEqual(len(extras.asset_ids), 1)
                 self.assertEqual(extras.parent_id, next(item.id for item in result.bins if item.name == 'Shoot'))
+
+    def test_identically_named_timeline_versions_stay_in_separate_bins(self):
+        edit, = self.project.sequences
+        other = replace(edit, id='second', tracks=tuple(replace(track, clips=()) for track in edit.tracks))
+        project = replace(self.project, sequences=(edit, other), bins=(
+            ProjectBin('cuts', 'Cuts', sequence_ids=(edit.id,)),
+            ProjectBin('versions', 'Versions', sequence_ids=(other.id,))))
+        report = write_resolve_project(project, self.folder / 'versions.drp', allow_lossy=True)
+        self.assertCountEqual(report.media_pool, [{'kind': 'timeline', 'name': edit.name, 'bins': ['Master', folder]}
+                                                  for folder in ('Cuts', 'Versions')])
+
+    def test_nested_timeline_requires_forward_bin_index_and_pool_registration(self):
+        path = self.folder / 'nested.drp'
+        edit, = self.project.sequences
+        project = replace(self.project, bins=(ProjectBin('root', 'Root'),
+                          ProjectBin('cuts', 'Cuts', 'root', sequence_ids=(edit.id,))))
+        report = write_resolve_project(project, path, allow_lossy=True)
+        self.assertEqual(report.media_pool, [{'kind': 'timeline', 'name': edit.name, 'bins': ['Master', 'Root', 'Cuts']}])
+        with ZipFile(path) as archive:
+            documents = {name: ET.fromstring(archive.read(name).replace(b'::', b'__')) for name in archive.namelist()}
+        parent = documents['MediaPool/Master/000_Root/MpFolder.xml']
+        self.assertEqual(parent.findtext('Folded'), 'false')
+        cuts = documents['MediaPool/Master/000_Root/000_Cuts/MpFolder.xml']
+        blob = parent.find('FieldsBlob')
+        original = blob.text
+        blob.text = None
+        with self.assertRaisesRegex(ValueError, 'child folder index'):
+            _verify_graph(documents)
+        blob.text = original
+        cuts.find('MediaVec').tag = 'Orphaned'
+        with self.assertRaisesRegex(ValueError, 'Unregistered Resolve timeline'):
+            _verify_graph(documents)
 
     def test_desktop_mixed_results_and_private_feedback(self):
         window = PremiereSolveWindow.__new__(PremiereSolveWindow)

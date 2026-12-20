@@ -839,7 +839,7 @@ def _path_url(path: str) -> str:
     local_path = Path(path).expanduser()
     if not local_path.is_absolute():
         raise ValueError(f"Media path is not absolute and requires relinking: {path!r}")
-    return local_path.resolve().as_uri()
+    return local_path.as_uri()
 
 
 def _xml_id(value: str) -> str:

@@ -1520,7 +1520,7 @@ def _recording_channels(root, assets, sequences, warnings):
     recordings = {}
     for media in root.findall('Media'):
         asset = assets.get(_stable_object_id(media))
-        if not asset or not asset.path or not asset.path.lower().endswith(('.wav', '.bwf')):
+        if not asset or not asset.path or not asset.path.lower().endswith(('.wav', '.wave', '.bwf')):
             continue
         key = (asset.path, media.findtext('FileKey'), asset.audio_sample_rate, asset.audio_frame_count)
         stream = _integer(media.findtext('StreamNumber', '0'))
@@ -1533,10 +1533,19 @@ def _recording_channels(root, assets, sequences, warnings):
             for clip in track.clips:
                 asset = assets.get(clip.media_id)
                 name = (clip.instance_name or '').strip()
-                if asset and name and name not in (asset.name, _basename(asset.path)):
-                    labels.setdefault(asset.id, set()).add(name)
+                if (asset and name and name not in (asset.name, _basename(asset.path))
+                        and len(clip.selected_audio_channels) == 1):
+                    channel, = clip.selected_audio_channels
+                    labels.setdefault((asset.id, channel), set()).add(name)
     for entries in recordings.values():
         indices = {index for index, asset in entries}
+        if len(entries) == 1:
+            _, asset = entries[0]
+            if 1 < (asset.audio_channel_count or 0) <= 64:
+                candidates = [labels.get((asset.id, index), set()) for index in range(asset.audio_channel_count)]
+                names = tuple(next(iter(values)) if len(values) == 1 else '' for values in candidates)
+                assets[asset.id] = replace(asset, audio_channel_names=names)
+            continue
         if len(indices) < 2 or any(asset.audio_channel_count != 1 for index, asset in entries):
             continue
         if indices != set(range(len(indices))) or len(indices) > 64:
@@ -1544,7 +1553,7 @@ def _recording_channels(root, assets, sequences, warnings):
             continue
         candidates = [set() for index in indices]
         for index, asset in entries:
-            candidates[index].update(labels.get(asset.id, ()))
+            candidates[index].update(labels.get((asset.id, 0), ()))
         names = tuple(next(iter(values)) if len(values) == 1 else '' for values in candidates)
         if any(len(values) > 1 for values in candidates):
             warnings.append('Conflicting WAV channel names; kept individual clip names instead.')

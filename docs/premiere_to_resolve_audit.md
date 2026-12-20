@@ -25,59 +25,63 @@ The five V8 full-project blockers are not a fidelity score. The measurements
 below include source sequences and alternate versions, not just shots audible
 or visible in the final cut. No new Resolve host import is established here.
 
-### Reproduced discrepancies and corrections
+### Reproduced discrepancies
 
-1. **Timeline-only DRP dependency loss fixed.** The [planner](../src/premieresolve/converters/resolve_plan.py)
-   now retains both original and historical media before traversing associated audio.
-   Previously the desktop's asset and bin filters removed 25 candidates from V8
-   timeline 6, `MTG_V4.1 old`, causing 38 trim failures. Both package types now
-   use the same dependency selection (271 IDs instead of 246). Both wrote and
-   passed offline read-back. All 38 substitutions still require picture review;
-   path history and matching trims do not prove content identity.
-2. **Editorial pan loss guarded, not calibrated.** Previously 0, 0.5 and 1
-   produced identical mixer bytes. The reader retains static balance and records
-   unresolved or animated Balance controls. Authored non-neutral or undecoded
-   editorial balance blocks export instead of writing a centered substitute.
-   Missing controls do not establish a known pan. The [mixer](../src/premieresolve/writers/resolve_mixer.py)
-   checks every neutral strip cell on generated archives only. Native projects
-   can have different control values. All occupied editorial tracks in these
-   fixtures were centered (15 and 275). Multicam source hard pans still select
-   channels; they are not applied again. Isolated tone calibration is outstanding.
-3. **Custom fade timing checked; shape not reproduced.** Each project has seven
-   `FadeShapeValue` settings. The 22 small-edit and 167 V8 Custom Fades still
-   request the same 0 dB preset. Curve losses and rounded spans are reported
-   separately. Four and 33 alignments respectively are neither endpoints nor
-   exact midpoints. Read-back checks the serialized transition against the
-   adjacent clip boundaries at Premiere tick precision, including fractional
-   audio edits. This does not verify Resolve's playback curve or alignment.
+1. **Timeline-only DRP loses dependency media.** V8 editorial timeline 6,
+   `MTG_V4.1 old`, has 246 planned media IDs. The [planner](../src/premieresolve/converters/resolve_plan.py)
+   inventories historical IDs but excludes 25 needed candidates from this
+   dependency set. The [desktop fallback](../src/premieresolve/desktop.py)
+   removes those assets before review, unlike DRT export. Replaying the same
+   subset selection produced 38 trim failures. Including those 25 IDs in the
+   asset and bin filters wrote a structurally validated timeline-only DRP.
+   Fix the dependency closure before following associated audio references;
+   regression-test both packages using a witness outside the selected timeline.
+   Keep the original media ID and report the substitution. This does not prove
+   the historical picture is correct or unblock the entire V8 DRP.
+2. **Editorial pan is lost.** On the linked-edit writer fixture, setting the
+   same audio track's static balance to 0, 0.5 and 1 produced byte-identical
+   `FLStudioModelBA` records and no pan-specific issue. The [studio writer](../src/premieresolve/writers/resolve_mixer.py)
+   receives widths only. The reader also treats non-centered or animated
+   stereo-to-stereo panners as unknown. Distinguish unknown, centered, static
+   and automated pans before writing. Verify with isolated left/right tones.
+   All occupied editorial audio tracks in these inputs were centered (15 and
+   275 respectively). Hard pans in source sequences can represent channel
+   selection; do not apply that pan twice.
+3. **Custom fades collapse to one preset.** Each project contains seven distinct
+   `FadeShapeValue` settings. All 22 small-edit and 167 V8 Custom Fades request
+   the same 0 dB preset. Four and 33 transition alignments respectively are
+   neither endpoints nor exact midpoints in source time. Inspect rounding and
+   actual cut positions: the writer uses the cut for ordering, but explicit
+   read-back checks only span, preset, alignment class and position, not the
+   exact cut against adjacent edits or the gain curve. Test asymmetric fades
+   with different slopes and subframe audio boundaries, not just preset names.
 
 ### Fidelity and validation gaps
 
 | Measured at source or review preflight | Smaller MTG edit | MTG V8 | What the count means |
 | --- | ---: | ---: | --- |
 | Clip marker entries / placements carrying markers | 615 / 352 | 4,181 / 3,573 | Inventory only; repeated source markers are not unique notes. |
-| Sequence marker entries | 13 | 48 | Read-back compares text, timing, custom data and mapped color. Unknown colors are reported. |
+| Sequence marker entries | 13 | 48 | Separate from clip markers. Read-back compares text, timing and custom data, not color. |
 | Motion trim notices | 141 | 1,017 | Keys outside visible trims; verify values at edit boundaries, not confirmed framing errors. |
 | Clip restoration / master limiter not applied | 333 / 1 | 3,306 / 10 | Review-mode omissions, distinct from the blocked reverb. |
 | White balance not applied | 2 | 8 | A LUT node is not a complete grade. |
 | Enabled GoPro Reframe effects | 4 | 0 | All four are on enabled source placements. Check angle framing, not just the main timeline. |
 
 - **Selection provenance:** the [reader](../src/premieresolve/readers/premiere.py)
-  distinguishes disabled, explicit, inherited and invalid placement states.
-  An invalid or unavailable index retains the original value and blocks that
-  export before sole-lane inference. Neither of the two unresolved V8 placements
-  has an index. Track mute does not identify a camera.
-- **Semantic verification:** read-back compares exact linked member sets after
-  intentional track expansions, track names and mute state including empty
-  tracks, title size and center, and title/generator motion. A reciprocal but
-  incorrect group fails verification. These checks do not compare pixels.
-- **Reporting:** private clip preflight separates strict and frame-sampled review
-  audio blockers. Review excludes the disclosed static insert exceptions. The
-  final archive result also accounts for routing and expanded placements.
-  `reader_omissions` indexes the private `reader_warnings` independently of XML
-  success. Shared feedback contains counts, not source paths, IDs or note text.
-  It distinguishes clip marker entries from placements and flags trimmed motion,
-  local LUTs, transition presets, curve loss and timing quantization.
+  replaces an unavailable explicit angle with `None`. The writer can then infer
+  the sole populated lane. Keep invalid, absent, explicitly disabled and
+  master-inherited states distinct. This is a separate risk from the two V8
+  placements with no selection field. Never infer a camera solely from mute.
+- **Source versus target verification:** reciprocal links can still describe
+  the wrong group. Compare the intended member sets and offsets against the
+  emitted links after intentional expansions. Include marker color after palette
+  mapping and title/generator position and scale in semantic read-back.
+- **Reporting:** the private plan evaluates clip levels without review sampling,
+  while native review uses a timeline sample rate. The two can disagree on
+  whether an envelope blocks export. Label strict versus review outcomes.
+  The shareable summary omits `trimmed-motion` and `transition-preset` counts;
+  the old reader warning that routing is not decoded is too broad. Surface
+  skipped reader objects independently of XML status and retain private IDs.
 - **Coverage:** both projects exercise only 24000/1001 and 30000/1001 sequence
   clocks. Neither validates all rates, surround, HDR grade equivalence or host
   stability. A stereo strip match cannot establish those behaviors. Keep the
@@ -274,8 +278,14 @@ the remaining labels need recording metadata or editor confirmation.
 
 * V25A's 447 ordinary video placements match the generated DRT by track,
   start and duration. Premiere also supplies 43 adjustment clips and two titles.
-  The 395th switched placement is inside `GAMEPLAY SCENE 2`: it references
-  `Multicam` and selects zero-based angle 9. Preserve both source objects.
+  The 395th switched placement in 0.3.12 was inside `GAMEPLAY SCENE 2`: it
+  pointed to `Multicam` on a single video lane even though the parent edit
+  switches between ten lanes. Both pool objects remain. For an unprocessed,
+  full-span wrapper with matching clocks, raster and explicit outer angle
+  selections, expose the inner camera tracks on the outer source and retain
+  its audio. The 394 editorial camera selections stay intact. All 27 camera
+  clips match V25A by angle, filename, start and source in-point. One mixed-rate
+  end differs by one frame; check it against the Premiere edit.
 * The 117 Premiere video identities describe 102 distinct paths. Five pairs
   match except for identity; ten also have a proxy on just one identity.
   Share a descriptor only for the same absolute path, bin, name, interpretation
@@ -289,7 +299,7 @@ the remaining labels need recording metadata or editor confirmation.
   selected silent outputs, not 25 new audible cuts.
 * Four complete linked WAV groups (43 mono placements) now use four native
   adaptive placements on 10- and 11-channel tracks. The 39-record reduction
-  is internal only. Keep individual microphone pool entries. Reject grouping
+  is internal only. Keep one pool entry per recording. Reject lane grouping
   for unmatched trims, non-default faders, custom lane names, offsets, different
   gain or processing, partial links or inconsistent recording identities.
   A parent cut selects an independent local channel; use its known microphone
@@ -387,10 +397,15 @@ confirmed explanation for Resolve exiting. Verify import in Resolve separately.
 Premiere may represent a polyphonic WAV as several mono media objects. The
 local selector is zero on each; `StreamNumber` identifies the recording
 channel. Group only matching paths, file keys, sample rates and durations.
-Keep the physical index on the pool audio group, pointing at its own
-`BtAudioInfo`, and the local selector on the edit. Use unambiguous Premiere
-subclip labels, then local WAV iXML `INTERLEAVE_INDEX` and `NAME` after relink.
-Pool aliases and edit names do not rename the recording or guarantee custom
+The writer binds indexed streams by path, sample rate, sample count, start
+and channel count independently of whether the lanes can be combined. Each
+recording keeps its physical filename, one `BtAudioInfo` and all channels.
+Each placement selects its physical channel or adaptive bank. Project-only
+conversion uses unambiguous Premiere labels on explicit mono selections,
+including individual selections within a single multichannel stream. If the
+editor enables Auto media or supplies media folders, local WAV iXML `INTERLEAVE_INDEX`
+and `NAME` can supplement or correct those labels. Preserve custom instance
+names separately. Clip labels do not guarantee custom
 names in Resolve's embedded-channel dropdown. The private report includes
 one-based channels and labels; shared feedback contains only counts.
 
@@ -404,11 +419,27 @@ those additional sides as linked placements. The other 25 selections point at an
 empty lane. Preserve its silence and include that output in the source width.
 
 The desktop regression now writes XML, a full DRP and one DRT.
-Read-back checks the editorial timeline, compound, all 15 multicams and 251 native assets
+Read-back checks the editorial timeline, compound, all 15 multicams and 128 native assets
 from 262 source records in the DRP. The main timeline has 492 video and 2,423 audio placements
 (2,219 originals plus 204 companions),
 10 markers and 124 transition records. The 47-frame edit has two video
 placements. It appears only as a compound source in both native outputs.
+
+The 0.3.12 host test opened the standalone timeline but reported no visible
+timeline in the project. The DRP contained a timeline handle and a timeline
+in `Root Bin/CUTS`, but no parent folder listed its children. Native Boomers
+and EVAN store an ordered dictionary of child folder `DbId` values in field 2
+of the parent `FieldsBlob`. The writer now emits that index and checks both
+directions, including direct pool registration of timelines and multicams.
+The DRP requests expanded ancestor bins for sequence items. Read-back walks
+the validated folder graph from Master and compares timeline and multicam names
+and multiplicities with the source. The desktop summary and private JSON show
+the actual bin paths; shared feedback includes counts only.
+Verify visibility, switching and save/reopen in Resolve, without first importing
+a DRT. The 0.3.12 report found 0/262 source records locally. This is expected
+for a transfer between machines, not an export failure. A name stored only in
+the WAV cannot be recovered from the Premiere file. Do not substitute another
+recording's microphone name based on channel number, scene or track position.
 
 The desktop uses explicit review mode. The strict writer default remains
 unchanged for unsupported inserts and grades. The UI and shareable feedback
@@ -467,9 +498,7 @@ empty stereo source, and eight have an explicit centered stereo path. Preserve
 the silence rather than substituting a microphone. Seven two-output selections
 now resolve to the left and right sides of one lane.
 
-The offline desktop export wrote and checked **30 of 33 editorial DRTs** and
-**30 corresponding timeline-only DRPs**. The other three DRTs blocked, so no
-standalone DRPs were attempted for those edits. This is not host import proof.
+Review-mode export wrote and structurally checked **30 of 33 editorial DRTs**.
 Two graphics on V4 at frame 12,752 and a reverb on A14 at frame 2,144 block
 three timelines. The full DRP also includes two unreferenced multicam sources
 with muted V2 placements at frame zero. Both have 11 populated video lanes
@@ -564,11 +593,22 @@ scale and estimated centering, not complete graphic styling. Unsupported enabled
 video effects appear in the feedback counts, including the four GoPro Reframe
 instances in the MTG edit.
 
-Without selected roots the Premiere desktop export searches the project directory
-tree, excluding hidden directories, application bundles and symlink files. Explicit
-roots take priority. MOV/MP4 dimensions and readable PCM WAV headers can reject
+With Auto media off and no selected roots the Premiere desktop export uses project metadata only
+for footage and audio. It does not search beside the project, test media
+availability, or open WAVs. The private report records `mode: project-only`
+and `found: null`, not zero missing or zero found. Transfer the DRP to the
+editing computer and relink there. With explicit media folders, local relinking
+is optional. MOV/MP4 dimensions and readable PCM WAV headers can reject
 contradictory filename matches. Two distinct missing paths cannot claim one local
 file. This is not content fingerprinting and does not search every mounted disk.
+
+Auto media checks original paths, selected folders and the project directory
+(excluding automatic recursive scans of home, mount roots and shallow roots).
+Relocated copies require matching sample or frame counts and no known property
+conflicts. Equal matches cannot win by directory suffix alone. Only missing
+technical properties and recording labels are supplemented. All PRPROJ paths
+remain unchanged, including when folders are selected. Auto reports distinct
+source paths, not one match per mono stream. Unmatched sources remain offline.
 
 ### Audio measurements and processing order
 
@@ -618,9 +658,8 @@ both axes. Premiere source-clock keys are compared in clip-relative time on
 read-back. Outside the visible edit, the nearest value is held or a linear
 segment is sampled at the trim boundary. Original keys remain in the private
 inventory. Visible keys must fall on whole frames and are written as linear; ease,
-spatial handles, crop and opacity are not reproduced. Supported off-center pivots
-are compensated in position, not reconstructed as independent anchor controls.
-Centered Motion rotation uses the opposite angle sign in slot 5, including supported linear keys. A single
+spatial handles, animated or off-center rotation, anchor, crop and opacity are not reproduced.
+Centered static Motion rotation uses the opposite angle sign in slot 5. A single
 key reads back as a constant. Motion and a centered animated Transform can
 share one editable position/zoom track. When both animate, sample the combined
 position and zoom on each visible frame. Unsupported stacks block.

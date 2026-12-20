@@ -99,8 +99,45 @@ def _evidence(asset, properties):
     return score
 
 
+def supplement_media(project: Project, source: Path, folders=()):
+    """Use local media as evidence without changing source locators or edit decisions."""
+    from premieresolve.converters.resolve_audio import recording_labels
+
+    roots = list(folders)
+    references = project
+    paths = {asset.path for asset in project.assets if asset.path}
+    status = {'mode': 'auto', 'total': len(paths), 'found': 0, 'unavailable': []}
+    try:
+        parent = source.resolve().parent
+        if len(parent.parts) > 2 and parent != Path.home() and not parent.is_mount():
+            roots.append(parent)
+        if roots:
+            references, _ = relink_missing_media(project, *roots, automatic=True, reference_only=True)
+    except (OSError, ValueError, RuntimeError):
+        status['warning'] = 'Folder search incomplete. Only original media paths were checked.'
+
+    probe = lru_cache(maxsize=4096)(_media_properties)
+    matches = []
+    for original, candidate in zip(project.assets, references.assets, strict=True):
+        if not original.path or not _available(candidate.path):
+            continue
+        properties = probe(Path(candidate.path))
+        score = _evidence(original, properties)
+        if score < 0 or (candidate.path != original.path and score < 4):
+            continue
+        missing = {key: value for key, value in properties.items()
+                   if value > 0 and getattr(original, key) is None}
+        matches.append(replace(candidate, **missing))
+    labeled = recording_labels(replace(project, assets=tuple(matches)))
+    updates = {asset.id: asset for asset in labeled.assets}
+    assets = tuple(replace(updates[item.id], path=item.path) if item.id in updates else item
+                   for item in project.assets)
+    status['found'] = len({item.path for item in assets if item.id in updates})
+    return replace(project, assets=assets), status
+
+
 def relink_missing_media(project: Project, media_folder: str | Path, *additional_folders: str | Path,
-                         automatic=False) -> tuple[Project, tuple[str, ...]]:
+                         automatic=False, reference_only=False) -> tuple[Project, tuple[str, ...]]:
     """Prefer literal filenames over normalized and unambiguous encoding variants."""
     roots: list[Path] = []
     probe = lru_cache(maxsize=4096)(_media_properties)
@@ -219,7 +256,7 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
             if best[0]:
                 method = 'source properties and ' + method
         match = matches[0] if len(matches) == 1 else None
-        if not fallback and len(matches) > 1 and asset.path:
+        if not reference_only and not fallback and len(matches) > 1 and asset.path:
             source_parts = (
                 PureWindowsPath(asset.path).parts
                 if "\\" in asset.path

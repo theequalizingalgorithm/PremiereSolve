@@ -108,7 +108,22 @@ the reader recovered from MTG and what still needs testing in Resolve.
 
 ## Framing and sound
 
-For Resolve exports, add the local media folders before exporting. The app checks
+For **Premiere → Resolve**, choose how local media is used:
+
+- **Project only (default):** Leave **Auto media** off and **Media folders** empty.
+  No footage scan or WAV access is required. Relink on the editing computer.
+- **Auto media:** Check original paths, the project directory and optional media
+  folders for additional metadata, including embedded WAV microphone names.
+  Exported paths stay as Premiere recorded them, even when a local copy matches.
+  Missing or ambiguous copies fall back to project metadata.
+- **Local relink:** Add media folders with **Auto media** off to write matched
+  local paths instead. Use this when those paths will work on the editing computer.
+
+Open the DRP on its own first. The export summary lists the Media Pool bin paths
+for timelines and multicams read back from the DRP. The separate DRTs are not
+required to populate the project.
+
+For **Resolve → Premiere**, add local media folders if available. The app checks
 accessible MOV, MP4 and M4V display dimensions before fitting the source to the
 timeline and applying editor zoom. Ambiguous or rotated tracks retain Resolve's
 dimensions. Relinking later in Premiere cannot update the exported scale.

@@ -30,6 +30,7 @@ class ConversionReport:
     issues: list[ConversionIssue] = field(default_factory=list)
     # The writer profile that produced the output (see premieresolve.versions).
     writer_profile: str | None = None
+    media_pool: list[dict[str, object]] = field(default_factory=list)
 
     @property
     def succeeded(self) -> bool:
@@ -54,6 +55,8 @@ class ConversionReport:
 
     def to_dict(self) -> dict[str, object]:
         data = asdict(self)
+        if not self.media_pool:
+            data.pop('media_pool')
         data["issues"] = [
             {
                 **asdict(issue),

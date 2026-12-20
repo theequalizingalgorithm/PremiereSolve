@@ -6,11 +6,26 @@ import unittest
 import wave
 from unittest.mock import patch
 
-from premieresolve.converters.relink import media_availability, reconcile_video_sizes, relink_missing_media
+from premieresolve.converters.relink import media_availability, reconcile_video_sizes, relink_missing_media, supplement_media
 from premieresolve.model import MediaAsset, Project
 
 
 class RelinkTests(unittest.TestCase):
+    def test_auto_rejects_conflicts_and_does_not_break_ties_by_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for folder in ('A', 'B'):
+                (root / folder).mkdir()
+                with wave.open(str(root / folder / 'take.wav'), 'wb') as audio:
+                    audio.setparams((2, 2, 48000, 0, 'NONE', ''))
+                    audio.writeframes(bytes(480))
+            for path, samples in [('/remote/A/take.wav', 120), (str(root / 'A/take.wav'), 90)]:
+                asset = MediaAsset('id', 'take.wav', path, audio_frame_count=samples)
+                project = Project('project', 'edit', assets=(asset,), native_format='prproj')
+                result, status = supplement_media(project, root / 'edit.prproj')
+                self.assertEqual(result, project)
+                self.assertEqual(status['found'], 0)
+
     def test_recording_metadata_beats_conflicting_literal_and_unreadable_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

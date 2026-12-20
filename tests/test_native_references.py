@@ -129,12 +129,25 @@ class NativeReferenceTests(unittest.TestCase):
                     for clip in track.iter('Sm2TiAudioClip')}
             return video, audio
 
+        def cameras(archive, pool):
+            source, = [item for item in pool.iter('Sm2MpMulticamClip') if item.findtext('Name') == 'GAMEPLAY SCENE 2']
+            tracks = container(archive, source).findall('VideoTrackVec/Element/Sm2TiTrack')
+            return [(index, Path(clip.findtext('MediaFilePath')).name, clip.findtext('Start'),
+                     clip.findtext('In') or '0', int(clip.findtext('Duration')))
+                    for index, track in enumerate(tracks) for clip in track.iter('Sm2TiVideoClip')]
+
         for pool in (reference, generated):
             self.assertEqual(len(list(pool.iter('BtVideoInfo'))), 102)
         with ZipFile(MTG_WORKING) as archive:
             old_video, previous = cuts(archive, reference)
+            expected_cameras = cameras(archive, reference)
         with ZipFile(path) as archive:
             new_video, current = cuts(archive, generated)
+            actual_cameras = cameras(archive, generated)
+            self.assertEqual(len(actual_cameras), 27)
+            for expected, actual in zip(expected_cameras, actual_cameras, strict=True):
+                self.assertEqual(expected[:-1], actual[:-1])
+                self.assertEqual(abs(expected[-1] - actual[-1]), int(actual[1] == 'JN Cam 3 Games Begin .mov'))
             edit = container(archive, generated.find('.//Sm2MpTimelineClip'))
             companion_tracks = {index for index, track in enumerate(edit.iter('Sm2TiTrack'))
                                 if ' · Mix ' in (track.findtext('UserDefinedName') or '')}
@@ -240,6 +253,9 @@ class NativeReferenceTests(unittest.TestCase):
             kind, summary = window.result_queue.get_nowait()
             self.assertEqual(kind, 'export', summary if kind == 'error' else '')
             self.assertTrue(summary['project']['succeeded'])
+            self.assertEqual(summary['media_availability'], {'mode': 'project-only', 'total': 262,
+                                                             'found': None, 'unavailable': []})
+            self.assertEqual(sum(bool(entry['name']) for entry in summary['recording_channels']), 38)
             graph = summary['resolve_plan']['audio_graph']
             nodes = {tuple(node['id']) for node in graph['nodes']}
             self.assertEqual(len(nodes), len(graph['nodes']))
@@ -253,9 +269,16 @@ class NativeReferenceTests(unittest.TestCase):
             self.assertEqual(modes.count({'hard-pan'}), 906)
             archive = summary['resolve_archives']['drp']
             self.assertTrue(archive['succeeded'], archive.get('error'))
+            self.assertEqual([item['name'] for item in archive['media_pool'] if item['kind'] == 'timeline'], ['MTG_V1'])
+            self.assertEqual(sum(item['kind'] == 'multicam' for item in archive['media_pool']), 15)
+            self.assertTrue(all(item['bins'][0] == 'Master' for item in archive['media_pool']))
             project = read_resolve_project(archive['output_path']).project
             self.assertEqual(len(project.multicam_sources), 15)
-            self.assertEqual(len(project.assets), 251)
+            self.assertEqual(len(project.assets), 128)
+            recordings = [asset for asset in project.assets if asset.name.upper().endswith('.WAV')
+                          and (asset.audio_channel_count or 0) > 2]
+            self.assertEqual(len(recordings), 15)
+            self.assertEqual(len({asset.path for asset in recordings}), 15)
             self.assertEqual(len(project.sequences), 17)
             entry, = summary['timelines']
             self.assertEqual(entry['sequence_name'], 'MTG_V1')
@@ -265,12 +288,16 @@ class NativeReferenceTests(unittest.TestCase):
             for restored in (project, read_resolve_project(entry['path']).project):
                 multicams = [item for item in restored.sequences if item.is_multicam]
                 lanes = [track for item in multicams for track in item.tracks]
-                for kind, occupied in (('video', 73), ('audio', 9)):
+                gameplay, = [item for item in multicams if item.name == 'GAMEPLAY SCENE 2']
+                camera_tracks = [track for track in gameplay.tracks if track.kind == 'video']
+                self.assertEqual([len(track.clips) for track in camera_tracks], [1, 1, 2, 1, 1, 2, 2, 3, 5, 6, 3, 0, 0, 0])
+                self.assertTrue(all(clip.media_id for track in camera_tracks for clip in track.clips))
+                for kind, occupied in (('video', 83), ('audio', 9)):
                     tracks = [track for track in lanes if track.kind == kind]
                     self.assertEqual((len(tracks), sum(bool(track.clips) for track in tracks)), (109, occupied))
                 cuts = [clip for item in restored.sequences for track in item.tracks for clip in track.clips]
                 self.assertEqual(sum(bool(clip.selected_audio_lane) for clip in cuts), 1023 + 204)
-                self.assertEqual(sum(bool(clip.selected_video_angle) for clip in cuts), 395)
+                self.assertEqual(sum(bool(clip.selected_video_angle) for clip in cuts), 394)
                 edit, = [item for item in restored.sequences if item.is_editorial]
                 compound, = [item for item in restored.sequences if item.is_compound]
                 self.assertEqual(compound.name, 'Nested Sequence 01')
@@ -282,6 +309,8 @@ class NativeReferenceTests(unittest.TestCase):
                 self.assertEqual((*[sum(len(track.clips) for track in edit.tracks if track.kind == kind)
                                     for kind in ('video', 'audio')], len(edit.markers)), (492, 2219 + 204, 10))
             feedback = Path(summary['feedback_path']).read_text()
+            self.assertIn('Project-only conversion: 262 media references', feedback)
+            self.assertNotIn('Media found:', feedback)
             self.assertIn('Linked WAV groups on adaptive tracks: 4', feedback)
             self.assertIn('Same-bin video aliases sharing media: 15', feedback)
             self.assertIn('Editorial timelines: 1 | Compound sources: 1', feedback)

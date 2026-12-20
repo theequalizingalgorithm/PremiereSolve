@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import datetime
 from fractions import Fraction
 import math
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import struct
@@ -195,22 +195,15 @@ def _video_descriptor(asset):
 
 def _media(asset: MediaAsset, identity, folder, rate, *, adaptive=False):
     audio_id = _id()
-    channel = asset.recording_channel_index
     name = asset.name
     base = fields({1: fields({6: 4})})
     video = asset.video_frame_rate is not None
-    if channel is not None:
-        if video or not asset.audio_sample_rate or not asset.audio_frame_count or not (
-                0 <= channel < len(asset.audio_channel_names) == asset.audio_channel_count):
-            raise ValueError(f'{name}: invalid recording channel metadata')
-        label = asset.audio_channel_names[channel] or f'Channel {channel + 1}'
-        name = f'{name} - {label}'
+    if asset.recording_channel_index is not None:
+        raise ValueError(f'{name}: unbound recording stream')
     groups = []
     if asset.audio_frame_count and asset.audio_sample_rate and 0 < (asset.audio_channel_count or 0) <= 64:
         count = asset.audio_channel_count
-        if channel is not None:
-            groups = [(channel,)]
-        elif count <= 2:
+        if count <= 2:
             groups = [tuple(range(count))]
         else:
             groups = [(index,) for index in range(count)]
@@ -370,8 +363,10 @@ def _clip(clip, asset, identity, sequence, origin, audio, clip_id, peers):
     payload = fields({1: base, 15: 4} if audio else {1: base, 2: struct.pack('>qq', 5, -1)})
     render = 'false' if audio else 'true'
     name = clip.instance_name or asset.name
-    if audio and asset.recording_channel_index is not None and name == asset.name:
-        name = asset.audio_channel_names[asset.recording_channel_index] or name
+    if audio and name == asset.name and len(clip.selected_audio_channels) == 1:
+        channel, = clip.selected_audio_channels
+        if channel < len(asset.audio_channel_names):
+            name = asset.audio_channel_names[channel] or name
     item = _record('Sm2TiAudioClip' if audio else 'Sm2TiVideoClip', clip_id, FieldsBlob=envelope(payload),
         PrettyType=None, Name=name, Start=_position(start + origin), Duration=_position(duration),
         LinkedItemSync=None, WasDisbanded='false', MarkersBA=None, UiMemento=0, Flags=0 if clip.enabled else 2, PriorityIndex=0,
@@ -383,7 +378,7 @@ def _clip(clip, asset, identity, sequence, origin, audio, clip_id, peers):
         UseOppositeSrcForLeftEye='false', UseOppositeSrcForRightEye='false', RenderCacheBA=None)
     if audio:
         channels = _selector_channels(clip)
-        discrete = len(channels) == 1 and asset.recording_channel_index is None and (asset.audio_channel_count or 0) > 2
+        discrete = len(channels) == 1 and (asset.audio_channel_count or 0) > 2
         _populate(item, VirtualAudioTrackBA=selector(channels, discrete=discrete),
                   MediaTrackIdx=channels[0] if discrete else 0, MediaMetadata=None)
     else:
@@ -1155,7 +1150,49 @@ def _prepare_sources(project, root_ids, report, *, review=False, mix_links=None)
                 child = replace(child, tracks=tracks + reserved)
             child = _pair_multicam_tracks(child, selected_lanes.get(key, ()), report)
         outputs[key] = child
+    _expose_camera_banks(outputs, prepared.values(), project.sync_groups, report)
     return [prepared[key] for key in root_ids], outputs
+
+
+def _expose_camera_banks(children, sequences, groups, report):
+    selections = {}
+    for sequence in sequences:
+        for track in sequence.tracks:
+            if track.kind == 'video':
+                for clip in track.clips:
+                    if clip.multicam_source_id:
+                        selections.setdefault(clip.multicam_source_id, set()).add(clip.selected_video_angle)
+    linked = {member for group in groups for member in group.member_ids}
+    for key, outer in children.items():
+        selected = selections.get(key, set())
+        if not outer.is_multicam or len(selected) < 2:
+            continue
+        video = {track.index: track for track in outer.tracks if track.kind == 'video'}
+        cuts = [clip for track in video.values() for clip in track.clips]
+        if len(cuts) != 1 or cuts[0].kind != ClipKind.MULTICAM:
+            continue
+        wrapper, = cuts
+        inner = children[wrapper.multicam_source_id]
+        angles = {track.index: track for track in inner.tracks if track.kind == 'video'}
+        populated = {f'Camera {index + 1}' for index, track in angles.items() if track.clips}
+        if (not selected <= populated or not angles.keys() <= video.keys() or not wrapper.enabled
+                or wrapper.id in linked or wrapper.effects or wrapper.transform or wrapper.lut_names
+                or wrapper.time_map or wrapper.markers or wrapper.scale_to_frame_policy is not None
+                or not wrapper.source_in or not wrapper.source_out or wrapper.record_start.seconds != 0
+                or wrapper.source_in.seconds != 0 or wrapper.source_out.seconds != wrapper.record_end.seconds
+                or (outer.frame_rate, outer.width, outer.height, outer.zero_point) !=
+                   (inner.frame_rate, inner.width, inner.height, inner.zero_point)
+                or any(track.transitions or not track.enabled or track.muted for track in video.values())
+                or any(clip.kind != ClipKind.MEDIA or clip.id in linked for track in angles.values() for clip in track.clips)
+                or max(clip.record_end.seconds for track in angles.values() for clip in track.clips) != wrapper.record_end.seconds):
+            report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'nested-camera-review',
+                'Nested camera edits cannot be exposed without changing timing or processing. Check angle coverage.', key))
+            continue
+        tracks = tuple(angles[track.index] if track.kind == 'video' and track.index in angles else track
+                       for track in outer.tracks)
+        children[key] = replace(outer, tracks=tracks)
+        report.issues.append(ConversionIssue(IssueSeverity.INFO, 'camera-bank',
+            f'Exposed {len(populated)} synchronized camera angles on the outer multicam; retained its audio.', key))
 
 
 def _recording_bank(sequence, assets, links):
@@ -1197,7 +1234,7 @@ def _adaptive_recordings(project, roots, children, assets, report):
             links[member] = None if any(offset for _, offset in group.offsets) else members
     remap = {}
     consumed = set()
-    recordings = {}
+    adaptive = set()
     for key, child in children.items():
         bank = _recording_bank(child, assets, links) if child.is_multicam else None
         if not bank:
@@ -1205,9 +1242,8 @@ def _adaptive_recordings(project, roots, children, assets, report):
         channels = tuple(range(len(bank)))
         placements = []
         for clip in bank[0].clips:
-            recording_id = recordings.setdefault(clip.media_id, _id())
-            assets[recording_id] = replace(assets[clip.media_id], id=recording_id, recording_channel_index=None)
-            placements.append(replace(clip, media_id=recording_id, selected_audio_channels=channels))
+            adaptive.add(clip.media_id)
+            placements.append(replace(clip, selected_audio_channels=channels))
             consumed.update(links[clip.id])
             report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'adaptive-recording',
                 f'Grouped {len(bank)} linked mono channels into one adaptive recording. Check isolated microphones.', clip.id))
@@ -1220,31 +1256,78 @@ def _adaptive_recordings(project, roots, children, assets, report):
         children[key] = replace(child, tracks=tuple(tracks))
 
     def route_clip(clip):
-        lane = remap.get((clip.multicam_source_id, clip.selected_audio_lane))
-        if lane is None:
+        if not clip.selected_audio_lane or not clip.multicam_source_id:
             return clip
+        lane = remap.get((clip.multicam_source_id, clip.selected_audio_lane), clip.selected_audio_lane)
         child = children[clip.multicam_source_id]
         name = clip.instance_name
-        if not name or name == child.name:
-            track = next(track for track in child.tracks if track.kind == 'audio' and track.index == 0)
+        if (not name or name == child.name) and len(clip.sequence_output_channels) == 1:
+            track = next(track for track in child.tracks if track.kind == 'audio' and f'Camera {track.index + 1}' == lane[0])
             matches = [item for item in track.clips if item.record_start.seconds <= clip.source_in.seconds
                        and item.record_end.seconds >= clip.source_out.seconds]
-            if len(matches) == 1:
-                labels = assets[matches[0].media_id].audio_channel_names
-                if lane[1] < len(labels) and labels[lane[1]]:
-                    name = labels[lane[1]]
+            if len(matches) == 1 and matches[0].media_id in assets:
+                item = matches[0]
+                asset = assets[item.media_id]
+                channel = asset.recording_channel_index
+                if lane[1] < len(item.selected_audio_channels) and (channel is None or len(item.selected_audio_channels) > 1):
+                    channel = item.selected_audio_channels[lane[1]]
+                if channel is not None and channel < len(asset.audio_channel_names):
+                    name = asset.audio_channel_names[channel] or name
         return replace(clip, selected_audio_lane=lane, instance_name=name)
 
     def route(sequence):
         return replace(sequence, tracks=tuple(replace(track, clips=tuple(map(route_clip, track.clips)))
                                               for track in sequence.tracks))
 
-    if remap:
+    if remap or any(asset.audio_channel_names for asset in assets.values()):
         project = replace(project, sync_groups=tuple(group for group in project.sync_groups
                                                    if consumed.isdisjoint(group.member_ids)))
         roots = [route(sequence) for sequence in roots]
         children = {key: route(sequence) for key, sequence in children.items()}
-    return project, roots, children, recordings
+    return project, roots, children, adaptive
+
+
+def _bind_recordings(assets, roots, children, adaptive):
+    streams = {}
+    recordings = {}
+    for asset in assets.values():
+        index = asset.recording_channel_index
+        if index is None:
+            continue
+        if not asset.path or asset.video_frame_rate or not (
+                0 <= index < len(asset.audio_channel_names) == asset.audio_channel_count <= 64):
+            raise ValueError(f'{asset.name}: invalid recording channel metadata')
+        key = (asset.path, asset.audio_sample_rate, asset.audio_frame_count, asset.start_time, asset.audio_channel_count)
+        recordings.setdefault(key, []).append(asset)
+    for members in recordings.values():
+        source = min(members, key=lambda asset: asset.recording_channel_index)
+        names = []
+        for labels in zip(*(member.audio_channel_names for member in members), strict=True):
+            known = set(filter(None, labels))
+            names.append(known.pop() if len(known) == 1 else '')
+        for member in members:
+            streams[member.id] = (source.id, member.recording_channel_index)
+            del assets[member.id]
+        assets[source.id] = replace(source, name=PureWindowsPath(source.path).name, recording_channel_index=None,
+                                    audio_channel_names=tuple(names))
+
+    def bind(clip):
+        if clip.media_id not in streams:
+            return clip
+        identity, index = streams[clip.media_id]
+        channels = clip.selected_audio_channels
+        if channels == (0,):
+            channels = (index,)
+        elif clip.media_id not in adaptive or channels != tuple(range(assets[identity].audio_channel_count)):
+            raise ValueError(f'{clip.id}: invalid recording selection')
+        return replace(clip, media_id=identity, selected_audio_channels=channels)
+
+    def sequence(item):
+        return replace(item, tracks=tuple(replace(track, clips=tuple(map(bind, track.clips)))
+                                          if track.kind == 'audio' else track for track in item.tracks))
+
+    return ([sequence(item) for item in roots], {key: sequence(item) for key, item in children.items()},
+            {key: value[0] for key, value in streams.items()}, {streams[key][0] for key in adaptive})
 
 
 def _video_aliases(project, assets):
@@ -1270,7 +1353,7 @@ def _video_aliases(project, assets):
     return aliases
 
 
-def _documents(project, roots, assets, full, children, recordings, aliases):
+def _documents(project, roots, assets, full, children, recordings, adaptive, aliases):
     pool, master = _id(), _id()
     gallery = _id() if full else None
     folders = {}
@@ -1291,6 +1374,7 @@ def _documents(project, roots, assets, full, children, recordings, aliases):
     pending = list(project.bins) if full else []
     folder_ids = {item.id: _id() for item in pending}
     sibling_counts = Counter()
+    child_folders = {}
     while pending:
         ready = [item for item in pending if not item.parent_id or folder_ids.get(item.parent_id) in locations]
         if not ready:
@@ -1300,6 +1384,7 @@ def _documents(project, roots, assets, full, children, recordings, aliases):
             identity = folder_ids[item.id]
             safe = re.sub(r'[/\\:\x00-\x1f]', '_', item.name)[:48]
             folder(identity, item.name, parent, f'{locations[parent][0]}/{sibling_counts[parent]:03}_{safe}')
+            child_folders.setdefault(parent, {})[str(sibling_counts[parent])] = identity
             sibling_counts[parent] += 1
             if item.search_rule_xml is not None:
                 pending.remove(item)
@@ -1311,16 +1396,29 @@ def _documents(project, roots, assets, full, children, recordings, aliases):
             for sequence_id in item.sequence_ids:
                 timeline_folders[sequence_id] = identity
             pending.remove(item)
+    for parent, entries in child_folders.items():
+        node = folders[locations[parent][0] + '/MpFolder.xml']
+        node.find('FieldsBlob').text = envelope(fields({2: dictionary(**entries)}), compress=True).hex()
+    if full:
+        for sequence in (*roots, *children.values()):
+            destination = timeline_folders.get(sequence.id, master)
+            while destination:
+                node = folders[locations[destination][0] + '/MpFolder.xml']
+                if node.findtext('Folded') == 'false':
+                    break
+                node.find('Folded').text = 'false'
+                destination = node.findtext('MpFolder')
     ids = {key: _id() for key in assets}
     for original, recording in recordings.items():
-        destinations[recording] = destinations.get(original, master)
+        if original in destinations:
+            destinations.setdefault(recording, destinations[original])
     for key, asset in assets.items():
         if key in aliases:
             ids[key] = ids[aliases[key]]
             continue
         destination = destinations.get(key, master)
         _append(locations[destination][1], _media(asset, ids[key], destination, roots[0].frame_rate,
-                                                 adaptive=key in recordings.values()))
+                                                 adaptive=key in adaptive))
     containers = {}
     references = dict(assets)
     for key, child in children.items():
@@ -1674,6 +1772,7 @@ def _verify_graph(documents, *, full=None, originals=None, groups=()):
     if (pool is None or master is None or not pool.get('DbId') or not master.get('DbId') or
             read_keyed_dictionary(bytes.fromhex(pool.findtext('FieldsBlob', ''))).get('RootFolderRef') != master.get('DbId')):
         raise ValueError('Invalid Resolve media pool root')
+    expected_children = {}
     for member, folder in documents.items():
         if folder.tag != 'Sm2MpFolder':
             continue
@@ -1681,6 +1780,41 @@ def _verify_graph(documents, *, full=None, originals=None, groups=()):
         if (folder.findtext('MediaPool') != pool.get('DbId') or
                 (folder is not master and (parent is None or folder.findtext('MpFolder') != parent.get('DbId')))):
             raise ValueError('Invalid Resolve folder hierarchy')
+        if folder is not master:
+            slot = str(int(member.split('/')[-2].split('_', 1)[0]))
+            siblings = expected_children.setdefault(parent.get('DbId'), {})
+            if slot in siblings:
+                raise ValueError('Duplicate Resolve folder slot')
+            siblings[slot] = folder.get('DbId')
+    for folder in documents.values():
+        if folder.tag != 'Sm2MpFolder':
+            continue
+        blob = folder.findtext('FieldsBlob')
+        children = read_keyed_dictionary(_field_bytes(_audio_payload(blob), 2)) if blob else {}
+        if children != expected_children.get(folder.get('DbId'), {}):
+            raise ValueError('Invalid Resolve child folder index')
+    folders = {folder.get('DbId'): folder for folder in documents.values() if folder.tag == 'Sm2MpFolder'}
+    pending = [(master, [])]
+    pool_sources = set()
+    inventory = []
+    while pending:
+        folder, parents = pending.pop()
+        identity = folder.get('DbId')
+        if identity not in folders:
+            raise ValueError('Duplicate Resolve bin membership')
+        del folders[identity]
+        path = [*parents, folder.findtext('Name')]
+        for child in expected_children.get(identity, {}).values():
+            pending.append((folders[child], path))
+        for item in folder.findall('MediaVec/Element/*'):
+            pool_sources.add(item.get('DbId'))
+            if item.tag in ('Sm2MpTimelineClip', 'Sm2MpMulticamClip'):
+                kind = 'timeline' if item.tag == 'Sm2MpTimelineClip' else 'multicam'
+                inventory.append({'kind': kind, 'name': item.findtext('Name'), 'bins': path})
+    if folders:
+        raise ValueError('Unreachable Resolve media pool folder')
+    if not sources.keys() <= pool_sources:
+        raise ValueError('Unregistered Resolve media pool source')
     for blob in project.iter('Sm2SequenceLockableBlob'):
         if records.get(blob.findtext('BlobOwner')) != 'Sm2Sequence':
             raise ValueError('Invalid Resolve marker owner')
@@ -1699,15 +1833,16 @@ def _verify_graph(documents, *, full=None, originals=None, groups=()):
                 raise ValueError('Invalid Resolve media folder owner')
             if item.tag in ('Sm2MpVideoClip', 'Sm2MpAudioClip'):
                 _verify_media_descriptors(item)
-        for item in root.iter('Sm2MpTimelineClip'):
+        for item in root.findall('MediaVec/Element/Sm2MpTimelineClip'):
             handle = item.find('TimelineSharedHandle/Sm2Timeline')
             if handle is None or handle.findtext('MpTimelineClip') != item.get('DbId'):
                 raise ValueError('Invalid Resolve timeline pool reference')
+            timelines.add(handle.get('DbId'))
         for owner in root.iter():
             if owner.tag not in ('Sm2Timeline', 'Sm2MpCompoundClip', 'Sm2MpMulticamClip'):
                 continue
-            if owner.tag == 'Sm2Timeline':
-                timelines.add(owner.get('DbId'))
+            if owner.tag == 'Sm2Timeline' and owner.get('DbId') not in timelines:
+                raise ValueError('Unregistered Resolve timeline')
             sequence = owner.find('Sequence/Sm2Sequence')
             if sequence is None or sequence.findtext('Parent') != owner.get('DbId'):
                 raise ValueError('Invalid Resolve sequence parent')
@@ -1801,6 +1936,7 @@ def _verify_graph(documents, *, full=None, originals=None, groups=()):
         raise ValueError('Invalid Resolve timeline handle inventory')
     if len(containers) != sum(name.startswith('SeqContainer/') for name in documents):
         raise ValueError('Orphan Resolve sequence container')
+    return inventory
 
 
 def _read_rotation(text):
@@ -2075,13 +2211,14 @@ def write_resolve_project(project: Project, output: str | Path, *, source_warnin
     if report.blocked(allow_lossy):
         return report
     try:
-        project, roots, children, recordings = _adaptive_recordings(project, roots, children, assets, report)
+        project, roots, children, adaptive = _adaptive_recordings(project, roots, children, assets, report)
+        roots, children, recordings, adaptive = _bind_recordings(assets, roots, children, adaptive)
         aliases = _video_aliases(project, assets)
         for alias, original in aliases.items():
             report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'video-alias',
                 f'Shared the matching video descriptor with {original} in the same bin.', alias))
         documents, ids, nested_ids, originals = _documents(project, roots, assets, target == 'drp', children,
-                                                           recordings, aliases)
+                                                           recordings, adaptive, aliases)
     except (struct.error, OverflowError) as exc:
         raise ValueError('Resolve metadata exceeds supported field sizes') from exc
     header = b'<?xml version="1.0" encoding="UTF-8"?>\n<!--DbAppVer="20.3.2.0009" DbPrjVer="15"-->\n'
@@ -2096,7 +2233,11 @@ def write_resolve_project(project: Project, output: str | Path, *, source_warnin
                     documents[member] = ET.fromstring(archive.read(member).replace(b'::', b'__'))
             except ET.ParseError as exc:
                 raise ValueError('Resolve read-back found invalid archive XML') from exc
-        _verify_graph(documents, full=target == 'drp', originals=originals, groups=project.sync_groups)
+        report.media_pool = _verify_graph(documents, full=target == 'drp', originals=originals, groups=project.sync_groups)
+        expected = Counter(('timeline', sequence.name) for sequence in roots)
+        expected.update(('multicam', sequence.name) for sequence in project.sequences if sequence.is_multicam)
+        if expected != Counter((item['kind'], item['name']) for item in report.media_pool):
+            raise ValueError('Resolve media pool changed timeline or multicam membership')
         _verify(staged, originals, assets, ids, nested_ids)
         _publish_archive(staged, path, documents)
     report.output_path = str(path)

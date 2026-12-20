@@ -37,6 +37,8 @@ def review_summary(entry: dict) -> str:
               'muted-pan-law': 'Muted mixes: verify mono pan levels before unmuting',
               'discrete-levels': 'Independent channel levels on linked multicam lanes',
               'adaptive-recording': 'Linked WAV groups on adaptive tracks',
+              'camera-bank': 'Nested camera banks exposed on outer multicams',
+              'nested-camera-review': 'Nested camera banks requiring angle review',
               'video-alias': 'Same-bin video aliases sharing media',
               'sole-angle': 'Check inferred single active angles',
               'paired-angles': 'Multicams with empty counterpart tracks; check audio follows video',
@@ -112,6 +114,10 @@ def _status(entry: dict) -> str:
 
 def feedback_text(project: Project, summary: dict) -> str:
     media = summary['media_availability']
+    availability = (f"Project-only conversion: {media['total']} media references; relink in Resolve"
+                    if media.get('mode') == 'project-only' else f"Media found: {media['found']}/{media['total']}")
+    if media.get('mode') == 'auto':
+        availability = f"Auto media: {media['found']}/{media['total']} source paths matched; original paths preserved"
     lines = [f'PremiereSolve {__version__} | Premiere to Resolve | {platform.system()} {platform.machine()}',
              'Review your answers for private details before sharing this file. Nothing is uploaded.',
              '', 'Resolve version and build:', 'DRP import / exact error:', 'DRT import / timeline number / exact error:',
@@ -124,16 +130,22 @@ def feedback_text(project: Project, summary: dict) -> str:
              f"Source reader warnings: {len(summary.get('reader_warnings', ()))} (details in private report)",
              f"Source omissions: {len(summary.get('reader_omissions', ()))} | Clip marker entries in inventory only: "
              f"{sum(len(clip.markers) for sequence in project.sequences for track in sequence.tracks for clip in track.clips)}",
-             f"Media found: {media['found']}/{media['total']} | Bins: {len(project.bins)} | "
+             f"{availability} | Bins: {len(project.bins)} | "
              f'Multicams: {len(project.multicam_sources)} | Link groups: {len(project.sync_groups)}',
              'XML: ' + _status(summary['project']), 'DRP: ' + _status(summary['resolve_archives']['drp'])]
     edits = [sequence for sequence in project.sequences if sequence.is_editorial]
+    pool = summary['resolve_archives']['drp'].get('media_pool', [])
+    if pool:
+        counts = Counter(item['kind'] for item in pool)
+        lines.append(f"DRP Media Pool read-back: {counts['timeline']} timelines, {counts['multicam']} multicams. "
+                     'Check that both are selectable before importing a DRT.')
     lines.append(f'Editorial timelines: {len(edits)} | Compound sources: '
                  f'{sum(sequence.is_compound for sequence in project.sequences)}')
     channels = summary.get('recording_channels', [])
     if channels:
         named = sum(bool(entry['name']) for entry in channels)
-        lines.append(f'WAV stream records with source names: {named}/{len(channels)}. Check channel labels and routing.')
+        lines.append(f'WAV stream records with labels: {named}/{len(channels)}. '
+                     'Unlabeled channels retain their physical indices. Check microphone labels after relinking.')
     for index, (sequence, entry) in enumerate(zip(edits, summary['timelines'], strict=True), 1):
         counts = Counter(track.kind for track in sequence.tracks for clip in track.clips)
         transitions = sum(len(track.transitions) for track in sequence.tracks)
