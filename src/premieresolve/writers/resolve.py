@@ -3,6 +3,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import datetime
 from fractions import Fraction
+import math
 from pathlib import Path
 import re
 import shutil
@@ -15,16 +16,21 @@ import zlib
 
 from premieresolve.converters.report import ConversionIssue, ConversionReport, IssueSeverity
 from premieresolve.converters.resolve_plan import plan_resolve
-from premieresolve.converters.resolve_audio import insert_blockers, map_clip_levels, review_insert
-from premieresolve.model import ClipKind, MediaAsset, Project, Sequence, Time
+from premieresolve.audio_graph import speaker_layout, trace_output
+from premieresolve.converters.resolve_audio import independent_levels, insert_blockers, isolate_channel, map_clip_levels, review_insert
+from premieresolve.model import ClipKind, MediaAsset, Project, Sequence, SyncGroup, Time, Track
 from premieresolve.readers.premiere import TICKS_PER_SECOND
-from premieresolve.readers.resolve import _effect_blocks, read_resolve_project
-from premieresolve.readers.resolve_markers import _fields
+from premieresolve.timecode import frame_label
+from premieresolve.readers.resolve import _effect_blocks, _parse_frame_position, _with_motion, read_resolve_project
+from premieresolve.writers.resolve_retime import curve_points, read_curve, write_curve
+from premieresolve.readers.resolve_markers import _COLORS, _decompress, _fields
 from premieresolve.readers.resolve_audio import _audio_payload, _field_bytes
 from premieresolve.readers.resolve_audio import decode_selector_address, read_audio_selector_words, read_keyed_dictionary
 from premieresolve.writers.resolve_codec import dictionary, envelope, fields, locator, marker_blob, selector
+from premieresolve.writers.resolve_mixer import studio_model, verify_studio_model
 from premieresolve.writers.resolve_codec import channel_vector, output_setup, sequence_setup, sequence_version, timeline_media
-from premieresolve.writers.resolve_effects import compose_motion, filters, resolve_motion, static_rotation
+from premieresolve.writers.resolve_effects import compensate_anchor, compose_motion, filters, resolve_motion, resolve_rotation
+from premieresolve.writers.resolve_defaults import project_defaults
 from premieresolve.writers.resolve_grades import input_lut, lut_body
 from premieresolve.writers.resolve_transitions import placement
 
@@ -64,6 +70,14 @@ def _append(vector, child, *, first=False):
     vector.insert(0 if first else len(vector), element)
 
 
+_PRESET_RATES = (24, Fraction(24000, 1001))
+_RATE_LABELS = {Fraction(rate): str(rate).encode('ascii') for rate in
+                (16, 18, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 32, 36, 40, 48, 50, 60, 72, 75, 90, 96, 100, 120)}
+_RATE_LABELS.update({Fraction(24000, 1001): b'23.976', Fraction(30000, 1001): b'29.97',
+                     Fraction(48000, 1001): b'47.952', Fraction(60000, 1001): b'59.94',
+                     Fraction(120000, 1001): b'119.88'})
+
+
 def _rate(rate):
     return struct.pack('<dd', float(rate), 0)
 
@@ -86,17 +100,14 @@ def _gallery(identity):
 
 def _project(name, sequence, handles, pool, master, gallery):
     system_id = uuid4().hex[:12].upper()
-    settings = {2: sequence.width, 3: sequence.height, 8: 14, 28: 256, 29: 192}
+    settings = {2: sequence.width, 3: sequence.height, **project_defaults()}
     for key in (43, 45):
         settings[key] = dictionary(UniqueId=_id(), ID=100, DbType='SmPTZRPreset')
-    if sequence.frame_rate in (24, Fraction(24000, 1001)):
+    if sequence.frame_rate in _PRESET_RATES:
         settings[235] = output_setup(sequence.width, sequence.height, sequence.frame_rate)
-    if sequence.frame_rate == 24:
-        settings[69] = b'24'
-    elif sequence.frame_rate == Fraction(24000, 1001):
-        settings.update({15: 46, 69: b'23.976'})
-    elif sequence.frame_rate == Fraction(30000, 1001):
-        settings[69] = b'29.97'
+    settings[69] = _RATE_LABELS[sequence.frame_rate]
+    if sequence.frame_rate == Fraction(24000, 1001):
+        settings[15] = 46
     metadata = dict(TextRenderItemVecBA=None, GalleryRef=gallery or _id(), ProjectFeatures=3, ProjectDbMigrationState=3,
                     IsProjectAgeInMicroSecs=True, FusionSizingVersion=2)
     if gallery:
@@ -114,7 +125,7 @@ def _project(name, sequence, handles, pool, master, gallery):
                        ('StreamAdvance', 1), ('GangPlayHead', 1)]:
         _add(_add(root, tag + 'Vector'), 'Element', value)
     _populate(root, NumTotalStreams=1, NumPlayStreams=1, CurrentStreamId=0, PlayingStreamId=0, PlayHeadMode=68)
-    config = dictionary(SetupBA=envelope(fields(settings), version=1))
+    config = dictionary(SetupBA=envelope(fields(settings), version=1, compress=True))
     common = _record('SM_Config', FieldsBlob=config, User=None, ConfigId=0,
                      UserId=0, ProjId=0, SsnId=0, Name='Converted.Cfg', LockSysId=None, DbSavedTime=0)
     system_fields = None
@@ -156,13 +167,33 @@ def _pool_item(tag, identity, name, folder, blob):
 def _source_timecode(asset):
     rate = asset.video_frame_rate
     frames = round((asset.start_time or 0) * rate)
-    seconds, frame = divmod(frames, round(rate))
-    minutes, second = divmod(seconds, 60)
-    hour, minute = divmod(minutes, 60)
-    return f'{hour % 24:02}:{minute:02}:{second:02}:{frame:02}'
+    return frame_label(frames, rate, drop=asset.timecode_format in (102, 106))
 
 
-def _media(asset: MediaAsset, identity, folder, rate):
+def _video_descriptor(asset):
+    codec, profile = asset.video_codec, asset.video_color_profile
+    raster = asset.width, asset.height
+    size = color = None
+    if codec in ('apcn', 'apch'):
+        if profile in ('BT.709,10-bit,Display-Referred', 'BT.709 RGB Full'):
+            color = {1: 120, 2: 2, 14: 2, 16: 42, 17: 50, 19: 0}
+        if raster in ((3840, 2160), (5376, 2688), (2048, 1080)):
+            size = 22134784
+    elif codec == 'avc1':
+        if raster in ((3840, 2160), (1920, 1440)) and profile in (
+                'BT.709,8-bit,Display-Referred', 'Sony S-Log3/S-Gamut3', 'Sony S-Log3/S-Gamut3.Cine'):
+            size = 33193984
+            color = {1: 420, 2: 2, 17: 50, 18: 15990886, 19: 0}
+    elif (codec == 'xi41' and profile == 'Sony S-Log3/S-Gamut3' and raster == (3840, 2160)
+          and Path(asset.path or '').suffix.lower() == '.mxf'):
+        codec, size = 'xavc_intra', 22134784
+        color = {1: 120, 2: 2, 14: 2, 15: 30, 16: 54, 17: 50, 18: 15990886, 19: 0}
+    else:
+        codec = None
+    return codec, size, b'\x80' + fields(color) if color else None
+
+
+def _media(asset: MediaAsset, identity, folder, rate, *, adaptive=False):
     audio_id = _id()
     channel = asset.recording_channel_index
     name = asset.name
@@ -184,8 +215,13 @@ def _media(asset: MediaAsset, identity, folder, rate):
         else:
             groups = [(index,) for index in range(count)]
         extents = struct.pack('<dd', float(asset.start_time or 0), asset.audio_frame_count / asset.audio_sample_rate)
-        outputs = {str(index): dictionary(MediaExtents=extents, ChannelVecBA=channel_vector(audio_id, indices))
-                   for index, indices in enumerate(groups)}
+        outputs = {}
+        for index, indices in enumerate(groups):
+            layout = {'Type': 0} if len(indices) == 2 else {}
+            if asset.audio_sample_rate != 48000:
+                layout['SampleRate'] = asset.audio_sample_rate
+            outputs[str(index)] = dictionary(MediaExtents=extents, ChannelVecBA=channel_vector(audio_id, indices),
+                                             **layout)
         base += fields({5: dictionary(**outputs)})
     if video:
         if not (asset.width and asset.height and asset.frame_count and asset.frame_count > 0):
@@ -196,19 +232,22 @@ def _media(asset: MediaAsset, identity, folder, rate):
     item = _pool_item('Sm2MpVideoClip' if video else 'Sm2MpAudioClip', identity,
                       name, folder, envelope(blob))
     if groups:
-        tracks = {str(index): selector((index,), discrete=True) if len(groups) > 1 else selector(tuple(range(len(indices))))
+        tracks = {str(index): selector((index,), discrete=not adaptive) if len(groups) > 1 else selector(tuple(range(len(indices))))
                   for index, indices in enumerate(groups)}
         item.find('VirtualAudioTracksBA').text = dictionary(**tracks).hex()
+    codec = None
     if video:
+        codec, frame_size, radiometry = _video_descriptor(asset)
         size = struct.pack('>QQ', asset.width, asset.height)
         geometry = dictionary(UniqueId=_id(), DbType='BtGeometry', Resolution=size,
-                              StoredResolution2=size, OutputResolution=size)
+                              StoredResolution2=size, OutputResolution=size,
+                              **({'FrameSize': frame_size} if frame_size else {}))
         time = dictionary(UniqueId=_id(), DbType='BtVideoTime', FrameRate=_rate(asset.video_frame_rate),
                           NumFrames=asset.frame_count, StartFrame=0, Timecode=_source_timecode(asset))
         _populate(item, MatteVec=None, AudioSource='AUDIO_SOURCE_EMBEDDED', PTZRPresetType=0, SlateTC=-68719476737)
         _add(item, 'Video').append(_record('BtVideoInfo', FieldsBlob=None,
-            Clip=locator(asset.path or '', video_id=_id()), Time=time,
-            Geometry=geometry, Radiometry=None, Proxy=dictionary(UniqueId=_id(), DbType='BtVideoProxy'),
+            Clip=locator(asset.path or '', video_id=_id(), codec=codec), Time=time,
+            Geometry=geometry, Radiometry=radiometry, Proxy=dictionary(UniqueId=_id(), DbType='BtVideoProxy', DataManagerID=50),
             VideoMetadata=dictionary(UniqueId=_id(), DbType='BtVideoMetadata'), MediaMetadata=None,
             Type='STANDARD_CLIP', Eye='SUB_TRACK_MONO'))
     if not video or asset.audio_sample_rate or asset.audio_channel_count or asset.audio_frame_count:
@@ -219,7 +258,7 @@ def _media(asset: MediaAsset, identity, folder, rate):
                            StartTime=float(asset.start_time or 0), SampleRate=asset.audio_sample_rate,
                            NumChannels=asset.audio_channel_count, Duration=asset.audio_frame_count)
         _append(_add(item, 'EmbeddedAudioVec'), _record('BtAudioInfo', audio_id, FieldsBlob=None,
-                Clip=locator(asset.path or '', embedded=video), TracksBA=dictionary(**{'0': track}), MediaMetadata=None))
+                Clip=locator(asset.path or '', embedded=video, codec=codec), TracksBA=dictionary(**{'0': track}), MediaMetadata=None))
     return item
 
 
@@ -248,8 +287,9 @@ def _edit_frame(value, rate, audio):
 def _timing(clip, asset, rate, audio):
     if clip.source_in is None or clip.source_out is None:
         raise ValueError(f'{clip.id}: missing source trim')
-    start, end, trim, finish = (_edit_frame(value, rate, audio) for value in
-                                (clip.record_start, clip.record_end, clip.source_in, clip.source_out))
+    start, end = (_edit_frame(value, rate, audio) for value in (clip.record_start, clip.record_end))
+    trim, finish = ((0, end - start) if clip.time_map else
+                    tuple(_edit_frame(value, rate, audio) for value in (clip.source_in, clip.source_out)))
     duration = end - start
     if duration <= 0 or finish != trim + duration:
         raise ValueError(f'{clip.id}: unsupported retime or invalid duration')
@@ -261,7 +301,8 @@ def _timing(clip, asset, rate, audio):
             raise ValueError(f'{clip.id}: invalid local channel on mono recording stream')
         if not asset.audio_channel_count or not clip.selected_audio_channels or not asset.audio_frame_count:
             raise ValueError(f'{clip.id}: missing physical audio channel selection')
-        if asset.audio_channel_count > 2 and len(clip.selected_audio_channels) != 1:
+        if asset.audio_channel_count > 2 and len(clip.selected_audio_channels) != 1 and not (
+                not asset.video_frame_rate and clip.selected_audio_channels == tuple(range(asset.audio_channel_count))):
             raise ValueError(f'{clip.id}: expected one discrete audio channel')
         if any(not 0 <= channel < asset.audio_channel_count for channel in clip.selected_audio_channels):
             raise ValueError(f'{clip.id}: audio selection exceeds source channels')
@@ -270,7 +311,10 @@ def _timing(clip, asset, rate, audio):
         if not asset.video_frame_rate or not asset.frame_count:
             raise ValueError(f'{clip.id}: missing video duration')
         extent = asset.frame_count / asset.video_frame_rate
-    if clip.source_out.seconds > extent:
+    if clip.time_map:
+        if clip.kind != ClipKind.MEDIA or any(not 0 <= source <= extent for _, source in clip.time_map):
+            raise ValueError(f'{clip.id}: invalid retime source or range')
+    elif clip.source_out.seconds > extent:
         raise ValueError(f'{clip.id}: trim exceeds the source duration')
     return start, duration, trim, extent
 
@@ -288,6 +332,14 @@ def _video_metadata(item):
     _add(item, 'ThumbnailDirtyFlag', 'true')
 
 
+def _selector_channels(clip):
+    if not clip.selected_audio_lane:
+        return clip.selected_audio_channels
+    if len(clip.sequence_output_channels) == 2:
+        return (0, 1)
+    return (clip.selected_audio_lane[1],)
+
+
 def _clip(clip, asset, identity, sequence, origin, audio, clip_id, peers):
     rate = sequence.frame_rate
     fit = _fit(sequence, asset)
@@ -296,10 +348,24 @@ def _clip(clip, asset, identity, sequence, origin, audio, clip_id, peers):
     if peers:
         placement[1] = dictionary(**{str(index): peer for index, peer in enumerate(peers)})
     metadata = {1: fields(placement), 4: 1}
-    mapping = struct.pack('>Bd', 2, float(extent))
+    source_rate = asset.video_frame_rate or rate
+    if asset.video_frame_rate and asset.frame_count:
+        extent = asset.frame_count / source_rate
+    endpoint = max(0, extent - Fraction(1, source_rate))
+    last = float(endpoint)
+    if last < endpoint:
+        last = math.nextafter(last, math.inf)
+    mapping = struct.pack('>Bd', 2, last)
+    if clip.time_map:
+        points = curve_points(clip, source_rate, extent)
+        mapping = write_curve(points, last)
+        if all(position == points[0][1] for _, position in points):
+            trim = None
     if clip.kind == ClipKind.MULTICAM:
         metadata[3] = (clip.selected_audio_lane[0] if audio else clip.selected_video_angle).encode()
-        mapping = struct.pack('>B5d', 2, float(extent), 0, float(extent), 0, float(extent))
+        offset = 1 / rate - 1 / source_rate
+        secondary = float(extent - 1 / rate) if 0 < offset < 1 / (2 * source_rate) and extent > 1 / rate else last
+        mapping = struct.pack('>B5d', 2, last, 0, secondary, 0, last)
     base = fields(metadata)
     payload = fields({1: base, 15: 4} if audio else {1: base, 2: struct.pack('>qq', 5, -1)})
     render = 'false' if audio else 'true'
@@ -310,15 +376,16 @@ def _clip(clip, asset, identity, sequence, origin, audio, clip_id, peers):
         PrettyType=None, Name=name, Start=_position(start + origin), Duration=_position(duration),
         LinkedItemSync=None, WasDisbanded='false', MarkersBA=None, UiMemento=0, Flags=0 if clip.enabled else 2, PriorityIndex=0,
         EffectFiltersBA=filters(clip, rate, audio=audio, fit=fit), ImportExportMetadataBA=None, RenderTextEnabled=render, RenderTextGanged=render,
-        RenderTextPrefixed=render, In=_position(trim), MixedFrameRateAlignment=0, MediaRef=identity,
+        RenderTextPrefixed=render, In=_position(trim) if trim is not None else None, MixedFrameRateAlignment=0, MediaRef=identity,
         MediaStartTime=float(asset.start_time or 0), MediaFilePath=asset.path, MediaReelNumber=None,
-        MediaFrameRate=_rate(rate if audio else asset.video_frame_rate), MediaTimemapBA=mapping, LastChangedTime=0,
+        MediaFrameRate=_rate(source_rate), MediaTimemapBA=mapping, LastChangedTime=0,
         LastRenderedTime=0, IsMarkedForCaching='false', IsForceConformed='true', MatchConflictState=0,
         UseOppositeSrcForLeftEye='false', UseOppositeSrcForRightEye='false', RenderCacheBA=None)
     if audio:
-        channels = (clip.selected_audio_lane[1],) if clip.selected_audio_lane else clip.selected_audio_channels
-        _populate(item, VirtualAudioTrackBA=selector(channels,
-                  discrete=(asset.audio_channel_count or 0) > 2), MediaTrackIdx=0, MediaMetadata=None)
+        channels = _selector_channels(clip)
+        discrete = len(channels) == 1 and asset.recording_channel_index is None and (asset.audio_channel_count or 0) > 2
+        _populate(item, VirtualAudioTrackBA=selector(channels, discrete=discrete),
+                  MediaTrackIdx=channels[0] if discrete else 0, MediaMetadata=None)
     else:
         _video_metadata(item)
     return item
@@ -390,8 +457,8 @@ def _transition(spec, origin):
 
 def _timeline(sequence: Sequence, folder, assets, ids, groups, *, source=None, selected_outputs=(), profile=None):
     rate = sequence.frame_rate
-    if rate not in (24, Fraction(24000, 1001), Fraction(30000, 1001)):
-        raise ValueError('Resolve archive profile requires 24, 23.976 or 29.97 fps')
+    if rate not in _RATE_LABELS:
+        raise ValueError(f'Resolve archive profile requires a recognized timeline frame rate, got {rate}')
     origin = _frames(sequence.zero_point, rate) if sequence.zero_point else 0
     identity, handle, container_id = _id(), _id(), _id()
     container = _record('Sm2SequenceContainer', container_id, FieldsBlob=None)
@@ -414,17 +481,20 @@ def _timeline(sequence: Sequence, folder, assets, ids, groups, *, source=None, s
         if track.kind not in vectors or track.solo:
             raise ValueError(f'{track.id}: unsupported track kind or monitoring state')
         audio = track.kind == 'audio'
-        widths = {1 if clip.selected_audio_lane else len(clip.selected_audio_channels) for clip in track.clips}
-        if audio and not widths.issubset({1, 2}):
+        widths = {len(_selector_channels(clip)) for clip in track.clips}
+        adaptive = source and sequence.is_multicam and len(widths) == 1 and 2 < max(widths) <= 64
+        if audio and not adaptive and not widths.issubset({1, 2}):
             raise ValueError(f'{track.id}: expected mono or stereo channel selections')
         metadata = {'NumLayers': 0}
+        if audio and profile is not None:
+            metadata['ExcludeTrackFromSequenceCaching'] = True
+        subtype = int(audio and widths == {1})
         if source and sequence.is_multicam:
-            metadata['AngleId'] = f'{source}:angle:{track.index}' if not audio else f'Audio {track.index + 1}'
-            if audio and not widths and any(track.static_balance == side and output in selected_outputs
-                                            for side, destinations in track.direct_audio_matrix for output in destinations):
-                widths = {1}
+            metadata['AngleId'] = f'Camera {track.index + 1}'
+            if audio:
+                subtype = 256 + max(2, max(widths, default=0))
         record = _record('Sm2TiTrack', FieldsBlob=dictionary(**metadata), Type=int(audio),
-                         SubType=int(audio and widths == {1}), Flags=2 if track.muted or not track.enabled else 0,
+                         SubType=subtype, Flags=2 if track.muted or not track.enabled else 0,
                          Sequence=identity)
         items = _add(record, 'Items')
         transitions = sorted((placement(entry, track, rate) for entry in track.transitions),
@@ -460,27 +530,42 @@ def _timeline(sequence: Sequence, folder, assets, ids, groups, *, source=None, s
                        for side, destinations in track.direct_audio_matrix if track.static_balance != 1 - side
                        for output in destinations}
             outputs.update(selected_outputs)
-            output_count = max(outputs, default=1) + 1
+            widest = max((len(clip.selected_audio_channels) for track in sequence.tracks if track.kind == 'audio'
+                          for clip in track.clips), default=0)
+            output_count = max(widest, max(outputs, default=1) + 1)
         blob = timeline_media(handle, extents, output_count if sequence.is_multicam else None)
         item = timeline = _pool_item(tag, handle, sequence.name, folder, blob)
         if sequence.is_multicam:
-            item.find('VirtualAudioTracksBA').text = dictionary(**{
-                str(index): selector((index,)) for index in range(output_count)}).hex()
+            occupied = [track for track in sequence.tracks if track.kind == 'audio' and track.clips]
+            stereo = output_count == 2 and len(occupied) == 1 and occupied[0].static_balance == .5 and (
+                occupied[0].direct_audio_matrix == ((0, (0,)), (1, (1,))) and
+                all(len(clip.selected_audio_channels) == 2 for clip in occupied[0].clips))
+            virtual = {'0': selector((0, 1))} if stereo else {
+                str(index): selector((index,)) for index in range(output_count)}
+            item.find('VirtualAudioTracksBA').text = dictionary(**virtual).hex()
     else:
         pool_id = _id()
         item = _pool_item('Sm2MpTimelineClip', pool_id, sequence.name, folder, timeline_media(pool_id, extents))
         timeline = _record('Sm2Timeline', handle, FieldsBlob=None, Name=sequence.name, MpTimelineClip=item.get('DbId'))
-    _populate(item, MatteVec=None, AudioSource='AUDIO_SOURCE_EMBEDDED', PTZRPresetType=0, SlateTC=-68719476737)
+    _populate(item, MatteVec=None, AudioSource='AUDIO_SOURCE_EMBEDDED')
+    if item.tag == 'Sm2MpCompoundClip':
+        _add(item, 'PTZRPreset').append(_record('SmPTZRPreset', FieldsBlob=None, Name=None, ID=100,
+                                              IsCustom='true', Producer='Producer@Resolve', Presets=b'{}'))
+    _populate(item, PTZRPresetType=0, SlateTC=-68719476737)
     settings = dict(SeqRef=container_id, IsRenderCacheBAVersioned=True)
     setup = profile if sequence.is_multicam and profile is not None else sequence
-    if setup.frame_rate in (24, Fraction(24000, 1001)):
+    if setup.frame_rate in _PRESET_RATES:
         settings['SequenceSetup'] = sequence_setup(setup.width, setup.height, setup.frame_rate)
     if source:
         settings['SequenceType'] = 2 if sequence.is_multicam else 1
     if not source or not sequence.is_multicam:
         settings['FirstMainBusFormat'] = 2
     if not source:
+        strips = tuple(2 - int(track.findtext('SubType')) for track in vectors['audio'].findall('Element/Sm2TiTrack'))
+        if strips:
+            settings['FLStudioModelBA'] = studio_model(strips)
         settings['DolbyVisionVersion'] = 4
+        settings['LastModTimeForCache'] = 0
     metadata = dictionary(**settings)
     cache = struct.pack('>I', 36) + zlib.compress(struct.pack('<HH', 3, 1) + bytes(32))
     record = _record('Sm2Sequence', identity, FieldsBlob=metadata,
@@ -501,38 +586,52 @@ def _timeline(sequence: Sequence, folder, assets, ids, groups, *, source=None, s
     return item, identity if source else handle, container
 
 
-def _audio_lane(sequence, clip, report=None):
+def _audio_lane(sequence, clip, report=None, *, silent_lanes=None, companions=None, muted_parent=False):
+    if clip.sequence_output_channels == (0, 1):
+        pair = [_audio_lane(sequence, replace(clip, sequence_output_channels=(output,))) for output in (0, 1)]
+        if pair != [(pair[0][0], 0), (pair[0][0], 1)]:
+            raise ValueError('Unresolved multicam audio balance or channel layout')
+        if report is not None and not any(track.clips for track in sequence.tracks if track.kind == 'audio'):
+            report.issues.append(ConversionIssue(IssueSeverity.INFO, 'silent-output',
+                'Both stereo channels route to the same empty track.', clip.id))
+        return pair[0]
     if len(clip.sequence_output_channels) != 1:
         raise ValueError('Expected one multicam audio output')
     output, = clip.sequence_output_channels
-    candidates = []
-    empty = []
-    stereo = []
-    hard_panned = False
-    for track in sequence.tracks:
-        if track.kind != 'audio' or track.muted or not track.enabled:
+    route = trace_output(sequence, clip, output)
+    if route.unpatched and silent_lanes is not None:
+        if output not in silent_lanes:
+            index = max(track.index for track in sequence.tracks) + 1 + len(silent_lanes)
+            silent_lanes[output] = Track(_id(), 'audio', index, name=f'Unpatched output {output + 1}',
+                                         direct_audio_matrix=((0, (output,)),))
+        if report is not None:
+            report.issues.append(ConversionIssue(IssueSeverity.INFO, 'unpatched-output',
+                f'Output {output + 1} is declared but not fed by any source matrix. Preserved as empty.', clip.id))
+        return f'Camera {silent_lanes[output].index + 1}', 0
+    if 'missing matrix' in route.unresolved:
+        raise ValueError('Missing multicam audio matrix')
+    if route.unresolved:
+        raise ValueError('Unresolved multicam audio balance or channel layout')
+    lanes = {}
+    for item in route.contributors:
+        if item.inactive:
             continue
-        if not track.clips:
-            if any(output in outputs and track.static_balance == channel
-                   for channel, outputs in track.direct_audio_matrix):
-                empty.append((f'Audio {track.index + 1}', 0))
-            continue
-        active = [item for item in track.clips if item.enabled and clip.source_in and clip.source_out
-                  and item.record_start.seconds < clip.source_out.seconds and item.record_end.seconds > clip.source_in.seconds]
-        if not active:
-            continue
-        if not track.direct_audio_matrix:
-            raise ValueError('Missing multicam audio matrix')
-        for channel, outputs in track.direct_audio_matrix:
-            if output not in outputs or track.static_balance == 1 - channel:
-                continue
-            if track.static_balance == .5 and all(len(item.selected_audio_channels) == 2 for item in active):
-                stereo.append((f'Audio {track.index + 1}', channel))
-                continue
-            if track.static_balance is None or any(len(item.selected_audio_channels) != 1 for item in active):
-                raise ValueError('Unresolved multicam audio balance or channel layout')
-            candidates.append((f'Audio {track.index + 1}', 0))
-            hard_panned = track.static_balance == channel
+        lane = (f'Camera {item.track + 1}', item.channel)
+        if lanes.setdefault(lane, item.mode) != item.mode:
+            raise ValueError('Unresolved multicam audio balance or channel layout')
+    candidates = [lane for lane, mode in lanes.items() if mode not in ('empty', 'stereo')]
+    empty = [lane for lane, mode in lanes.items() if mode == 'empty']
+    stereo = [lane for lane, mode in lanes.items() if mode == 'stereo']
+    hard_panned = len(candidates) == 1 and lanes[candidates[0]] == 'hard-pan'
+    if (companions is not None and len(candidates) + len(stereo) > 1 and
+            all(mode in ('hard-pan', 'stereo', 'direct', 'empty') or
+                (mode == 'mono' and muted_parent and report is not None) for mode in lanes.values())):
+        if 'mono' in lanes.values():
+            report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'muted-pan-law',
+                'Parent track remains muted. All contributors retained; verify mono pan levels before unmuting.', clip.id))
+        primary, *extra = candidates + stereo
+        companions.extend(extra)
+        return primary
     if stereo:
         if not candidates and len(stereo) == 1:
             return stereo[0]
@@ -543,10 +642,12 @@ def _audio_lane(sequence, clip, report=None):
             f'Additional stereo contributors {stereo} remain in the source, not mixed on re-enable.', clip.id))
     if not candidates and len(empty) == 1:
         if report is not None:
-            report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'silent-output',
+            report.issues.append(ConversionIssue(IssueSeverity.INFO, 'silent-output',
                 f'Output {output + 1} explicitly routes to empty {empty[0][0]}.', clip.id))
         return empty[0]
     if len(candidates) != 1:
+        if len(candidates) > 1 and 'mono' in lanes.values():
+            raise ValueError('Simultaneous mono contributors require a calibrated pan law')
         raise ValueError('Ambiguous or unassigned multicam audio output')
     return candidates[0]
 
@@ -554,14 +655,19 @@ def _audio_lane(sequence, clip, report=None):
 def _frame_markers(sequence, report):
     rate = sequence.frame_rate
     markers = []
+    palette = {name.casefold(): name for name in _COLORS.values()}
     for marker in sequence.markers:
+        color = palette.get((marker.color or 'Blue').casefold())
+        if color is None:
+            report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'marker-color-default',
+                f'Unknown marker color {marker.color!r} mapped to Blue.', sequence.id))
         position = marker.time.in_rate(rate)
         duration = marker.duration.in_rate(rate) if marker.duration else 1
         if position.denominator != 1 or duration.denominator != 1:
             report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'marker-time-quantized',
                 f'Marker at frame {position} (duration {duration}) rounded to {round(position)} '
                 f'(duration {max(1, round(duration))}).', sequence.id))
-        markers.append(replace(marker, time=Time.at_rate(round(position), rate),
+        markers.append(replace(marker, color=color or 'Blue', time=Time.at_rate(round(position), rate),
                                duration=Time.at_rate(max(1, round(duration)), rate)))
     return tuple(markers)
 
@@ -591,7 +697,7 @@ def _recording_origins(sequence, media):
 
 
 def _review_timing(clip, asset, sequence, audio, report, origin=None):
-    if not isinstance(asset, MediaAsset) or not clip.source_in or not clip.source_out:
+    if clip.time_map or not isinstance(asset, MediaAsset) or not clip.source_in or not clip.source_out:
         return clip
     rate = sequence.frame_rate
     if origin is not None and origin <= clip.source_in.seconds < 0:
@@ -624,16 +730,134 @@ def _review_timing(clip, asset, sequence, audio, report, origin=None):
     return clip
 
 
-def _prepare_sources(project, root_ids, report, *, review=False):
+def _unused_mixer_tail(track, selected, bus):
+    if (track.kind != 'audio' or track.clips or track.transitions or track.solo or not track.enabled
+            or track.multicam_audio_lane or track.output_bus_id != bus
+            or track.name not in (None, '', f'Audio {track.index + 1}')
+            or f'Camera {track.index + 1}' in selected
+            or track.static_balance not in (None, .5)
+            or track.direct_audio_matrix not in ((), ((0, (0,)), (1, (1,))))):
+        return False
+    return _default_fader(track)
+
+
+def _default_fader(track):
+    for effect in track.audio_effects:
+        if effect.native_identifier != 'AudioFader' or not effect.enabled:
+            return False
+        for parameter in effect.parameters:
+            if parameter.keyframes or parameter.name not in ('Volume', 'Mute'):
+                return False
+            allowed = (None, 'true') if parameter.name == 'Mute' and track.muted else (None,)
+            if parameter.value not in allowed or parameter.current_value not in allowed:
+                return False
+    return True
+
+
+def _pair_multicam_tracks(child, selected, report):
+    lanes = {(track.kind, track.index): track for track in child.tracks}
+    if len(lanes) != len(child.tracks):
+        raise ValueError('Duplicate multicam track index')
+    bus = lanes['audio', 0].output_bus_id if ('audio', 0) in lanes else None
+    last = max((track.index for track in child.tracks if not _unused_mixer_tail(track, selected, bus)), default=-1)
+    kept = tuple(track for track in child.tracks if track.index <= last)
+    trimmed = len(child.tracks) - len(kept)
+    if trimmed:
+        muted = sum(track.muted for track in child.tracks if track.index > last)
+        report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'unused-mixer-tail',
+            f'Excluded {trimmed} trailing unused audio mixer slots ({muted} muted) after lane {last + 1}. '
+            'No placements or selected outputs removed.', child.id))
+    missing = [(kind, index) for index in sorted({track.index for track in kept})
+               for kind in ('video', 'audio') if (kind, index) not in lanes]
+    if missing:
+        kept += tuple(Track(_id(), kind, index) for kind, index in missing)
+        report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'paired-angles',
+            f'Added {len(missing)} empty counterpart tracks to pair Resolve multicam angles. '
+            'Check audio-only angles and audio follows video.', child.id))
+    return replace(child, tracks=kept)
+
+
+def _mix_eligible(track, clip):
+    return (_default_fader(track) and not track.solo and track.static_balance == .5
+            and track.direct_audio_matrix == ((0, (0,)), (1, (1,)))
+            and not any(effect.enabled for effect in clip.effects)
+            and not any(transition.record_start.seconds < clip.record_end.seconds
+                        and transition.record_end.seconds > clip.record_start.seconds
+                        for transition in track.transitions))
+
+
+def _extend_links(project, companions):
+    groups = []
+    pending = dict(companions)
+    for group in project.sync_groups:
+        pairs = [(member, peer) for member in group.member_ids for peer in pending.pop(member, ())]
+        offsets = dict(group.offsets)
+        additional = tuple(peer for member, peer in pairs)
+        groups.append(replace(group, member_ids=group.member_ids + additional,
+                              offsets=group.offsets + tuple((peer, offsets[member]) for member, peer in pairs
+                                                            if member in offsets)))
+    groups.extend(SyncGroup(_id(), (member, *peers)) for member, peers in pending.items())
+    return replace(project, sync_groups=tuple(groups))
+
+
+def _discrete_multicam_levels(project, report):
+    sources = {source.id: source.sequence_id for source in project.multicam_sources}
+    discrete, excluded = set(), set()
+    for sequence in project.sequences:
+        for track in sequence.tracks:
+            for clip in track.clips:
+                if clip.nested_sequence_id:
+                    excluded.add(clip.nested_sequence_id)
+                if track.kind == 'audio' and clip.multicam_source_id in sources:
+                    target = discrete if len(clip.sequence_output_channels) == 1 else excluded
+                    target.add(sources[clip.multicam_source_id])
+    links = {}
+    sequences = []
+    for sequence in project.sequences:
+        if not sequence.is_multicam or sequence.id not in discrete or sequence.id in excluded:
+            sequences.append(sequence)
+            continue
+        tracks = []
+        next_index = max((track.index for track in sequence.tracks), default=-1) + 1
+        for track in sequence.tracks:
+            if (track.kind != 'audio' or track.transitions or not _default_fader(track)
+                    or track.static_balance != .5 or tuple(side for side, _ in track.direct_audio_matrix) != (0, 1)
+                    or not all(clip.kind == ClipKind.MEDIA and len(clip.selected_audio_channels) == 2
+                               and not clip.audio_routing for clip in track.clips)
+                    or not any(independent_levels(clip) for clip in track.clips)):
+                tracks.append(track)
+                continue
+            right = []
+            for clip in track.clips:
+                peer = replace(isolate_channel(clip, 1), id=_id())
+                links[clip.id] = [peer.id]
+                right.append(peer)
+            tracks.append(replace(track, static_balance=0., clips=tuple(isolate_channel(clip, 0) for clip in track.clips)))
+            tracks.append(replace(track, id=_id(), index=next_index, static_balance=1., clips=tuple(right),
+                                  name=f'{track.name or "Audio"} · Right'))
+            next_index += 1
+            report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'discrete-levels',
+                'Independent left/right levels on linked multicam lanes. Verify audio follows video.', track.id))
+        sequences.append(replace(sequence, tracks=tuple(tracks)))
+    return _extend_links(replace(project, sequences=tuple(sequences)), links) if links else project
+
+
+def _prepare_sources(project, root_ids, report, *, review=False, mix_links=None):
     sources = {source.sequence_id: source.id for source in project.multicam_sources}
     if len(sources) != len(project.multicam_sources):
         raise ValueError('Multiple multicam masters share a sequence')
-    nests = {clip.nested_sequence_id for item in project.sequences for track in item.tracks for clip in track.clips}
+    nests = {clip.nested_sequence_id for item in project.sequences for track in item.tracks
+             for clip in track.clips if clip.nested_sequence_id}
     dependencies = [item for item in project.sequences if item.id not in root_ids or item.id in nests]
-    children = {sources.get(item.id, item.id): item for item in dependencies}
-    if len(children) != len(dependencies) or children.keys() & {asset.id for asset in project.assets}:
+    bindings = [(sources.get(item.id, item.id), item) for item in dependencies]
+    bindings.extend((item.id, item) for item in dependencies if item.id in nests and item.id in sources)
+    children = dict(bindings)
+    if len(children) != len(bindings) or children.keys() & {asset.id for asset in project.assets}:
         raise ValueError('Conflicting sequence and media identities')
     prepared = {}
+    silent_lanes = {}
+    surround = {bus.id for bus in project.audio_buses if speaker_layout(bus.channel_layout) or bus.layout_kind in ('5.1', '7.1')
+                or (bus.layout_kind or '').startswith('premiere:')}
     media = {**children, **{asset.id: asset for asset in project.assets}}
     errors = []
 
@@ -650,6 +874,30 @@ def _prepare_sources(project, root_ids, report, *, review=False):
 
     for sequence in project.sequences:
         tracks = []
+        mix_tracks = {}
+        next_audio = max((track.index for track in sequence.tracks if track.kind == 'audio'), default=-1) + 1
+        if sequence.is_multicam:
+            next_audio = max((track.index for track in sequence.tracks), default=-1) + 1
+        for lane in sequence.tracks:
+            if lane.kind == 'audio' and not sequence.is_multicam and (
+                    lane.balance_error or lane.static_balance not in (None, .5)):
+                errors.append(('Unmapped editorial track balance', lane.id))
+            if lane.output_bus_id in surround and lane.clips and not sequence.is_multicam:
+                errors.append(('Surround or unknown master requires verified speaker routing', lane.id))
+            for placement_clip in lane.clips:
+                if placement_clip.markers:
+                    report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'clip-markers',
+                        'Source clip markers retained in private inventory only.', placement_clip.id))
+            if lane.direct_audio_matrix and not sequence.is_multicam and lane.direct_audio_matrix != ((0, (0,)), (1, (1,))):
+                report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'custom-matrix',
+                    'Custom output matrix retained in inventory, not applied to the Fairlight mixer.', lane.id))
+        if sequence.video_display_format in (102, 106):
+            report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'drop-display',
+                'Timeline origin retained; set drop-frame display in Resolve.', sequence.id))
+        if any(track.locked is not None or track.sync_locked is not None or track.targeted is not None
+               for track in sequence.tracks):
+            report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'track-controls',
+                'Track lock, sync lock and targeting retained in inventory only.', sequence.id))
         origins = _recording_origins(sequence, media) if review else {}
         inserts(sequence.master_audio_effects, 'master', sequence.id)
         for track in sequence.tracks:
@@ -666,8 +914,42 @@ def _prepare_sources(project, root_ids, report, *, review=False):
                     f'{transition.name} → {spec.preset}, frames {spec.start}–{spec.start + spec.duration}, '
                     f'cut {spec.cut}. Verify preset, alignment, direction, color and curve in Resolve. '
                     'Custom controls are retained in the private inventory, not applied.', location))
+                if track.kind == 'audio' and any((name or '').strip().casefold() == 'custom fade'
+                                                 for name in (transition.name, transition.native_identifier)):
+                    shape = next((param.value for param in transition.parameters if param.name == 'FadeShapeValue'), None)
+                    report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'custom-fade-curve',
+                        f'FadeShapeValue={shape!r} is not encoded by {spec.preset}. Verify the gain curve.', location))
+                span = tuple(point.in_rate(sequence.frame_rate) for point in (transition.record_start, transition.record_end))
+                requested_cut = span[0] + transition.alignment.in_rate(sequence.frame_rate) if transition.alignment else spec.cut
+                if span != (spec.start, spec.start + spec.duration) or requested_cut != spec.cut:
+                    report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'transition-quantized',
+                        f'Source frames {span[0]}–{span[1]} rounded to {spec.start}–{spec.start + spec.duration}; '
+                        f'requested cut {requested_cut}, adjacent edit {spec.cut}.', location))
             for clip in track.clips:
+                if clip.angle_selection_error:
+                    errors.append(('Invalid explicit multicam selection', clip.id))
+                    continue
+                if clip.time_map_error:
+                    errors.append(('Unreadable Premiere time map', clip.id))
+                if clip.time_map:
+                    if clip.kind != ClipKind.MEDIA or any(param.keyframes for effect in clip.effects
+                                                         if effect.enabled for param in effect.parameters):
+                        errors.append(('Retimed sequence or animated processing requires composition', clip.id))
+                    report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'retime',
+                        'Native time map written. Check cadence, interpolation and audio pitch in Resolve.', clip.id))
                 if review:
+                    if track.kind == 'video' and clip.historical_media_id in media:
+                        original = media.get(clip.media_id)
+                        candidate = media[clip.historical_media_id]
+                        if (isinstance(original, MediaAsset) and isinstance(candidate, MediaAsset)
+                                and original.frame_count and original.video_frame_rate and clip.source_out
+                                and clip.source_out.in_rate(original.video_frame_rate) > original.frame_count
+                                and candidate.frame_count and candidate.video_frame_rate
+                                and clip.source_out.in_rate(candidate.video_frame_rate) <= candidate.frame_count):
+                            report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'historical-source',
+                                f'Overrun on {original.id}; using {candidate.id} from matching full path history '
+                                'and identical source trims in another sequence. Verify picture.', clip.id))
+                            clip = replace(clip, media_id=candidate.id)
                     clip = _review_timing(clip, media.get(clip.media_id), sequence, track.kind == 'audio', report,
                                           origins.get(clip.media_id))
                     if clip.kind == ClipKind.MEDIA and clip.media_id in media:
@@ -692,7 +974,17 @@ def _prepare_sources(project, root_ids, report, *, review=False):
                 try:
                     if track.kind == 'video':
                         active = [effect for effect in clip.effects if effect.enabled]
+                        for effect in active:
+                            if effect.native_identifier not in ('AE.ADBE Motion', 'AE.ADBE Geometry2', 'AE.ADBE Lumetri', 'AE.ADBE Text'):
+                                report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'unmapped-video-effect',
+                                    f'Video effect not applied: {effect.native_identifier or effect.name}', clip.id))
                         motion = [effect for effect in active if effect.native_identifier in ('AE.ADBE Motion', 'AE.ADBE Geometry2')]
+                        if len(motion) == 1:
+                            adjusted = compensate_anchor(clip, media.get(_reference(clip)), sequence)
+                            if adjusted is not clip:
+                                report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'mapped-anchor',
+                                    'Off-center pivot converted to position; check framing and animation.', clip.id))
+                                clip = adjusted
                         if len(motion) > 1:
                             source = sequence if clip.scale_to_frame_policy == 1 else media.get(_reference(clip))
                             clip = replace(clip, transform=compose_motion(motion, source, sequence, clip,
@@ -701,11 +993,11 @@ def _prepare_sources(project, root_ids, report, *, review=False):
                                 'Motion and Transform combined into one editable position/zoom track.', clip.id))
                         for effect in motion:
                             for param in effect.parameters:
-                                if effect.native_identifier == 'AE.ADBE Motion' and param.parameter_id == 5 and (param.value or param.keyframes):
-                                    angle = static_rotation(clip)
+                                if param.parameter_id == (5 if effect.native_identifier == 'AE.ADBE Motion' else 7) and (param.value or param.keyframes):
+                                    angle = resolve_rotation(clip)
                                     if angle is not None:
                                         report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'mapped-rotation',
-                                            f'Check centered rotation: {param.value}° in Premiere → {angle}° in Resolve.', clip.id))
+                                            f'Check rotation: {angle.value}° in Resolve, {len(angle.keyframes)} linear keys.', clip.id))
                                         continue
                                     report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'review-rotation',
                                         f'Rotation not applied: {param.value} degrees. Check source keys.', clip.id))
@@ -732,7 +1024,19 @@ def _prepare_sources(project, root_ids, report, *, review=False):
                     if clip.kind == ClipKind.MULTICAM:
                         child = children[clip.multicam_source_id]
                         if track.kind == 'audio':
-                            clip = replace(clip, selected_audio_lane=_audio_lane(child, clip, report if review else None))
+                            extra = [] if (mix_links is not None and (sequence.is_editorial or track.muted) and
+                                           _mix_eligible(track, clip)) else None
+                            clip = replace(clip, selected_audio_lane=_audio_lane(child, clip, report if review else None,
+                                silent_lanes=silent_lanes.setdefault(clip.multicam_source_id, {}), companions=extra,
+                                muted_parent=track.muted))
+                            if extra:
+                                for slot, selection in enumerate(extra):
+                                    peer = replace(clip, id=_id(), selected_audio_lane=selection)
+                                    mix_links.setdefault(clip.id, []).append(peer.id)
+                                    mix_tracks.setdefault((track.index, slot), []).append(peer)
+                                report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'linked-mix',
+                                    f'{len(extra)} additional contributors on linked mono tracks. '
+                                    'Check summing, pan law and linked enable state in Resolve.', clip.id))
                         elif clip.selected_video_angle is None:
                             lanes = [lane for lane in child.tracks if lane.kind == 'video' and lane.enabled
                                      and not lane.muted and any(item.enabled for item in lane.clips)]
@@ -741,9 +1045,12 @@ def _prepare_sources(project, root_ids, report, *, review=False):
                             clip = replace(clip, selected_video_angle=f'{clip.multicam_source_id}:angle:{lanes[0].index}')
                             report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'sole-angle',
                                 'No selected angle; used the only enabled, populated video lane.', clip.id))
-                        elif not any(lane.kind == 'video' and clip.selected_video_angle ==
-                                     f'{clip.multicam_source_id}:angle:{lane.index}' for lane in child.tracks):
-                            raise ValueError('Missing multicam video angle')
+                        if track.kind == 'video':
+                            angle = next((lane.index for lane in child.tracks if lane.kind == 'video' and
+                                          clip.selected_video_angle == f'{clip.multicam_source_id}:angle:{lane.index}'), None)
+                            if angle is None:
+                                raise ValueError('Missing multicam video angle')
+                            clip = replace(clip, selected_video_angle=f'Camera {angle + 1}')
                     elif clip.kind == ClipKind.NESTED_SEQUENCE:
                         if clip.nested_sequence_id not in children:
                             raise ValueError('Unresolved nested sequence output')
@@ -773,18 +1080,50 @@ def _prepare_sources(project, root_ids, report, *, review=False):
                     errors.append((str(exc), clip.id))
                 clips.append(clip)
             tracks.append(replace(track, clips=tuple(clips)))
+        for (parent, slot), peers in sorted(mix_tracks.items()):
+            lane = next(track for track in tracks if track.kind == 'audio' and track.index == parent)
+            if any(left.record_end.seconds > right.record_start.seconds for left, right in zip(peers, peers[1:])):
+                raise ValueError('Overlapping multicam companion placements')
+            tracks.append(replace(lane, id=_id(), index=next_audio, clips=tuple(peers), transitions=(),
+                                  name=f'{lane.name or "Audio"} · Mix {slot + 2}'))
+            next_audio += 1
         prepared[sequence.id] = replace(sequence, tracks=tuple(tracks), markers=_frame_markers(sequence, report))
     if errors:
         failure = ResolveBlockers(errors)
         locations = {clip.id: (sequence, track, clip) for sequence in project.sequences
                      for track in sequence.tracks for clip in track.clips}
+        lanes = {track.id: (sequence, track) for sequence in project.sequences for track in sequence.tracks}
         for detail in failure.details:
+            if detail['reason'] == 'Unmapped editorial track balance':
+                sequence, track = lanes[detail['clip_id']]
+                detail.update(sequence=sequence.name, track_number=track.index + 1, track_id=track.id,
+                              balance=track.static_balance, balance_error=track.balance_error,
+                              action='Check the balance control. No centered substitute was written.')
+                continue
             if detail['clip_id'] not in locations:
                 continue
             sequence, track, clip = locations[detail['clip_id']]
             detail.update(sequence=sequence.name, track_kind=track.kind, track_number=track.index + 1,
                           record_frame=str(clip.record_start.in_rate(sequence.frame_rate)),
-                          instance_name=clip.instance_name, source_id=_reference(clip))
+                          instance_name=clip.instance_name, source_id=_reference(clip),
+                          track_muted=track.muted, track_enabled=track.enabled, clip_enabled=clip.enabled,
+                          editorial=sequence.is_editorial)
+            if detail['reason'] in ('Missing multicam video angle', 'Invalid explicit multicam selection'):
+                detail.update(multicam_mode=clip.multicam_mode, source_angle_index=clip.source_angle_index,
+                              angle_selection_error=clip.angle_selection_error)
+            if detail['reason'] == 'Missing multicam video angle':
+                child = children[clip.multicam_source_id]
+                detail.update(selected_angle=clip.selected_video_angle,
+                              populated_video_lanes=[lane.index + 1 for lane in child.tracks if lane.kind == 'video'
+                                                     and lane.enabled and not lane.muted and any(cut.enabled for cut in lane.clips)],
+                              action='Confirm the selected camera on this placement in Premiere. Track mute does not identify the camera.')
+            if detail['reason'] == 'Unsupported generator clip':
+                detail.update(effects=[effect.native_identifier or effect.name for effect in clip.effects if effect.enabled],
+                              action='Check the original graphic. No replacement generator was substituted.')
+            if detail['reason'].endswith('not mapped (clip)'):
+                detail.update(inserts=[effect.native_identifier or effect.name for effect in clip.effects
+                                       if detail['reason'] in insert_blockers((effect,), 'clip')],
+                              action='Check the clip insert and controls in the private inventory. No dry replacement was written.')
             if clip.sequence_output_channels:
                 detail['outputs_zero_based'] = list(clip.sequence_output_channels)
             if detail['reason'] == 'trim exceeds the source duration':
@@ -796,10 +1135,142 @@ def _prepare_sources(project, root_ids, report, *, review=False):
                               available_end=asset.audio_frame_count if audio else asset.frame_count,
                               action='Check the original media link and source duration in Premiere before re-exporting.')
         raise failure
-    return [prepared[key] for key in root_ids], {key: prepared[item.id] for key, item in children.items()}
+    selected_lanes = {}
+    for parent in prepared.values():
+        for track in parent.tracks:
+            for clip in track.clips:
+                if clip.multicam_source_id and clip.selected_audio_lane:
+                    selected_lanes.setdefault(clip.multicam_source_id, set()).add(clip.selected_audio_lane[0])
+    outputs = {}
+    for key, item in children.items():
+        child = prepared[item.id]
+        if key == item.id and key in nests:
+            child = replace(child, is_multicam=False, is_compound=True)
+        elif child.is_multicam:
+            if silent_lanes.get(key):
+                reserved = tuple(silent_lanes[key].values())
+                first = reserved[0].index
+                tracks = tuple(replace(track, index=track.index + len(reserved)) if track.index >= first else track
+                               for track in child.tracks)
+                child = replace(child, tracks=tracks + reserved)
+            child = _pair_multicam_tracks(child, selected_lanes.get(key, ()), report)
+        outputs[key] = child
+    return [prepared[key] for key in root_ids], outputs
 
 
-def _documents(project, roots, assets, full, children):
+def _recording_bank(sequence, assets, links):
+    lanes = sorted((track for track in sequence.tracks if track.kind == 'audio'), key=lambda track: track.index)
+    if not lanes or not lanes[0].clips:
+        return None
+    first = assets.get(lanes[0].clips[0].media_id)
+    width = first.audio_channel_count if first else None
+    if not width or not 3 <= width <= min(64, len(lanes)):
+        return None
+    bank = lanes[:width]
+    for index, lane in enumerate(bank):
+        if (lane.index != index or lane.muted or not lane.enabled or lane.solo or lane.transitions
+                or lane.name not in (None, '', f'Audio {index + 1}') or not _default_fader(lane)
+                or lane.output_bus_id != bank[0].output_bus_id or len(lane.clips) != len(bank[0].clips)
+                or lane.static_balance != index % 2 or dict(lane.direct_audio_matrix).get(index % 2) != (index,)):
+            return None
+    for row in zip(*(lane.clips for lane in bank), strict=True):
+        first = row[0]
+        recording = assets.get(first.media_id)
+        if (not recording or not recording.path or recording.video_frame_rate or recording.audio_channel_count != width
+                or recording.recording_channel_index != 0 or first.selected_audio_channels != (0,)
+                or links.get(first.id) != frozenset(clip.id for clip in row)):
+            return None
+        for index, clip in enumerate(row):
+            if (clip != replace(first, id=clip.id, media_id=clip.media_id) or
+                    assets.get(clip.media_id) != replace(recording, id=clip.media_id, recording_channel_index=index)):
+                return None
+    return bank
+
+
+def _adaptive_recordings(project, roots, children, assets, report):
+    links = {}
+    for group in project.sync_groups:
+        members = frozenset(group.member_ids)
+        for member in members:
+            if member in links:
+                raise ValueError('Overlapping Premiere link groups')
+            links[member] = None if any(offset for _, offset in group.offsets) else members
+    remap = {}
+    consumed = set()
+    recordings = {}
+    for key, child in children.items():
+        bank = _recording_bank(child, assets, links) if child.is_multicam else None
+        if not bank:
+            continue
+        channels = tuple(range(len(bank)))
+        placements = []
+        for clip in bank[0].clips:
+            recording_id = recordings.setdefault(clip.media_id, _id())
+            assets[recording_id] = replace(assets[clip.media_id], id=recording_id, recording_channel_index=None)
+            placements.append(replace(clip, media_id=recording_id, selected_audio_channels=channels))
+            consumed.update(links[clip.id])
+            report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'adaptive-recording',
+                f'Grouped {len(bank)} linked mono channels into one adaptive recording. Check isolated microphones.', clip.id))
+        tracks = []
+        for track in child.tracks:
+            if track.kind == 'audio' and track.index in channels:
+                remap[key, (f'Camera {track.index + 1}', 0)] = ('Camera 1', track.index)
+                track = replace(track, clips=tuple(placements) if track.index == 0 else ())
+            tracks.append(track)
+        children[key] = replace(child, tracks=tuple(tracks))
+
+    def route_clip(clip):
+        lane = remap.get((clip.multicam_source_id, clip.selected_audio_lane))
+        if lane is None:
+            return clip
+        child = children[clip.multicam_source_id]
+        name = clip.instance_name
+        if not name or name == child.name:
+            track = next(track for track in child.tracks if track.kind == 'audio' and track.index == 0)
+            matches = [item for item in track.clips if item.record_start.seconds <= clip.source_in.seconds
+                       and item.record_end.seconds >= clip.source_out.seconds]
+            if len(matches) == 1:
+                labels = assets[matches[0].media_id].audio_channel_names
+                if lane[1] < len(labels) and labels[lane[1]]:
+                    name = labels[lane[1]]
+        return replace(clip, selected_audio_lane=lane, instance_name=name)
+
+    def route(sequence):
+        return replace(sequence, tracks=tuple(replace(track, clips=tuple(map(route_clip, track.clips)))
+                                              for track in sequence.tracks))
+
+    if remap:
+        project = replace(project, sync_groups=tuple(group for group in project.sync_groups
+                                                   if consumed.isdisjoint(group.member_ids)))
+        roots = [route(sequence) for sequence in roots]
+        children = {key: route(sequence) for key, sequence in children.items()}
+    return project, roots, children, recordings
+
+
+def _video_aliases(project, assets):
+    bins = {key: item.id for item in project.bins if item.search_rule_xml is None for key in item.asset_ids}
+    matches = {}
+    aliases = {}
+    for key, asset in assets.items():
+        if not asset.video_frame_rate or not asset.path or not (
+                Path(asset.path).is_absolute() or re.match(r'^(?:[A-Za-z]:[\\/]|\\\\)', asset.path)):
+            continue
+        candidates = matches.setdefault((bins.get(key), asset.path), [])
+        for prior in candidates:
+            if asset.proxies and prior.proxies and asset.proxies != prior.proxies:
+                continue
+            if replace(asset, id=prior.id, proxies=prior.proxies, previous_filenames=prior.previous_filenames,
+                       previous_paths=prior.previous_paths) == prior:
+                aliases[key] = prior.id
+                if asset.proxies and not prior.proxies:
+                    candidates[candidates.index(prior)] = replace(prior, proxies=asset.proxies)
+                break
+        else:
+            candidates.append(asset)
+    return aliases
+
+
+def _documents(project, roots, assets, full, children, recordings, aliases):
     pool, master = _id(), _id()
     gallery = _id() if full else None
     folders = {}
@@ -830,6 +1301,9 @@ def _documents(project, roots, assets, full, children):
             safe = re.sub(r'[/\\:\x00-\x1f]', '_', item.name)[:48]
             folder(identity, item.name, parent, f'{locations[parent][0]}/{sibling_counts[parent]:03}_{safe}')
             sibling_counts[parent] += 1
+            if item.search_rule_xml is not None:
+                pending.remove(item)
+                continue
             for asset_id in item.asset_ids:
                 if asset_id in destinations and destinations[asset_id] != identity:
                     raise ValueError('Multiple bin memberships require media aliases')
@@ -838,9 +1312,15 @@ def _documents(project, roots, assets, full, children):
                 timeline_folders[sequence_id] = identity
             pending.remove(item)
     ids = {key: _id() for key in assets}
+    for original, recording in recordings.items():
+        destinations[recording] = destinations.get(original, master)
     for key, asset in assets.items():
+        if key in aliases:
+            ids[key] = ids[aliases[key]]
+            continue
         destination = destinations.get(key, master)
-        _append(locations[destination][1], _media(asset, ids[key], destination, roots[0].frame_rate))
+        _append(locations[destination][1], _media(asset, ids[key], destination, roots[0].frame_rate,
+                                                 adaptive=key in recordings.values()))
     containers = {}
     references = dict(assets)
     for key, child in children.items():
@@ -869,7 +1349,8 @@ def _documents(project, roots, assets, full, children):
     originals = {nested_ids[key]: child for key, child in children.items()}
     for sequence in roots:
         destination = timeline_folders.get(sequence.id, master)
-        timeline, handle, container = _timeline(sequence, destination, references, ids, project.sync_groups)
+        timeline, handle, container = _timeline(sequence, destination, references, ids, project.sync_groups,
+                                                profile=None if full else sequence)
         _append(locations[destination][1], timeline, first=not full)
         handles.append(handle)
         containers[f'SeqContainer/{container.get("DbId")}.xml'] = container
@@ -887,21 +1368,31 @@ def _documents(project, roots, assets, full, children):
     return documents, ids, nested_ids, originals
 
 
-def _edits(sequence, ids, nested_ids):
+def _verified_lane(clip):
+    if clip.kind == ClipKind.MULTICAM and not clip.selected_audio_lane and clip.raw_native_data:
+        item = ET.fromstring(clip.raw_native_data)
+        if item.tag == 'Sm2TiAudioClip' and read_audio_selector_words(item.findtext('VirtualAudioTrackBA')) == (0x4001, 0x4002):
+            base = _field_bytes(_audio_payload(item.findtext('FieldsBlob')), 1)
+            return _field_bytes(base, 3).decode('utf-8'), 0
+    return clip.selected_audio_lane
+
+
+def _edits(sequence, ids, nested_ids, retimed):
     def time_key(value, kind):
         return round(value.seconds * TICKS_PER_SECOND) if kind == 'audio' else value.seconds
 
     return [(track.kind, track.index, track.enabled and not track.muted, clip.enabled, clip.kind,
              (nested_ids if clip.nested_sequence_id else ids)[_reference(clip)] if _reference(clip) else None,
              (clip.title_text or '').replace('\r\n', '\r').replace('\n', '\r'),
-             clip.selected_video_angle, clip.selected_audio_lane, time_key(clip.record_start, track.kind),
+             clip.selected_video_angle, _verified_lane(clip), time_key(clip.record_start, track.kind),
              time_key(clip.record_end, track.kind),
-             time_key(clip.source_in, track.kind) if _reference(clip) and clip.source_in else None,
-             time_key(clip.source_out, track.kind) if _reference(clip) and clip.source_out else None)
-            for track in sorted(sequence.tracks, key=lambda item: (item.kind, item.index)) for clip in track.clips]
+             time_key(clip.source_in, track.kind) if ordinary and _reference(clip) and clip.source_in else None,
+             time_key(clip.source_out, track.kind) if ordinary and _reference(clip) and clip.source_out else None)
+            for track in sorted(sequence.tracks, key=lambda item: (item.kind, item.index))
+            for slot, clip in enumerate(track.clips) for ordinary in ((track.kind, track.index, slot) not in retimed,)]
 
 
-def _verify_links(container):
+def _verify_links(container, original=None, groups=()):
     links = {}
     for item in container.findall('./*/Element/Sm2TiTrack/Items/Element/*'):
         if item.tag not in ('Sm2TiVideoClip', 'Sm2TiAudioClip', 'Sm2TiGenerator'):
@@ -909,16 +1400,82 @@ def _verify_links(container):
         payload = _field_bytes(_audio_payload(item.findtext('FieldsBlob')), 1)
         if item.tag != 'Sm2TiGenerator':
             payload = _field_bytes(payload, 1)
-        groups = [value for number, wire, value in _fields(payload) if number == 1 and wire == 2]
-        peers = read_keyed_dictionary(groups[0]) if groups else {}
+        records = [value for number, wire, value in _fields(payload) if number == 1 and wire == 2]
+        peers = read_keyed_dictionary(records[0]) if records else {}
         identity = item.get('DbId')
-        if (not identity or len(groups) > 1 or len(set(peers.values())) != len(peers)
+        if (not identity or identity in links or len(records) > 1 or len(set(peers.values())) != len(peers)
                 or identity in peers.values() or set(peers) != {str(index) for index in range(len(peers))}):
             raise ValueError('Invalid Resolve linked selection')
         links[identity] = frozenset(peers.values()) | {identity}
     for members in links.values():
         if any(links.get(peer) != members for peer in members):
             raise ValueError('Incomplete or nonreciprocal Resolve linked selection')
+    if original is None:
+        return
+    placements = {}
+    for kind in ('video', 'audio'):
+        tracks = sorted((lane for lane in original.tracks if lane.kind == kind), key=lambda lane: lane.index)
+        records = container.findall(f'{kind.title()}TrackVec/Element/Sm2TiTrack')
+        if len(records) != len(tracks):
+            raise ValueError('Resolve read-back changed track count')
+        for lane, record in zip(tracks, records, strict=True):
+            if (record.findtext('UserDefinedName', '') != (lane.name or '') or
+                    record.findtext('Flags') != ('2' if lane.muted or not lane.enabled else '0')):
+                raise ValueError('Resolve read-back changed track name or mute state')
+            items = record.findall('Items/Element/*')
+            clips = [item for item in items if item.tag != 'Sm2TiTransition']
+            if len(clips) != len(lane.clips):
+                raise ValueError('Resolve read-back changed track placement count')
+            for before, after in zip(lane.clips, clips, strict=True):
+                placements[before.id] = after.get('DbId')
+                if before.kind in (ClipKind.TITLE, ClipKind.GENERATOR):
+                    restored = _with_motion(replace(before, transform=None), after, original.frame_rate, [])
+                    if _axes(resolve_motion(before, 1)) != _axes(restored.transform):
+                        raise ValueError('Resolve read-back changed generated clip motion')
+            if lane.transitions:
+                _verify_transition_cuts(original, lane, items, clips)
+    expected = {identity: frozenset((identity,)) for identity in placements.values()}
+    for group in groups:
+        if placements.keys().isdisjoint(group.member_ids):
+            continue
+        if not set(group.member_ids) <= placements.keys():
+            raise ValueError('Incomplete source linked selection')
+        members = frozenset(placements[key] for key in group.member_ids)
+        for identity in members:
+            expected[identity] = members
+    if links != expected:
+        raise ValueError('Resolve read-back changed linked selection members')
+
+
+def _verify_transition_cuts(sequence, lane, items, clips):
+    rate = sequence.frame_rate
+    origin = _frames(sequence.zero_point, rate) if sequence.zero_point else 0
+    def ticks(frame):
+        return round(frame * TICKS_PER_SECOND / rate)
+
+    expected = Counter()
+    for transition in lane.transitions:
+        spec = placement(transition, lane, rate)
+        expected[spec.preset, origin + spec.start, spec.duration, ticks(origin + spec.cut)] += 1
+    slot = 0
+    for item in items:
+        if item.tag != 'Sm2TiTransition':
+            slot += 1
+            continue
+        boundaries = set()
+        if slot:
+            previous = clips[slot - 1]
+            boundaries.add(_parse_frame_position(previous.findtext('Start')) +
+                           _parse_frame_position(previous.findtext('Duration')))
+        if slot < len(clips):
+            boundaries.add(_parse_frame_position(clips[slot].findtext('Start')))
+        key = item.findtext('PrettyType'), int(item.findtext('Start')), int(item.findtext('Duration'))
+        matches = [cut for cut in set(map(ticks, boundaries)) if expected[(*key, cut)]]
+        if len(matches) != 1:
+            raise ValueError('Resolve read-back changed transition cut against adjacent edits')
+        expected[(*key, matches[0])] -= 1
+    if any(expected.values()):
+        raise ValueError('Resolve read-back lost a transition cut')
 
 
 def _verify_audio_groups(item):
@@ -930,45 +1487,137 @@ def _verify_audio_groups(item):
         if audio is None:
             if item.tag == 'Sm2MpAudioClip' or any(number == 5 for number, wire, value in _fields(base)):
                 raise ValueError('Missing Resolve embedded audio owner')
-            return
+            return ()
         owner = audio.get('DbId')
         tracks = read_keyed_dictionary(bytes.fromhex(audio.findtext('TracksBA', '')))
-        count = read_keyed_dictionary(tracks.get('0') or b'').get('NumChannels')
+        stream = read_keyed_dictionary(tracks.get('0') or b'')
+        count = stream.get('NumChannels')
     else:
         owner = item.get('DbId')
         count = int(item.findtext('.//NumOutputAudioChannels', '0'))
     groups = read_keyed_dictionary(_field_bytes(base, 5))
     if not owner or not isinstance(count, int) or count < 1 or not groups:
         raise ValueError('Invalid Resolve audio group owner or width')
-    for group in groups.values():
-        channels = read_keyed_dictionary(read_keyed_dictionary(group).get('ChannelVecBA') or b'')
+    widths = []
+    for index in range(len(groups)):
+        group = read_keyed_dictionary(groups.get(str(index)) or b'')
+        channels = read_keyed_dictionary(group.get('ChannelVecBA') or b'')
+        widths.append(len(channels))
+        if item.tag in ('Sm2MpAudioClip', 'Sm2MpVideoClip'):
+            if group.get('SampleRate', 48000) != stream.get('SampleRate'):
+                raise ValueError('Invalid Resolve audio group sample rate')
+            if group.get('Type') != (0 if len(channels) == 2 else None):
+                raise ValueError('Invalid Resolve audio group layout')
         if not channels or set(channels) != {str(index) for index in range(len(channels))}:
             raise ValueError('Invalid Resolve channel slots')
-        for entry in channels.values():
+        for slot, entry in channels.items():
             channel = read_keyed_dictionary(entry)
             index = channel.get('ChannelIdx', 0)
             if channel.get('MediaRef') != owner or not isinstance(index, int) or not 0 <= index < count:
                 raise ValueError('Invalid Resolve audio channel binding')
+            if len(groups) > 1 and (len(groups) != count or len(channels) != 1 or index != len(widths) - 1):
+                raise ValueError('Invalid Resolve discrete channel order')
+            if len(channels) > 1 and int(slot) != index:
+                raise ValueError('Invalid Resolve channel order')
+    if item.tag == 'Sm2MpMulticamClip':
+        virtual = read_keyed_dictionary(bytes.fromhex(item.findtext('VirtualAudioTracksBA', '')))
+        words = tuple(word for index in range(len(virtual))
+                      for word in read_audio_selector_words(virtual.get(str(index), b'').hex()))
+        if (widths != [count] or group.get('Type') != 256 + count or
+                words != tuple(range(0x4001, 0x4001 + count))):
+            raise ValueError('Invalid Resolve multicam virtual output layout')
+    return tuple(widths)
 
 
 def _verify_media_descriptors(item):
     video = item.find('Video/BtVideoInfo')
+    flags = 16384 if video is not None else 32768
     for descriptor in item.iter():
         if descriptor.tag not in ('BtVideoInfo', 'BtAudioInfo'):
             continue
         payload = _audio_payload(descriptor.findtext('Clip'))
         values = {number: value for number, wire, value in _fields(payload)}
-        if not values.get(1) or not values.get(2) or values.get(18) != (16384 if video is not None else 32768):
+        if descriptor is video and values.get(5) == b'xavc_intra':
+            flags = 16396
+        if not values.get(1) or not values.get(2) or values.get(18) != flags:
             raise ValueError('Invalid Resolve media locator')
         if descriptor is video:
+            proxy = read_keyed_dictionary(bytes.fromhex(video.findtext('Proxy', '')))
+            if proxy.get('DbType') != 'BtVideoProxy' or proxy.get('DataManagerID') != 50:
+                raise ValueError('Invalid Resolve video proxy descriptor')
             timing = read_keyed_dictionary(bytes.fromhex(video.findtext('Time', '')))
             if (values.get(6) != values[2] or not isinstance(values.get(7), bytes) or len(values[7]) != 36
                     or not timing.get('Timecode')):
                 raise ValueError('Incomplete Resolve video descriptor')
 
 
-def _verify_graph(documents, *, full=None):
+def _source_clock(item):
+    if item.tag == 'Sm2MpVideoClip':
+        timing = read_keyed_dictionary(bytes.fromhex(item.findtext('Video/BtVideoInfo/Time', '')))
+        rate, _ = struct.unpack('<dd', timing['FrameRate'])
+        return rate, timing['NumFrames'] / rate
+    if item.tag == 'Sm2MpAudioClip':
+        tracks = read_keyed_dictionary(bytes.fromhex(item.findtext('.//BtAudioInfo/TracksBA', '')))
+        track = read_keyed_dictionary(tracks['0'])
+        return None, track['Duration'] / track['SampleRate']
+    sequence = item.find('Sequence/Sm2Sequence')
+    rate, _ = struct.unpack('<dd', bytes.fromhex(sequence.findtext('FrameRate')))
+    _, duration = struct.unpack('<dd', bytes.fromhex(sequence.findtext('MediaExtents')))
+    return rate, duration
+
+
+def _verify_time_map(clip, clock, timeline_rate, multicam):
+    rate, duration = clock
+    rate = rate or timeline_rate
+    raw = bytes.fromhex(clip.findtext('MediaTimemapBA', ''))
+    if not multicam and raw.startswith(b'\x00\x00\x00\x01'):
+        if clip.findtext('MediaFrameRate') != _rate(rate).hex() or clip.findtext('In') not in ('', '0'):
+            raise ValueError('Invalid retime origin or clock')
+        return read_curve(raw, float(_parse_frame_position(clip.findtext('Duration'))) / timeline_rate,
+                          max(0, duration - 1 / rate), frame_period=1 / rate)
+    if (clip.findtext('MediaFrameRate') != _rate(rate).hex() or len(raw) != (41 if multicam else 9)
+            or raw[0] != 2):
+        raise ValueError('Invalid Resolve source clock or time map layout')
+    last = max(0, duration - 1 / rate)
+    expected = (last,)
+    if multicam:
+        delta = 1 / timeline_rate - 1 / rate
+        middle = duration - 1 / timeline_rate if 0 < delta < .5 / rate and duration > 1 / timeline_rate else last
+        expected = (last, 0, middle, 0, last)
+    actual = struct.unpack_from('>' + 'd' * len(expected), raw, 1)
+    if any(not math.isclose(value, target, rel_tol=0, abs_tol=1e-9)
+           for value, target in zip(actual, expected, strict=True)):
+        raise ValueError('Resolve time map does not match the last source frame')
+
+
+def _verify_sequence_profile(owner, sequence, metadata, project_profile, standalone):
+    role, bus = {'Sm2Timeline': (None, 2), 'Sm2MpCompoundClip': (1, 2),
+                 'Sm2MpMulticamClip': (2, None)}[owner.tag]
+    if (metadata.get('SequenceType'), metadata.get('FirstMainBusFormat')) != (role, bus):
+        raise ValueError('Invalid Resolve sequence role or main bus')
+    if not metadata.get('IsRenderCacheBAVersioned'):
+        raise ValueError('Missing Resolve sequence cache version flag')
+    width, height = struct.unpack('>QQ', bytes.fromhex(sequence.findtext('Resolution', '')))
+    clock = bytes.fromhex(sequence.findtext('FrameRate', ''))
+    rate = next((rate for rate in _RATE_LABELS
+                 if clock == _rate(rate)), None)
+    if not width or not height or not rate:
+        raise ValueError('Invalid Resolve sequence dimensions or clock')
+    profile = width, height, rate
+    if standalone and role is None and profile != project_profile:
+        raise ValueError('Inconsistent Resolve timeline output setup')
+    if standalone and role == 2:
+        profile = project_profile
+    expected = sequence_setup(*profile) if profile[2] in _PRESET_RATES else None
+    if metadata.get('SequenceSetup') != expected:
+        raise ValueError('Inconsistent Resolve timeline output setup')
+    return float(rate)
+
+
+def _verify_graph(documents, *, full=None, originals=None, groups=()):
     records = {}
+    sources = {}
+    clocks = {}
     for root in documents.values():
         for item in root.iter():
             if item.tag in ('ListMgt::LmVersionTable', 'ListMgt__LmVersionTable'):
@@ -980,6 +1629,8 @@ def _verify_graph(documents, *, full=None):
                 if not identity or identity in records:
                     raise ValueError('Duplicate or empty Resolve record identity')
                 records[identity] = item.tag
+                if item.tag in ('Sm2MpVideoClip', 'Sm2MpAudioClip', 'Sm2MpCompoundClip', 'Sm2MpMulticamClip'):
+                    sources[identity] = item
     project = documents['project.xml']
     systems = project.findall('CommonConfig/SM_Config/MultiSysData/Sm2MultiSysData')
     if len(systems) != 1 or not systems[0].get('DbId'):
@@ -1002,15 +1653,23 @@ def _verify_graph(documents, *, full=None):
     pool = project.find('MediaPool/Sm2MediaPool')
     config = read_keyed_dictionary(bytes.fromhex(project.findtext('CommonConfig/SM_Config/FieldsBlob', '')))
     setup = config.get('SetupBA') or b''
-    if len(setup) < 9 or setup[:9] != struct.pack('>IIB', 1, len(setup) - 8, 128):
+    if len(setup) < 9 or setup[:8] != struct.pack('>II', 1, len(setup) - 8) or setup[8] not in (128, 129):
         raise ValueError('Invalid Resolve project setup envelope')
-    settings = {number: value for number, wire, value in _fields(setup[9:])}
+    payload = _decompress(setup[9:]) if setup[8] == 129 else setup[9:]
+    settings = {number: value for number, wire, value in _fields(payload)}
+    if any(settings.get(key) != value for key, value in project_defaults().items()):
+        raise ValueError('Incomplete Resolve project defaults')
     presets = [read_keyed_dictionary(settings.get(key, b'')) for key in (43, 45)]
     if (any(preset.get('DbType') != 'SmPTZRPreset' or preset.get('ID') != 100 or not preset.get('UniqueId')
             for preset in presets) or presets[0]['UniqueId'] == presets[1]['UniqueId']):
         raise ValueError('Invalid Resolve sizing presets')
-    if settings.get(69) in (b'24', b'23.976') and len(settings.get(235, b'')) != 196:
-        raise ValueError('Missing Resolve project output setup')
+    project_rate = next((rate for rate, label in _RATE_LABELS.items() if label == settings.get(69)), None)
+    project_profile = settings.get(2), settings.get(3), project_rate
+    if not all(project_profile):
+        raise ValueError('Invalid Resolve project dimensions or clock')
+    expected_output = output_setup(*project_profile) if project_rate in _PRESET_RATES else None
+    if settings.get(235) != expected_output:
+        raise ValueError('Inconsistent Resolve project output setup')
     master = documents.get('MediaPool/Master/MpFolder.xml')
     if (pool is None or master is None or not pool.get('DbId') or not master.get('DbId') or
             read_keyed_dictionary(bytes.fromhex(pool.findtext('FieldsBlob', ''))).get('RootFolderRef') != master.get('DbId')):
@@ -1030,6 +1689,8 @@ def _verify_graph(documents, *, full=None):
     containers = set()
     angles = {}
     selections = []
+    audio_widths = {item.get('DbId'): _verify_audio_groups(item) for folder in documents.values()
+                    if folder.tag == 'Sm2MpFolder' for item in folder.findall('MediaVec/Element/*')}
     for root in documents.values():
         if root.tag != 'Sm2MpFolder':
             continue
@@ -1038,7 +1699,6 @@ def _verify_graph(documents, *, full=None):
                 raise ValueError('Invalid Resolve media folder owner')
             if item.tag in ('Sm2MpVideoClip', 'Sm2MpAudioClip'):
                 _verify_media_descriptors(item)
-            _verify_audio_groups(item)
         for item in root.iter('Sm2MpTimelineClip'):
             handle = item.find('TimelineSharedHandle/Sm2Timeline')
             if handle is None or handle.findtext('MpTimelineClip') != item.get('DbId'):
@@ -1052,38 +1712,86 @@ def _verify_graph(documents, *, full=None):
             if sequence is None or sequence.findtext('Parent') != owner.get('DbId'):
                 raise ValueError('Invalid Resolve sequence parent')
             metadata = read_keyed_dictionary(bytes.fromhex(sequence.findtext('FieldsBlob', '')))
-            if gallery is None and owner.tag != 'Sm2MpCompoundClip' and 235 in settings:
-                profile = metadata.get('SequenceSetup') or b''
-                if len(profile) != 359 or profile[140:336] != settings[235]:
-                    raise ValueError('Inconsistent Resolve timeline output setup')
+            timeline_rate = _verify_sequence_profile(owner, sequence, metadata, project_profile, gallery is None)
             reference = metadata.get('SeqRef')
             container = documents.get(f'SeqContainer/{reference}.xml')
             if not reference or reference in containers or container is None or container.get('DbId') != reference:
                 raise ValueError('Missing or shared Resolve sequence container')
             containers.add(reference)
-            _verify_links(container)
+            if 'FLStudioModelBA' in metadata:
+                if owner.tag != 'Sm2Timeline':
+                    raise ValueError('Unexpected Fairlight studio model on a source sequence')
+                layouts = [track.findtext('SubType') for track in container.findall('AudioTrackVec/Element/Sm2TiTrack')]
+                if not set(layouts) <= {'0', '1'}:
+                    raise ValueError('Unverified Fairlight mixer track layout')
+                verify_studio_model(metadata['FLStudioModelBA'], tuple(2 - int(layout) for layout in layouts),
+                                    neutral=originals is not None)
+            elif owner.tag == 'Sm2Timeline' and container.find('AudioTrackVec/Element/Sm2TiTrack') is not None:
+                raise ValueError('Missing editorial Fairlight studio model')
+            _verify_links(container, originals[sequence.get('DbId')] if originals is not None else None, groups)
+            for vector, kind in (('VideoTrackVec', '0'), ('AudioTrackVec', '1')):
+                if any(track.findtext('Type') != kind for track in container.findall(f'{vector}/Element/Sm2TiTrack')):
+                    raise ValueError('Invalid Resolve track vector type')
+            angle_order = {'0': [], '1': []}
             for track in container.iter('Sm2TiTrack'):
                 if track.findtext('Sequence') != sequence.get('DbId'):
                     raise ValueError('Invalid Resolve track owner')
+                track_data = read_keyed_dictionary(bytes.fromhex(track.findtext('FieldsBlob', '')))
+                exclude = gallery is None and track.findtext('Type') == '1'
+                if bool(track_data.get('ExcludeTrackFromSequenceCaching')) != exclude:
+                    raise ValueError('Invalid Resolve timeline audio cache setting')
                 if owner.tag == 'Sm2MpMulticamClip':
-                    angle = read_keyed_dictionary(bytes.fromhex(track.findtext('FieldsBlob', ''))).get('AngleId')
+                    angle = track_data.get('AngleId')
                     key = owner.get('DbId'), track.findtext('Type'), angle
                     if not angle or key in angles:
                         raise ValueError('Missing or duplicate Resolve multicam angle')
-                    angles[key] = 1 if track.findtext('SubType') == '1' else 2
+                    kind = track.findtext('Type')
+                    width = int(track.findtext('SubType', '0')) - 256 if kind == '1' else 1
+                    if (kind not in angle_order or (kind == '0' and track.findtext('SubType') != '0') or
+                            (kind == '1' and not 2 <= width <= 64)):
+                        raise ValueError('Invalid Resolve multicam track format')
+                    angle_order[kind].append(angle)
+                    angles[key] = width
                 for clip in track.findall('Items/Element/*'):
                     source = clip.findtext('MediaRef')
+                    if source in sources:
+                        if source not in clocks:
+                            clocks[source] = _source_clock(sources[source])
+                        _verify_time_map(clip, clocks[source], timeline_rate, records[source] == 'Sm2MpMulticamClip')
+                        if clip.tag == 'Sm2TiAudioClip' and records[source] != 'Sm2MpMulticamClip':
+                            widths = audio_widths[source]
+                            raw = clip.findtext('VirtualAudioTrackBA')
+                            words = read_audio_selector_words(raw)
+                            if len(words) > 2:
+                                if (owner.tag != 'Sm2MpMulticamClip' or kind != '1' or width != len(words)
+                                        or records[source] != 'Sm2MpAudioClip' or widths != (1,) * width
+                                        or clip.findtext('MediaTrackIdx') != '0'
+                                        or read_keyed_dictionary(bytes.fromhex(raw)).get('AudioType') != 256 + width
+                                        or words != tuple(range(0x4001, 0x4001 + width))):
+                                    raise ValueError('Invalid Resolve adaptive recording selection')
+                                continue
+                            for word in words:
+                                linked, group, channel = decode_selector_address(word)
+                                if (linked or str(group) != clip.findtext('MediaTrackIdx') or
+                                        group >= len(widths) or channel >= widths[group]):
+                                    raise ValueError('Invalid Resolve audio track selection')
                     if records.get(source) != 'Sm2MpMulticamClip':
                         continue
                     base = _field_bytes(_audio_payload(clip.findtext('FieldsBlob')), 1)
                     selected = _field_bytes(base, 3).decode('utf-8')
                     channel = 0
                     if clip.tag == 'Sm2TiAudioClip':
-                        word, = read_audio_selector_words(clip.findtext('VirtualAudioTrackBA'))
-                        linked, group, channel = decode_selector_address(word)
-                        if linked or group != 0:
+                        raw = clip.findtext('VirtualAudioTrackBA')
+                        words = read_audio_selector_words(raw)
+                        layout = read_keyed_dictionary(bytes.fromhex(raw)).get('AudioType')
+                        if (len(words) != 1 and words != (0x4001, 0x4002)) or layout != int(len(words) == 1):
+                            raise ValueError('Invalid Resolve multicam selector width')
+                        linked, group, channel = decode_selector_address(words[-1])
+                        if linked or group != 0 or clip.findtext('MediaTrackIdx') != '0':
                             raise ValueError('Invalid Resolve multicam selector group')
                     selections.append(((source, track.findtext('Type'), selected), channel))
+            if angle_order['0'] != angle_order['1']:
+                raise ValueError('Unpaired Resolve multicam angle or lane channel')
             if any(records.get(entry.text) not in ('Sm2MpVideoClip', 'Sm2MpAudioClip', 'Sm2MpCompoundClip',
                                                    'Sm2MpMulticamClip') for entry in container.iter('MediaRef')):
                 raise ValueError('Unresolved Resolve placement media reference')
@@ -1110,11 +1818,24 @@ def _read_rotation(text):
         identifier = {0: 42, 1: 43, 3: 40, 4: 41, 5: 47}.get(index)
         if len(parts) != 2 or parts[0] != (1, 0, identifier):
             raise ValueError('Resolve read-back changed motion slot order')
-        if identifier == 47:
-            value = parts[1][2]
-            if parts[1][:2] != (3, 2) or len(value) != 11 or value[:3] != b'\x0a\x09\x11':
-                raise ValueError('Resolve read-back changed rotation encoding')
-            angle = struct.unpack_from('<d', value, 3)[0]
+        value = parts[1][2]
+        if parts[1][:2] == (3, 2):
+            if len(value) != 11 or value[:3] != b'\x0a\x09\x11' or not math.isfinite(struct.unpack_from('<d', value, 3)[0]):
+                raise ValueError('Invalid Resolve motion constant')
+            if identifier == 47:
+                angle = struct.unpack_from('<d', value, 3)[0]
+        elif parts[1][:2] == (10, 2):
+            if len(value) < 20 or (len(value) - 4) % 16 or struct.unpack_from('>i', value)[0] != 4 - len(value):
+                raise ValueError('Invalid Resolve motion key length')
+            previous = None
+            for frame, flags, amount in struct.iter_unpack('<iId', value[4:]):
+                if flags != 0x000c0000 or not math.isfinite(amount) or (previous is not None and frame <= previous):
+                    raise ValueError('Invalid Resolve motion key data')
+                previous = frame
+            if identifier == 47:
+                angle = tuple((frame, amount) for frame, flags, amount in struct.iter_unpack('<iId', value[4:]))
+        else:
+            raise ValueError('Invalid Resolve motion parameter encoding')
     return angle
 
 
@@ -1149,18 +1870,39 @@ def _verify_track_records(path, originals, assets):
     actual_levels = {}
     expected_angles = {}
     actual_angles = {}
+    expected_curves = {}
+    actual_curves = {}
     for identity, sequence in originals.items():
         rate = sequence.frame_rate
         origin = _frames(sequence.zero_point, rate) if sequence.zero_point else 0
         for track in sequence.tracks:
+            for slot, clip in enumerate(track.clips):
+                if clip.time_map:
+                    asset = assets[clip.media_id]
+                    extent = (asset.frame_count / asset.video_frame_rate if asset.video_frame_rate and asset.frame_count
+                              else Fraction(asset.audio_frame_count, asset.audio_sample_rate))
+                    points = curve_points(clip, asset.video_frame_rate or rate, extent)
+                    if all(value == points[0][1] for _, value in points):
+                        points = (points[0], points[-1])
+                    expected_curves[identity, track.kind, track.index, slot] = tuple(
+                        (float(record), float(position)) for record, position in points)
             if track.kind == 'video':
                 for index, clip in enumerate(track.clips):
-                    expected_angles[identity, track.index, index] = static_rotation(clip)
+                    rotation = resolve_rotation(clip)
+                    expected_angle = rotation.value if rotation else None
+                    if rotation and rotation.keyframes:
+                        offset = clip.source_in.in_rate(rate) if clip.source_in else 0
+                        if clip.kind == ClipKind.TITLE:
+                            offset = (clip.record_start.seconds - clip.record_end.seconds) * rate
+                        elif clip.kind == ClipKind.GENERATOR:
+                            offset = 0
+                        expected_angle = tuple((key.time.in_rate(rate) + offset, key.value) for key in rotation.keyframes)
+                    expected_angles[identity, track.index, index] = expected_angle
             if track.kind == 'audio':
                 for index, clip in enumerate(track.clips):
                     asset = assets.get(clip.media_id)
-                    discrete = asset and (asset.audio_channel_count or 0) > 2
-                    channels = (clip.selected_audio_lane[1],) if clip.selected_audio_lane else clip.selected_audio_channels
+                    discrete = asset and (asset.audio_channel_count or 0) > 2 and len(clip.selected_audio_channels) == 1
+                    channels = _selector_channels(clip)
                     expected_channels[identity, track.index, index] = tuple(
                         (False, channel, 0) if discrete else (False, 0, channel) for channel in channels)
                     if clip.audio_level_keys:
@@ -1177,6 +1919,14 @@ def _verify_track_records(path, originals, assets):
             container = ET.fromstring(archive.read(member).replace(b'ListMgt::', b'ListMgt__'))
             for kind in ('video', 'audio'):
                 for index, track in enumerate(container.findall(f'{kind.title()}TrackVec/Element/Sm2TiTrack')):
+                    identity = track.findtext('Sequence')
+                    for slot, item in enumerate(entry for entry in track.findall('Items/Element/*')
+                                                if entry.tag != 'Sm2TiTransition'):
+                        raw = bytes.fromhex(item.findtext('MediaTimemapBA', ''))
+                        if raw.startswith(b'\x00\x00\x00\x01'):
+                            limit = read_keyed_dictionary(raw)['LastValidYOffset']
+                            duration = _parse_frame_position(item.findtext('Duration')) / originals[identity].frame_rate
+                            actual_curves[identity, kind, index, slot] = read_curve(raw, float(duration), limit)
                     if kind == 'video':
                         clips = (entry for entry in track.findall('Items/Element/*')
                                  if entry.tag in ('Sm2TiVideoClip', 'Sm2TiGenerator'))
@@ -1192,6 +1942,8 @@ def _verify_track_records(path, originals, assets):
                         actual[track.findtext('Sequence'), kind, index, item.findtext('PrettyType'),
                                int(item.findtext('Start')), int(item.findtext('Duration')),
                                int(item.findtext('AlignmentType')), int(item.findtext('Position'))] += 1
+    if actual_curves != expected_curves:
+        raise ValueError('Resolve read-back changed retime points')
     if actual != expected:
         raise ValueError('Resolve read-back changed transition placement or preset')
     if actual_channels != expected_channels:
@@ -1200,6 +1952,13 @@ def _verify_track_records(path, originals, assets):
         raise ValueError('Resolve read-back changed rotation or video placement order')
     if actual_levels != expected_levels:
         raise ValueError('Resolve read-back changed Fairlight volume automation')
+
+
+def _axes(transform):
+    if not transform:
+        return ()
+    return tuple((axis.value, tuple((key.time.seconds, key.value) for key in axis.keyframes)
+                  if len(axis.keyframes) > 1 else ()) for axis in (*transform.position, *transform.scale))
 
 
 def _verify(path, originals, assets, ids, nested_ids):
@@ -1216,28 +1975,29 @@ def _verify(path, originals, assets, ids, nested_ids):
     sources = {**assets, **{key: originals[identity] for key, identity in nested_ids.items()}}
     for identity, original in originals.items():
         result = recovered[identity]
+        retimed = {(track.kind, track.index, slot) for track in original.tracks
+                   for slot, clip in enumerate(track.clips) if clip.time_map}
         if result.is_editorial != (identity not in actual_nested):
             raise ValueError('Resolve read-back changed timeline role')
         if (not result or (result.name, result.frame_rate, result.width, result.height, result.is_multicam) !=
                 (original.name, original.frame_rate, original.width, original.height, original.is_multicam)
-                or _edits(result, actual_ids, actual_nested) != _edits(original, ids, nested_ids)):
+                or _edits(result, actual_ids, actual_nested, retimed) != _edits(original, ids, nested_ids, retimed)):
             raise ValueError('Resolve read-back changed timeline settings, placements, angles or source trims')
         def video(sequence):
             return [clip for track in sorted(sequence.tracks, key=lambda item: item.index)
                     if track.kind == 'video' for clip in track.clips]
 
-        def axes(transform):
-            if not transform:
-                return ()
-            return tuple((axis.value, tuple((key.time.seconds, key.value) for key in axis.keyframes)
-                          if len(axis.keyframes) > 1 else ()) for axis in (*transform.position, *transform.scale))
-
         for before, after in zip(video(original), video(result), strict=True):
             if before.lut_names != after.lut_names:
                 raise ValueError('Resolve read-back changed a local LUT node')
-            if before.kind not in (ClipKind.TITLE, ClipKind.GENERATOR):
+            if before.kind == ClipKind.TITLE:
+                size, = struct.unpack('<f', struct.pack('<f', before.title_size or 45))
+                if after.title_size != size or not all(math.isclose(left, right, abs_tol=1e-12)
+                        for left, right in zip(before.title_center, after.title_center, strict=True)):
+                    raise ValueError('Resolve read-back changed title size or center')
+            elif before.kind != ClipKind.GENERATOR:
                 expected_motion = resolve_motion(before, _fit(original, sources.get(_reference(before))))
-                if axes(expected_motion) != axes(after.transform):
+                if _axes(expected_motion) != _axes(after.transform):
                     raise ValueError('Resolve read-back changed position, scale or keyframe timing')
         def audio_levels(sequence):
             return [(clip.audio_gain_db, *(float(fade.in_rate(sequence.frame_rate)) if fade else 0
@@ -1248,7 +2008,7 @@ def _verify(path, originals, assets, ids, nested_ids):
         if audio_levels(original) != audio_levels(result):
             raise ValueError('Resolve read-back changed audio gain or fade timing')
         def markers(item):
-            return [(marker.time.seconds, marker.name, marker.comment or '', marker.custom_data,
+            return [(marker.time.seconds, marker.name, marker.comment or '', marker.custom_data, marker.color,
                      max(1, marker.duration.in_rate(item.frame_rate)) if marker.duration else 1)
                     for marker in sorted(item.markers, key=lambda entry: entry.time.seconds)]
         if markers(result) != markers(original):
@@ -1284,26 +2044,44 @@ def write_resolve_project(project: Project, output: str | Path, *, source_warnin
     if target == 'drt' and set(candidates[0].sequence_ids) != {item.id for item in project.sequences}:
         raise ValueError('Resolve archive contains unrelated sequences')
     report = ConversionReport('prproj', target, writer_profile='resolve20-sequence-graph')
-    roots, children = _prepare_sources(project, [item.editorial_id for item in candidates], report, review=review)
+    for folder in project.bins:
+        if folder.search_rule_xml is not None:
+            report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'search-bin',
+                'Search rule and results in private inventory only; ordinary bin ownership takes priority.', folder.id))
+    for master, members in project.multi_source_masters:
+        report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'multi-source-master',
+            f'{len(members)} source references. Check merged media sync; only explicit placement links are written.', master))
+    project = _discrete_multicam_levels(project, report)
+    mix_links = {}
+    roots, children = _prepare_sources(project, [item.editorial_id for item in candidates], report, review=review,
+                                       mix_links=mix_links if review else None)
+    if mix_links:
+        project = _extend_links(project, mix_links)
     for sequence in roots:
         if not any(track.clips for track in sequence.tracks):
             report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'empty-timeline',
                 'No placements were read. Verify the empty timeline against Premiere.', sequence.id))
-    if any(item.frame_rate == Fraction(30000, 1001) for item in project.sequences):
+    if any(item.frame_rate not in _PRESET_RATES for item in project.sequences):
         report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'resolve-frame-rate',
-            'Verify 29.97 playback, project settings and timecode display in Resolve.'))
+            'No matching output preset embedded. Verify playback rate and timecode display in Resolve.'))
     required = set(candidates[0].media_ids)
     assets = {asset.id: asset for asset in project.assets if target == 'drp' or asset.id in required}
     report.issues.extend(ConversionIssue(IssueSeverity.WARNING, 'reader', text) for text in source_warnings)
     report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'resolve-import',
         'Structural check only. Verify import, relinking, playback and editability in Resolve.'))
     report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'resolve-limitations',
-        'Motion maps position and scale with linear keys. Other effects, proxy attachments and mixing are not transferred. Unmapped marker colors use blue. '
+        'Motion maps position, scale and rotation with linear keys. Proxy attachments and full mixer processing are not transferred. Unmapped marker colors use blue. '
         'Check A/V linking and channel assignments.'))
     if report.blocked(allow_lossy):
         return report
     try:
-        documents, ids, nested_ids, originals = _documents(project, roots, assets, target == 'drp', children)
+        project, roots, children, recordings = _adaptive_recordings(project, roots, children, assets, report)
+        aliases = _video_aliases(project, assets)
+        for alias, original in aliases.items():
+            report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'video-alias',
+                f'Shared the matching video descriptor with {original} in the same bin.', alias))
+        documents, ids, nested_ids, originals = _documents(project, roots, assets, target == 'drp', children,
+                                                           recordings, aliases)
     except (struct.error, OverflowError) as exc:
         raise ValueError('Resolve metadata exceeds supported field sizes') from exc
     header = b'<?xml version="1.0" encoding="UTF-8"?>\n<!--DbAppVer="20.3.2.0009" DbPrjVer="15"-->\n'
@@ -1318,7 +2096,7 @@ def write_resolve_project(project: Project, output: str | Path, *, source_warnin
                     documents[member] = ET.fromstring(archive.read(member).replace(b'::', b'__'))
             except ET.ParseError as exc:
                 raise ValueError('Resolve read-back found invalid archive XML') from exc
-        _verify_graph(documents, full=target == 'drp')
+        _verify_graph(documents, full=target == 'drp', originals=originals, groups=project.sync_groups)
         _verify(staged, originals, assets, ids, nested_ids)
         _publish_archive(staged, path, documents)
     report.output_path = str(path)

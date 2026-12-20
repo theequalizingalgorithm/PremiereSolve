@@ -9,11 +9,32 @@ def _sized(data: bytes) -> bytes:
     return struct.pack('>I', len(data)) + data
 
 
+def _display_variant(value):
+    if isinstance(value, dict):
+        return struct.pack('>IB', 8, 0) + _map(value, display=True)
+    if isinstance(value, float):
+        rounded, = struct.unpack('>f', struct.pack('>f', value))
+        return struct.pack('>IBd', 135, 0, rounded)
+    raise ValueError('Invalid Resolve display value')
+
+
 def dictionary(**values) -> bytes:
-    result = bytearray(struct.pack('>II', 1, len(values)))
-    for key, value in sorted(values.items(), reverse=True):
+    return struct.pack('>I', 1) + _map(values)
+
+
+def _map(values, *, display=False):
+    result = bytearray(struct.pack('>I', len(values)))
+    order = int if all(key.isdecimal() for key in values) else str
+    for key in sorted(values, key=order, reverse=True):
+        value = values[key]
         result.extend(_sized(key.encode('utf-16-be')))
-        if value is None:
+        if isinstance(value, (list, tuple)):
+            kind = 9
+            payload = struct.pack('>I', len(value)) + b''.join(_display_variant(entry) for entry in value)
+        elif display and isinstance(value, float):
+            result.extend(_display_variant(value))
+            continue
+        elif value is None:
             kind, payload = 12, struct.pack('>I', 0xffffffff)
         elif isinstance(value, datetime):
             day = value.toordinal() + 1721425
@@ -31,7 +52,7 @@ def dictionary(**values) -> bytes:
             kind, payload = 5, struct.pack('>Q', value)
         elif key in ('Type', 'SampleRate'):
             kind, payload = 3, struct.pack('>I', value)
-        elif key in ('Duration', 'ProjectDbMigrationState') or not -(2**31) <= value < 2**31:
+        elif key in ('Duration', 'ProjectDbMigrationState', 'LastModTimeForCache') or not -(2**31) <= value < 2**31:
             kind, payload = 4, struct.pack('>q', value)
         else:
             kind, payload = 2, struct.pack('>i', value)
@@ -60,7 +81,21 @@ def fields(values: dict[int, int | bytes]) -> bytes:
     return bytes(result)
 
 
-def envelope(payload: bytes, version: int = 2) -> bytes:
+def _compress(payload):
+    try:
+        import zstandard
+    except ImportError:
+        try:
+            from compression import zstd
+        except ImportError:
+            return None
+        return zstd.compress(payload)
+    return zstandard.ZstdCompressor().compress(payload)
+
+
+def envelope(payload: bytes, version: int = 2, *, compress=False) -> bytes:
+    if compress and (compressed := _compress(payload)) is not None:
+        return struct.pack('>I', version) + _sized(b'\x81' + compressed)
     return struct.pack('>I', version) + _sized(b'\x80' + payload)
 
 
@@ -123,20 +158,13 @@ def marker_blob(markers, rate):
         wrapped = struct.pack('>I', 2) + _sized(fields({1: body}))
         entries.extend(fields({2: fields({1: fields({1: position}), 2: wrapped})}))
     payload = fields({2: bytes(entries)})
-    try:
-        import zstandard
-    except ImportError:
-        try:
-            from compression import zstd
-        except ImportError as exc:
-            raise ValueError('Timeline markers require zstandard') from exc
-        compressed = zstd.compress(payload)
-    else:
-        compressed = zstandard.ZstdCompressor().compress(payload)
+    compressed = _compress(payload)
+    if compressed is None:
+        raise ValueError('Timeline markers require zstandard')
     return dictionary(BlobData=struct.pack('>I', 10001) + _sized(b'\x81' + compressed))
 
 
-def locator(path: str, *, video_id=None, embedded=False) -> str:
+def locator(path: str, *, video_id=None, embedded=False, codec=None) -> str:
     source = PureWindowsPath(path) if PureWindowsPath(path).drive else PurePosixPath(path)
     if not source.is_absolute() or not source.name or '\0' in path:
         raise ValueError('Resolve requires an absolute media file path')
@@ -144,10 +172,88 @@ def locator(path: str, *, video_id=None, embedded=False) -> str:
               18: 16384 if video_id or embedded else 32768}
     if video_id:
         values.update({6: source.name.encode(), 7: video_id.encode()})
+        if codec:
+            values[5] = codec.encode('ascii')
+    if codec == 'xavc_intra' and (video_id or embedded):
+        values[18] = 16396
     return envelope(fields(values)).hex()
+
+
+def _verify_mixer_channels(data, offset, expected_channels):
+    if len(data) - offset < 56 or struct.unpack_from('<3I', data, offset) != (0, 1, 0x70000):
+        raise ValueError('Unsupported Fairlight channel model')
+    offset += 52
+    for table in ('processor', 'port'):
+        if offset + 4 > len(data):
+            raise ValueError('Truncated Fairlight name table')
+        count, = struct.unpack_from('<I', data, offset)
+        offset += 4
+        identities = set()
+        for _ in range(count):
+            if offset + 8 > len(data):
+                raise ValueError('Truncated Fairlight name record')
+            identity, length = struct.unpack_from('<II', data, offset)
+            offset += 8 + length
+            if identity in identities or offset > len(data):
+                raise ValueError(f'Invalid Fairlight {table} record')
+            identities.add(identity)
+    offset += 8
+    parameters = set()
+    while True:
+        if offset + 12 > len(data):
+            raise ValueError('Truncated Fairlight channel table')
+        version, index, width = struct.unpack_from('<3I', data, offset)
+        if (version, index) == (1, 24):
+            if not {1, 2, 3, 4, 18} <= parameters or offset + 12 + 4 * width > len(data):
+                raise ValueError('Incomplete Fairlight channel table')
+            return
+        offset += 12 + 4 * width
+        if version != 1 or not 0 < index < 24 or width != expected_channels or offset > len(data):
+            raise ValueError('Fairlight channel width does not match audio track layout')
+        parameters.add(index)
+
+
+def mixer_sections(raw: bytes, *, expected_channels=None) -> tuple[str, ...]:
+    """Validate the compressed Resolve studio model and its versioned client table."""
+    return decode_mixer(raw, expected_channels=expected_channels)[0]
+
+
+def decode_mixer(raw: bytes, *, expected_channels=None) -> tuple[tuple[str, ...], bytes]:
+    import zlib
+
+    size = int.from_bytes(raw[:4], 'big')
+    if not 68 <= size <= 16 * 1024 * 1024:
+        raise ValueError('Invalid Fairlight model length')
+    decoder = zlib.decompressobj()
+    try:
+        data = decoder.decompress(raw[4:], size + 1)
+    except zlib.error as exc:
+        raise ValueError('Invalid Fairlight model compression') from exc
+    if not decoder.eof or decoder.unused_data or len(data) != size:
+        raise ValueError('Truncated or trailing Fairlight model data')
+    header = struct.unpack_from('<5I', data)
+    if header != (0x77668866, 1, size - 12, 0x98745612, 1):
+        raise ValueError('Invalid Fairlight model header')
+    offset = 20
+    sections = []
+    while offset + 48 <= size:
+        label, version, magic, flag, length = struct.unpack_from('<32s4I', data, offset)
+        name = label.rstrip(b'\0').decode('ascii')
+        if name == 'LastClient':
+            if version or magic != 0x11223344 or not sections or offset + 48 >= size:
+                raise ValueError('Invalid Fairlight client boundary')
+            if expected_channels is not None:
+                _verify_mixer_channels(data, offset + 48, expected_channels)
+            return tuple(sections), data
+        if not name or name in sections or magic != 0x77668866 or flag != 1:
+            raise ValueError('Invalid Fairlight client record')
+        sections.append(name)
+        offset += 48 + length
+    raise ValueError('Missing Fairlight client boundary')
 
 
 def selector(channels: tuple[int, ...], *, discrete=False) -> bytes:
     words = [((channel + 1) << 14) | 1 if discrete else 0x4001 + channel for channel in channels]
     vector = struct.pack(f'>{2 + len(words)}I', 2, len(words), *words)
-    return dictionary(ChannelsBA=vector, AudioType=int(len(words) == 1))
+    layout = 256 + len(words) if len(words) > 2 else int(len(words) == 1)
+    return dictionary(ChannelsBA=vector, AudioType=layout)

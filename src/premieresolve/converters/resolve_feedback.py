@@ -8,17 +8,43 @@ from premieresolve.model import Project
 
 def review_summary(entry: dict) -> str:
     labels = {'review-master-limiter': 'Master limiter not applied',
+              'transition-preset': 'Transition presets to check',
+              'custom-fade-curve': 'Custom fade curves not reproduced',
+              'transition-quantized': 'Transition boundaries rounded',
+              'trimmed-motion': 'Motion keys outside visible edit',
+              'marker-time-quantized': 'Marker times rounded',
+              'marker-color-default': 'Unknown marker colors mapped to blue',
+              'local-lut': 'Local LUTs to verify',
               'review-clip-restoration': 'Clip restoration not applied',
               'review-white-balance': 'Lumetri white balance not applied',
               'review-rotation': 'Rotation not applied',
               'mapped-rotation': 'Check centered rotation',
+              'mapped-anchor': 'Check pivot converted to position',
+              'unmapped-video-effect': 'Video effects not applied',
+              'multi-source-master': 'Check multi-source master sync',
+              'custom-matrix': 'Custom mixer matrices in inventory only',
+              'clip-markers': 'Clip markers in inventory only (clips)',
+              'search-bin': 'Dynamic bin rules in inventory only',
+              'title-style': 'Check editable title styling',
+              'generator-color': 'Check generator color',
+              'retime': 'Check retime cadence and pitch',
+              'track-controls': 'Track controls in inventory only (sequences)',
+              'drop-display': 'Set timeline drop-frame display in Resolve',
+              'resolve-frame-rate': 'Check playback rate without output preset',
               'sampled-volume': 'Check frame-sampled clip volume',
               'disabled-mix': 'Disabled cuts missing mix on re-enable',
-              'silent-output': 'Silent multicam outputs',
+              'linked-mix': 'Cuts with additional linked mix tracks',
+              'muted-pan-law': 'Muted mixes: verify mono pan levels before unmuting',
+              'discrete-levels': 'Independent channel levels on linked multicam lanes',
+              'adaptive-recording': 'Linked WAV groups on adaptive tracks',
+              'video-alias': 'Same-bin video aliases sharing media',
               'sole-angle': 'Check inferred single active angles',
+              'paired-angles': 'Multicams with empty counterpart tracks; check audio follows video',
+              'unused-mixer-tail': 'Multicams with unused trailing mixer slots excluded',
               'compound-audio': 'Check compound audio outputs',
               'mixed-rate-end': 'Mixed-rate out points adjusted',
               'recording-origin': 'Full recording trims rebased',
+              'historical-source': 'Overruns matched to prior media paths; verify picture',
               'audio-tail': 'Audio ends trimmed to source',
               'composed-motion': 'Motion stacks combined'}
     counts = Counter(issue['code'] for issue in entry.get('issues', ()))
@@ -28,9 +54,15 @@ def review_summary(entry: dict) -> str:
 def _status(entry: dict) -> str:
     if entry.get('succeeded'):
         review = review_summary(entry)
-        return 'written, import not verified' + (f' | Review: {review}' if review else '')
+        silent = sum(issue['code'] == 'silent-output' for issue in entry.get('issues', ()))
+        preserved = f' | Silent multicam outputs: {silent} (routed to empty source tracks)' if silent else ''
+        unpatched = sum(issue['code'] == 'unpatched-output' for issue in entry.get('issues', ()))
+        if unpatched:
+            preserved += f' | Declared outputs with no source patch: {unpatched} (kept silent)'
+        return 'written, import not verified' + preserved + (f' | Review: {review}' if review else '')
     reason = entry.get('error', '')
     labels = ('Unsupported adjustment effects', 'Unsupported generator clip', 'Unsupported title clip',
+              'Invalid explicit multicam selection', 'Unmapped editorial track balance',
               'Animated Lumetri correction', 'Unmapped Lumetri controls', 'Unsupported Lumetri shader',
               'Conflicting or missing Lumetri shader', 'Unresolved Lumetri binary reference',
               'Multiple Lumetri nodes require serial routing', 'Stacked motion effects require composition',
@@ -39,13 +71,17 @@ def _status(entry: dict) -> str:
               'Conflicting Lumetri LUT references', 'Unsupported Lumetri LUT reference',
               'Unmapped audio automation', 'Invalid Premiere volume level', 'Unmapped mixer automation',
               'trim exceeds the source duration', 'unsupported retime or invalid duration',
+              'Unreadable Premiere time map', 'Retimed sequence or animated processing requires composition',
+              'invalid retime source or range', 'Missing anchor source dimensions',
               'missing source dimensions or duration',
               'Unmapped mixer fader', 'Unmapped master mute', 'Audio level outside supported range',
               'Independent stereo levels require channel processing', 'Missing Premiere volume level',
+              'Surround or unknown master requires verified speaker routing',
               'Unsupported transition preset', 'Invalid transition span', 'Ambiguous transition cut',
               'Transition does not match the edit',
               'Missing multicam video angle', 'Unresolved nested sequence output', 'Missing multicam audio matrix',
               'Expected one multicam audio output', 'Unresolved multicam audio balance or channel layout',
+              'Simultaneous mono contributors require a calibrated pan law',
               'Ambiguous or unassigned multicam audio output')
     labels += tuple(f'{name} not mapped ({scope})' for name in ('Limiter', 'Reverb', 'Audio restoration', 'Audio insert')
                     for scope in ('clip', 'track', 'master'))
@@ -85,10 +121,15 @@ def feedback_text(project: Project, summary: dict) -> str:
              'Title text and styling / transition presets and cut alignment:',
              'Editing, linked selection, save and reopen:', 'First difference (timeline number and timecode):',
              'Expected vs actual:', '', 'Automatic conversion results',
+             f"Source reader warnings: {len(summary.get('reader_warnings', ()))} (details in private report)",
+             f"Source omissions: {len(summary.get('reader_omissions', ()))} | Clip marker entries in inventory only: "
+             f"{sum(len(clip.markers) for sequence in project.sequences for track in sequence.tracks for clip in track.clips)}",
              f"Media found: {media['found']}/{media['total']} | Bins: {len(project.bins)} | "
              f'Multicams: {len(project.multicam_sources)} | Link groups: {len(project.sync_groups)}',
              'XML: ' + _status(summary['project']), 'DRP: ' + _status(summary['resolve_archives']['drp'])]
     edits = [sequence for sequence in project.sequences if sequence.is_editorial]
+    lines.append(f'Editorial timelines: {len(edits)} | Compound sources: '
+                 f'{sum(sequence.is_compound for sequence in project.sequences)}')
     channels = summary.get('recording_channels', [])
     if channels:
         named = sum(bool(entry['name']) for entry in channels)

@@ -83,6 +83,58 @@ def backdrop(width, height):
     return image
 
 
+class GlassCheck(ttk.Checkbutton):
+    """Keyboard-operable checkbox with a glass rim and animated selection."""
+
+    def __init__(self, parent, label, variable):
+        super().__init__(parent, text="      " + label, variable=variable, style="Option.TCheckbutton",
+                         compound="center", takefocus=True, cursor="hand2")
+        self.variable = variable
+        self.base = None
+        self.timer = None
+        self.level = float(variable.get())
+        self.trace = variable.trace_add("write", self._animate)
+        for event in ("<Enter>", "<Leave>", "<FocusIn>", "<FocusOut>"):
+            self.bind(event, self._animate, add=True)
+
+    def destroy(self):
+        self.variable.trace_remove("write", self.trace)
+        if self.timer is not None:
+            self.after_cancel(self.timer)
+        super().destroy()
+
+    def place_on(self, image, left, top, width, height):
+        self.base = image.crop((left, top, left + width, top + height))
+        self.place(x=left, y=top, width=width, height=height)
+        self._animate()
+
+    def _animate(self, *args):
+        if self.timer is None and self.base is not None:
+            self.timer = self.after_idle(self._paint)
+
+    def _paint(self):
+        self.timer = None
+        target = float(self.variable.get())
+        self.level += (target - self.level) * .32
+        if abs(target - self.level) > .015:
+            self.timer = self.after(16, self._paint)
+        else:
+            self.level = target
+        face = self.base.copy()
+        lit = self.instate(['active']) or self.instate(['focus'])
+        _surface(face, (0, 0, face.width, face.height), 12,
+                 (122, 205, 255, 55 if lit else 20), (82, 170, 255, 12),
+                 (140, 230, 255, 176 if lit else round(40 + 65 * self.level)))
+        pen = ImageDraw.Draw(face)
+        pen.rounded_rectangle((12, 9, 28, 25), 5, fill=_tint((17, 32, 60), (125, 235, 255), self.level),
+                              outline='#8eeaff' if lit or self.level else '#90a9c7')
+        if self.level:
+            pen.line((16, 17, 19, 20, 19 + round(6 * self.level), 20 - round(7 * self.level)),
+                     fill='#092441', width=2)
+        self.photo = ImageTk.PhotoImage(face, master=self)
+        self.configure(image=self.photo)
+
+
 class GlassButton(ttk.Button):
     """A native keyboard-operable button with an animated glass face."""
 
@@ -157,8 +209,17 @@ class GlassButton(ttk.Button):
             bottom = (54, 91, 241, 250 if active else 88)
         else:
             top, bottom = (197, 222, 255, 40), (154, 200, 255, 17)
-        edge = (194, 230, 255, 210 if self.instate(["focus"]) else 78)
+        edge = (194, 230, 255, 225 if self.instate(["focus"]) else round(78 + 120 * shine))
         _surface(face, (inset, inset, face.width - inset, face.height - inset), face.height // 2,
                  _tint(top, (167, 237, 255, 220), shine * 0.36), bottom, edge)
+        if 0 < self.level < 1 and active:
+            glow = Image.new("RGBA", face.size)
+            pen = ImageDraw.Draw(glow)
+            center = round((face.width + 48) * shine - 24)
+            for offset in range(-18, 19):
+                alpha = round(45 * (1 - abs(offset) / 18) * sin(pi * shine))
+                pen.line((center + offset + 8, 2, center + offset - 8, face.height - 3),
+                         fill=(218, 251, 255, alpha))
+            face.paste(glow, mask=glow)
         self.photo = ImageTk.PhotoImage(face, master=self)
         super().configure(image=(self.photo, "disabled", self.photo), cursor="hand2" if active else "arrow")

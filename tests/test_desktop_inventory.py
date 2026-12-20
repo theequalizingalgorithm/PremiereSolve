@@ -66,6 +66,7 @@ class DesktopExportTests(unittest.TestCase):
             self.assertTrue(Path(summary["report_path"]).is_file())
             written = json.loads(Path(summary["report_path"]).read_text(encoding="utf-8"))
             self.assertEqual(written["app_version"], __version__)
+            self.assertNotIn("media_inventory", written)
             self.assertEqual(len(written["timelines"]), 2)
             with gzip.open(package / "source.prproj", "rb") as stream:
                 root = ET.parse(stream).getroot()
@@ -266,7 +267,51 @@ class DesktopWindowTests(unittest.TestCase):
         finally:
             root.destroy()
 
-    def test_inventory_button_shows_private_source_paths(self) -> None:
+    def test_media_list_is_opt_in_and_saved_in_private_report(self):
+        window = _window_without_display()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("premieresolve.desktop._read_source_project", return_value=(_batch_project(), ("scan",))):
+            window._export_worker(Path("source.drp"), Path(directory), "", include_inventory=True)
+            kind, summary = window.result_queue.get_nowait()
+            self.assertEqual(kind, "export", summary)
+            written = json.loads(Path(summary["report_path"]).read_text())
+            self.assertEqual(written["media_inventory"]["reader_warnings"], ["scan"])
+
+    def test_review_options_and_banner_motion(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(root.destroy)
+        window = self._window(root)
+        root.update()
+        window._highlight_banner(True)
+        self.assertGreater(window._banner_level, 0)
+        self.assertFalse(window.lut_option.winfo_ismapped())
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'review.drp'
+            source.touch()
+            with patch('premieresolve.desktop.detect_format', return_value=ProjectFormat.RESOLVE_PROJECT):
+                window._set_input(source)
+            root.update()
+            self.assertTrue(window.lut_option.winfo_ismapped())
+            window.lut_option.invoke()
+            with patch.object(window, '_start_luts') as scan:
+                window._start_export()
+                scan.assert_called_once_with(before_export=True)
+            with patch.object(window, '_start_export') as export:
+                window._show_luts([('clip', 'shot')], [], True)
+                dialog = next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
+                dialog.tk.call(dialog.protocol('WM_DELETE_WINDOW'))
+                export.assert_not_called()
+                window._show_luts([], [], True)
+                export.assert_called_once_with(reviewed=True)
+            with patch('premieresolve.desktop.detect_format', return_value=ProjectFormat.PREMIERE):
+                window._set_input(Path('next.prproj'))
+            self.assertFalse(window.review_luts.get())
+            self.assertFalse(window.lut_option.winfo_ismapped())
+
+    def test_inventory_menu_shows_private_source_paths(self) -> None:
         try:
             root = tk.Tk()
         except tk.TclError as exc:
@@ -280,8 +325,9 @@ class DesktopWindowTests(unittest.TestCase):
                 source = Path(directory) / "project.drp"
                 source.touch()
                 window = self._window(root)
-                window.input_path.set(str(source))
-                window.inventory_button.invoke()
+                with patch('premieresolve.desktop.detect_format', return_value=ProjectFormat.RESOLVE_PROJECT):
+                    window._set_input(source)
+                window.tools.invoke(0)
                 deadline = time.monotonic() + 5
                 while window.busy and time.monotonic() < deadline:
                     root.update()

@@ -1,4 +1,5 @@
 import gzip
+import json
 from fractions import Fraction
 from pathlib import Path
 import tempfile
@@ -242,7 +243,8 @@ class PremiereReaderTests(unittest.TestCase):
         xml = _minimal_project_xml().replace(b"</PremiereData>", b"""
           <VideoMediaSource ObjectID="unused"><MediaSource><Content><ProxyMedia ObjectURef="proxy"/></Content>
           <Media ObjectURef="master"/></MediaSource></VideoMediaSource>
-          <Media ObjectUID="master"><FilePath>///camera/A+B.mov</FilePath></Media>
+          <Media ObjectUID="master"><FilePath>///camera/A+B.mov</FilePath>
+          <MediaFileHistory0>/old/Original+take.mov</MediaFileHistory0></Media>
           <Media ObjectUID="proxy"><FilePath>/proxy/A+B.mp4</FilePath><IsProxy>true</IsProxy></Media>
           <AudioMediaSource ObjectID="sound"><MediaSource><Content><AudioProxies>
           <AudioProxyItem ObjectRef="mapping"/></AudioProxies></Content>
@@ -259,6 +261,7 @@ class PremiereReaderTests(unittest.TestCase):
             assets = read_premiere_project(path).project.assets
         self.assertEqual([asset.id for asset in assets], ["media-uid", "master"])
         self.assertEqual(assets[1].path, "/camera/A+B.mov")
+        self.assertEqual(assets[1].previous_filenames, ('Original+take.mov',))
         proxy, audio = assets[1].proxies
         self.assertEqual((proxy.id, proxy.path), ("proxy", "/proxy/A+B.mp4"))
         self.assertEqual((audio.id, audio.original_secondary_index, audio.proxy_stream_index), ("sound-proxy", 1, 0))
@@ -365,6 +368,44 @@ class PremiereReaderTests(unittest.TestCase):
         assert zero_point is not None
         self.assertEqual(zero_point.seconds, Fraction(1001, 30_000))
 
+    def test_smart_bin_resolves_query_and_merged_sequence_is_not_editorial(self):
+        xml = _minimal_project_xml().replace(b'</Items>', b'<Item ObjectURef="smart"/></Items>')
+        xml = xml.replace(b'<Name>Interview</Name>', b'''<Node><Properties>
+            <BE.Sequence.IsMergedClip>true</BE.Sequence.IsMergedClip></Properties></Node>''')
+        xml = xml.replace(b'</PremiereData>', b'''<SmartBinProjectItem ObjectUID="smart"><BinProjectItem>
+            <ProjectItem><Name>Camera search</Name></ProjectItem></BinProjectItem><QueryDefinition ObjectRef="rule"/>
+            </SmartBinProjectItem><QueryDefinition ObjectID="rule"><Operator>0</Operator><Operand>Camera</Operand>
+            <IsEnabled>true</IsEnabled></QueryDefinition></PremiereData>''')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'search.prproj'
+            path.write_bytes(gzip.compress(xml))
+            project = read_premiere_project(path).project
+        self.assertFalse(project.sequences[0].is_editorial)
+        self.assertTrue(project.sequences[0].is_merged)
+        smart = next(item for item in project.bins if item.id == 'smart')
+        self.assertEqual(smart.name, 'Camera search')
+        self.assertIn('<Operand>Camera</Operand>', smart.search_rule_xml)
+
+    def test_source_and_sequence_display_flags_are_independent(self):
+        xml = _minimal_project_xml().replace(b'<Name>Interview</Name>', b'''<Node><Properties>
+            <MZ.Sequence.VideoTimeDisplayFormat>102</MZ.Sequence.VideoTimeDisplayFormat>
+            <MZ.ZeroPoint>15256200960000</MZ.ZeroPoint></Properties></Node>''')
+        xml = xml.replace(b'<ClipTrack>', b'''<ClipTrack><Track><IsLocked>true</IsLocked>
+            <IsSyncLocked>false</IsSyncLocked><Node><Properties><MZ.TrackTargeted>0</MZ.TrackTargeted>
+            </Properties></Node></Track>''')
+        xml = xml.replace(b'</MasterClip>', b'''<LoggingInfo ObjectRef="logging"/></MasterClip>
+            <ClipLoggingInfo ObjectID="logging"><TimecodeFormat>103</TimecodeFormat></ClipLoggingInfo>''')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'display.prproj'
+            path.write_bytes(gzip.compress(xml))
+            project = read_premiere_project(path).project
+        sequence, = project.sequences
+        track, = sequence.tracks
+        self.assertEqual((track.locked, track.sync_locked, track.targeted), (True, False, False))
+        self.assertEqual(sequence.start_timecode, '00:01:00;02')
+        self.assertEqual(project.assets[0].timecode_format, 103)
+        self.assertEqual(json.loads(sequence.markers[0].custom_data)['DVAMarker']['mTarget'], 'frame')
+
     def test_identifies_multicam_master_and_angle_sequence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "multicam.prproj"
@@ -384,7 +425,43 @@ class PremiereReaderTests(unittest.TestCase):
         self.assertEqual(len(source.angles), 1)
         self.assertEqual(source.angles[0].video_asset_id, "media-uid")
         self.assertTrue(validate_project(project).is_valid)
-        self.assertTrue(any("angle mapping is experimental" in warning for warning in result.warnings))
+        self.assertEqual(main_clip.multicam_mode, 'inherited')
+
+    def test_plain_sequence_placement_is_a_compound_regardless_of_name(self) -> None:
+        xml = _multicam_project_xml().decode().replace('Camera angles', 'Interview')
+        xml = xml.replace('<Source.Monitor.Multicam.Enabled>true', '<Source.Monitor.Multicam.Enabled>false')
+        xml = xml.replace('<Clip ObjectRef="source-clip"/>\n        <Name>Camera A.mov</Name>',
+                          '<Clip ObjectRef="multicam-master-video"/>\n        <Name>Camera A.mov</Name>')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'nest.prproj'
+            path.write_bytes(gzip.compress(xml.encode()))
+            project = read_premiere_project(path).project
+        parent, = [item for item in project.sequences if item.is_editorial]
+        child, = [item for item in project.sequences if item.is_compound]
+        self.assertEqual(parent.name, child.name)
+        self.assertEqual(parent.tracks[0].clips[0].nested_sequence_id, child.id)
+        self.assertFalse(project.multicam_sources)
+
+    def test_disabled_placement_overrides_multicam_master_and_stored_angle(self) -> None:
+        xml = _multicam_project_xml().decode().replace(
+            '<Clip ObjectRef="source-clip"/>\n        <Name>Camera A.mov</Name>',
+            '<Clip ObjectRef="disabled-video"/>\n        <Name>Camera A.mov</Name>',
+        ).replace('</PremiereData>',
+                  '<VideoClip ObjectID="disabled-video"><Clip>'
+                  '<Source ObjectRef="multicam-sequence-source"/>'
+                  '<IsMulticam>false</IsMulticam><SelectedTrackIndex>0</SelectedTrackIndex>'
+                  '</Clip></VideoClip></PremiereData>')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'disabled.prproj'
+            path.write_bytes(gzip.compress(xml.encode()))
+            project = read_premiere_project(path).project
+        source, = project.multicam_sources
+        parent, = [sequence for sequence in project.sequences if sequence.is_editorial]
+        placement = parent.tracks[0].clips[0]
+        self.assertEqual(placement.nested_sequence_id, source.sequence_id)
+        self.assertIsNone(placement.multicam_source_id)
+        self.assertIsNone(placement.selected_video_angle)
+        self.assertEqual((placement.multicam_mode, placement.source_angle_index), ('disabled', '0'))
 
     def test_reads_clip_flagged_multicam_and_selected_track(self) -> None:
         xml = _multicam_project_xml().decode()
@@ -413,7 +490,17 @@ class PremiereReaderTests(unittest.TestCase):
         clip = result.project.sequences[0].tracks[0].clips[0]
         self.assertEqual(clip.kind.value, "multicam")
         self.assertEqual(clip.selected_video_angle, "master-clip:angle:0")
+        self.assertEqual(clip.multicam_mode, 'explicit')
         self.assertEqual(result.project.multicam_sources[0].sequence_id, "angle-sequence")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'bad-index.prproj'
+            for value in ('17', '-1', 'invalid', ''):
+                changed = xml.replace('<SelectedTrackIndex>0', f'<SelectedTrackIndex>{value}')
+                path.write_bytes(gzip.compress(changed.encode()))
+                invalid = read_premiere_project(path).project.sequences[0].tracks[0].clips[0]
+                self.assertEqual(invalid.source_angle_index, value)
+                self.assertIsNone(invalid.selected_video_angle)
+                self.assertTrue(invalid.angle_selection_error)
         self.assertTrue(validate_project(result.project).is_valid)
 
     def test_reads_transform_keyframe_time_and_value_without_claiming_tangent_fidelity(self) -> None:

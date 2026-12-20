@@ -22,6 +22,42 @@ def _boxes(stream: BinaryIO, start: int, end: int):
         start += size
 
 
+def local_video_samples(path: Path) -> int | None:
+    """Count samples only for an unambiguous, non-fragmented video track."""
+    try:
+        with path.open('rb') as stream:
+            roots = list(_boxes(stream, 0, stream.seek(0, 2)))
+            if any(tag == b'moof' for tag, _, _ in roots):
+                return None
+            movie, = [(start, end) for tag, start, end in roots if tag == b'moov']
+            counts = []
+            for tag, start, end in _boxes(stream, *movie):
+                if tag != b'trak':
+                    continue
+                media = [(left, right) for kind, left, right in _boxes(stream, start, end) if kind == b'mdia']
+                if not media:
+                    continue
+                entries = list(_boxes(stream, *media[0]))
+                handler, = [left for kind, left, right in entries if kind == b'hdlr' and right - left >= 12]
+                stream.seek(handler + 8)
+                if stream.read(4) != b'vide':
+                    continue
+                for target in (b'minf', b'stbl'):
+                    bounds, = [(left, right) for kind, left, right in entries if kind == target]
+                    entries = list(_boxes(stream, *bounds))
+                offset, limit = next((left, right) for kind, left, right in entries if kind == b'stsz')
+                if limit - offset < 12:
+                    return None
+                stream.seek(offset)
+                flags, size, count = struct.unpack('>III', stream.read(12))
+                if flags or not count or limit - offset != 12 + (0 if size else 4 * count):
+                    return None
+                counts.append(count)
+            return counts[0] if len(counts) == 1 else None
+    except (OSError, ValueError, StopIteration, struct.error):
+        return None
+
+
 def local_video_size(path: Path) -> tuple[int, int] | None:
     if path.suffix.lower() not in {".mov", ".mp4", ".m4v"} or not path.is_absolute():
         return None

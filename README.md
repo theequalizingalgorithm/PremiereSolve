@@ -121,7 +121,9 @@ for omissions; track processing and arbitrary plug-ins are not translated.
 
 ## Link LUTs and finished grades
 
-Open a Resolve project and choose **Link LUTs**. The desktop app reads the active
+Open a Resolve project and check **Review LUTs first** to review assignments
+when you export, or use **Tools → Assign color LUTs** before exporting.
+Leave it unchecked for automatic matching. The desktop app reads the active
 local grade version of each supported video or adjustment clip. It searches for
 3D `.cube` files beside the project, in its `LUTs` subfolder, in folders added
 with **Add folder**, and in common Adobe and Resolve LUT locations. It does not
@@ -193,7 +195,10 @@ For Premiere → Resolve planning without exporting, run
 This reads the source without writing an interchange file. The desktop Premiere
 export also includes `resolve_plan` in its private report alongside the existing
 FCP7 XML export. The plan lists full-project sources separately from each
-editorial timeline's dependencies. Nested sequences appear before their consumers;
+editorial timeline's dependencies. Premiere sequence roles follow placement references,
+not sequence names or bin labels. An ordinary nested source becomes a compound
+clip, not an extra timeline export. Multicam placements retain camera selection;
+an independent edit receives its own timeline. Nested sequences appear before their consumers;
 unselected angles and associated recordings remain available. Frame and second
 values are exact rational strings, and channel indices are zero-based. An audio
 edit marked `needs_signal_trace` must not be assigned a microphone from its
@@ -233,8 +238,9 @@ clip diagnostics and tick rounding. For DRP input the desktop exports all readab
 also creates a separate project for each editorial timeline and reports
 each output separately. Existing files are never overwritten. Individual
 sequence selection is also available through the CLI. Conversion reports can be
-saved locally and may contain filenames and media paths. The Media inventory
-button lists source identities, paths, names and timeline usage for a handoff;
+saved locally and may contain filenames and media paths. **Include media list**
+adds source identities, paths, names and timeline usage to the private JSON
+report. **Tools → Inspect source media** displays the list without exporting;
 its report contains private project data. Install on a
 Python-enabled Mac from a source checkout with:
 

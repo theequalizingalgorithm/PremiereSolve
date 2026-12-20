@@ -7,6 +7,7 @@ class SourceOmission(str):
 
 
 class IssueSeverity(StrEnum):
+    INFO = "info"
     WARNING = "warning"
     LOSS = "loss"
     UNSUPPORTED = "unsupported"

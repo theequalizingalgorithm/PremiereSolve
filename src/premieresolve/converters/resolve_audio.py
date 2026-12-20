@@ -204,6 +204,31 @@ def insert_blockers(effects, scope):
         yield f'{_INSERTS.get(identifier, "Audio insert")} not mapped ({scope})'
 
 
+def independent_levels(clip):
+    for effect in clip.effects:
+        if effect.enabled and effect.native_identifier == 'Internal Channel Volume Stereo':
+            controls = {param.name: param for param in effect.parameters}
+            if {'Left', 'Right'} <= controls.keys() and _static(controls.get('Bypass')) not in ('true', 1):
+                left, right = controls['Left'], controls['Right']
+                if left.keyframes != right.keyframes or (not left.keyframes and _static(left) != _static(right)):
+                    return True
+    return False
+
+
+def isolate_channel(clip, side):
+    effects = []
+    for effect in clip.effects:
+        if effect.enabled and effect.native_identifier == 'Internal Channel Volume Stereo':
+            if not {'Left', 'Right'} <= {param.name for param in effect.parameters}:
+                raise ValueError('Missing Premiere volume level')
+            keep = ('Left', 'Right')[side]
+            controls = tuple(replace(param, name='Level') if param.name == keep else param
+                             for param in effect.parameters if param.name not in ('Left', 'Right') or param.name == keep)
+            effect = replace(effect, native_identifier='Internal Volume Mono', parameters=controls)
+        effects.append(effect)
+    return replace(clip, selected_audio_channels=(clip.selected_audio_channels[side],), effects=tuple(effects))
+
+
 def map_clip_levels(clip, *, automation_rate=None):
     gain = clip.audio_gain_db
     curve = ()
@@ -215,22 +240,27 @@ def map_clip_levels(clip, *, automation_rate=None):
         controls = {param.name: param for param in effect.parameters}
         if _static(controls.get('Bypass')) in ('true', 1):
             continue
-        if effect.native_identifier in _VOLUME:
+        if effect.native_identifier in _VOLUME or effect.native_identifier == 'Internal Channel Volume Stereo':
             if _static(controls.get('Mute')) in ('true', 1):
                 enabled = False
-            if 'Level' not in controls:
+            if effect.native_identifier == 'Internal Channel Volume Stereo':
+                if not {'Left', 'Right'} <= controls.keys():
+                    raise ValueError('Missing Premiere volume level')
+                left, right = controls['Left'], controls['Right']
+                if left.keyframes != right.keyframes or (not left.keyframes and _static(left) != _static(right)):
+                    raise ValueError('Independent stereo levels require channel processing')
+                control = left
+            elif 'Level' not in controls:
                 raise ValueError('Missing Premiere volume level')
-            level, attack, release, points = _envelope(controls['Level'], clip, automation_rate)
+            else:
+                control = controls['Level']
+            level, attack, release, points = _envelope(control, clip, automation_rate)
             if points and curve:
                 raise ValueError('Unmapped audio automation')
             curve = points or curve
             if (attack and incoming) or (release and outgoing):
                 raise ValueError('Overlapping volume envelopes')
             incoming, outgoing = attack or incoming, release or outgoing
-        elif effect.native_identifier == 'Internal Channel Volume Stereo':
-            level = _level(_static(controls.get('Left')))
-            if level != _level(_static(controls.get('Right'))):
-                raise ValueError('Independent stereo levels require channel processing')
         else:
             continue
         if level == 0:

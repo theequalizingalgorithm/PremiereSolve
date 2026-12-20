@@ -1,19 +1,28 @@
 from fractions import Fraction
 from pathlib import Path
 from queue import Queue
+import struct
 import tempfile
 import unittest
+import zlib
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 from premieresolve.converters.sequence_selection import select_editorial_sequence
+from premieresolve.audio_graph import trace_output
+from premieresolve.converters.resolve_audio import recording_labels
 from premieresolve.converters.resolve_plan import plan_resolve
 from premieresolve.desktop import PremiereSolveWindow
 from premieresolve.model import ClipKind
 from premieresolve.readers.premiere import TICKS_PER_SECOND, read_premiere_project
-from premieresolve.readers.resolve import read_resolve_project
-from premieresolve.readers.resolve_audio import read_keyed_dictionary
-from premieresolve.readers.resolve_markers import _fields
+from premieresolve.readers.resolve import _parse_frame_position, read_resolve_project
+from premieresolve.readers.resolve_audio import _audio_payload, _field_bytes, read_audio_selector_words, read_keyed_dictionary
+from premieresolve.readers.resolve_markers import _decompress, _fields
+from premieresolve.writers.resolve_codec import fields, mixer_sections
+from premieresolve.writers.resolve import ResolveBlockers, write_resolve_project
+from premieresolve.writers.resolve_mixer import studio_model, verify_studio_model
+from premieresolve.writers.resolve_mixer_defaults import STUDIO_CLIENTS, STEREO_BUS
+from premieresolve.writers.resolve_defaults import display_catalog
 from premieresolve.writers.premiere import write_premiere_project
 
 
@@ -33,6 +42,39 @@ def _timing(clip):
 
 
 class NativeReferenceTests(unittest.TestCase):
+    @unittest.skipUnless(BOOMERS.is_file() and MTG_WORKING.is_file(), 'Private native references unavailable')
+    def test_native_mixer_client_tables_and_mtg_without_studio_model(self):
+        for path in (BOOMERS, MTG_WORKING, REFERENCES / 'GEORGE.drp', EVAN / 'EVAN.drp',
+                     REFERENCES / 'evan multicam edit test .drt'):
+            if not path.is_file():
+                continue
+            models = []
+            with ZipFile(path) as archive:
+                for name in archive.namelist():
+                    if not name.endswith('MpFolder.xml'):
+                        continue
+                    root = ET.fromstring(archive.read(name).replace(b'::', b'__'))
+                    for sequence in root.iter('Sm2Sequence'):
+                        metadata = read_keyed_dictionary(bytes.fromhex(sequence.findtext('FieldsBlob')))
+                        if 'FLStudioModelBA' in metadata:
+                            container = ET.fromstring(archive.read(f"SeqContainer/{metadata['SeqRef']}.xml").replace(b'::', b'__'))
+                            layouts = [track.findtext('SubType') for track in container.findall('AudioTrackVec/Element/Sm2TiTrack')]
+                            models.append((metadata['FLStudioModelBA'], tuple({'0': 2, '1': 1}[kind] for kind in layouts)))
+            self.assertEqual(bool(models), path != MTG_WORKING)
+            for model, widths in models:
+                channels = sum(widths)
+                if path != BOOMERS:
+                    verify_studio_model(model, widths)
+                    if widths != (1, 1):
+                        strips = slice(len(STUDIO_CLIENTS), -len(STEREO_BUS))
+                        self.assertEqual(zlib.decompress(model[4:])[strips], zlib.decompress(studio_model(widths)[4:])[strips])
+                self.assertTrue({'EditProject', 'Mixes', 'EffectContext'} <= set(mixer_sections(model, expected_channels=channels)))
+                with self.assertRaisesRegex(ValueError, 'channel width'):
+                    mixer_sections(model, expected_channels=channels + 1)
+                for invalid in (model[:-1], model + b'junk', bytes(4) + model[4:]):
+                    with self.assertRaises(ValueError):
+                        mixer_sections(invalid)
+
     def _compare_mtg_profile(self, path):
         def folder(source):
             with ZipFile(source) as archive:
@@ -47,18 +89,150 @@ class NativeReferenceTests(unittest.TestCase):
                 sequence = item.find('.//Sm2Sequence')
                 self.assertEqual(read_keyed_dictionary(bytes.fromhex(sequence.findtext('FieldsBlob')))['SequenceSetup'],
                                  expected)
-        if len(list(generated.iter('BtVideoInfo'))) == 1:
-            for source in (reference, generated):
-                video = source.find('.//BtVideoInfo')
+        for source in (reference, generated):
+            self.assertEqual(len(list(source.iter('Sm2MpTimelineClip'))), 1)
+            self.assertEqual(len(list(source.iter('Sm2MpCompoundClip'))), 1)
+            self.assertEqual(source.findtext('.//Sm2MpCompoundClip/PTZRPreset/SmPTZRPreset/Presets'), '7b7d')
+            for video in source.iter('BtVideoInfo'):
+                self.assertEqual(read_keyed_dictionary(bytes.fromhex(video.findtext('Proxy')))['DataManagerID'], 50)
+        for pool, archive_path in ((reference, MTG_WORKING), (generated, path)):
+            with ZipFile(archive_path) as archive:
+                for multicam in pool.iter('Sm2MpMulticamClip'):
+                    blob = multicam.findtext('Sequence/Sm2Sequence/FieldsBlob')
+                    identity = read_keyed_dictionary(bytes.fromhex(blob))['SeqRef']
+                    container = ET.fromstring(archive.read(f'SeqContainer/{identity}.xml').replace(b'::', b'__'))
+                    angles = {'0': [], '1': []}
+                    for track in container.iter('Sm2TiTrack'):
+                        kind = track.findtext('Type')
+                        settings = read_keyed_dictionary(bytes.fromhex(track.findtext('FieldsBlob')))
+                        angles[kind].append(settings['AngleId'])
+                        if kind == '1':
+                            self.assertGreaterEqual(int(track.findtext('SubType')), 258)
+                    self.assertTrue(angles['0'])
+                    self.assertEqual(angles['0'], angles['1'])
+        self._compare_compound_media(reference, generated, path)
+        self._compare_mtg_routes(reference, generated, path)
+
+    def _compare_mtg_routes(self, reference, generated, path):
+        def container(archive, item):
+            blob = item.findtext('.//Sm2Sequence/FieldsBlob')
+            identity = read_keyed_dictionary(bytes.fromhex(blob))['SeqRef']
+            return ET.fromstring(archive.read(f'SeqContainer/{identity}.xml').replace(b'::', b'__'))
+
+        def cuts(archive, pool):
+            edit = container(archive, pool.find('.//Sm2MpTimelineClip'))
+            video = [(index, clip.findtext('Start'), clip.findtext('Duration'))
+                     for index, track in enumerate(edit.iter('Sm2TiTrack'))
+                     for clip in track.iter('Sm2TiVideoClip') if not clip.findtext('PrettyType')]
+            audio = {(index, clip.findtext('Start')): clip
+                    for index, track in enumerate(edit.iter('Sm2TiTrack'))
+                    for clip in track.iter('Sm2TiAudioClip')}
+            return video, audio
+
+        for pool in (reference, generated):
+            self.assertEqual(len(list(pool.iter('BtVideoInfo'))), 102)
+        with ZipFile(MTG_WORKING) as archive:
+            old_video, previous = cuts(archive, reference)
+        with ZipFile(path) as archive:
+            new_video, current = cuts(archive, generated)
+            edit = container(archive, generated.find('.//Sm2MpTimelineClip'))
+            companion_tracks = {index for index, track in enumerate(edit.iter('Sm2TiTrack'))
+                                if ' · Mix ' in (track.findtext('UserDefinedName') or '')}
+            self.assertEqual(len(companion_tracks), 6)
+            companions = [current.pop(key) for key in list(current) if key[0] in companion_tracks]
+            self.assertEqual(len(companions), 204)
+            originals = {item.get('DbId'): item for item in current.values()}
+            for peer in companions:
+                self.assertEqual(peer.findtext('Flags'), '2')
+                base = _field_bytes(_audio_payload(peer.findtext('FieldsBlob')), 1)
+                self.assertIn(_field_bytes(base, 3), (b'Camera 12', b'Camera 13', b'Camera 14'))
+                links = read_keyed_dictionary(_field_bytes(_field_bytes(base, 1), 1))
+                self.assertTrue(any(key in originals and all(peer.findtext(field) == originals[key].findtext(field)
+                    for field in ('MediaRef', 'In', 'Start', 'Duration', 'Flags')) for key in links.values()))
+            sources = {item.get('DbId'): container(archive, item) for item in generated.iter('Sm2MpMulticamClip')}
+        self.assertEqual(len(old_video), 447)
+        self.assertCountEqual(old_video, new_video)
+        self.assertEqual((len(previous), len(current)), (2194, 2219))
+        self.assertLessEqual(previous.keys(), current.keys())
+        self.assertEqual(sum(previous[key].findtext('Duration') != current[key].findtext('Duration')
+                             for key in previous), 3)
+        recordings = {item.get('DbId'): item for item in reference.iter('Sm2MpAudioClip')}
+        verified = 0
+        for key, clip in current.items():
+            source = sources.get(clip.findtext('MediaRef'))
+            if source is None:
+                self.assertIn(key, previous)
+                continue
+            angle = _field_bytes(_field_bytes(_audio_payload(clip.findtext('FieldsBlob')), 1), 3).decode()
+            lane, = [track for track in source.findall('AudioTrackVec/Element/Sm2TiTrack')
+                     if read_keyed_dictionary(bytes.fromhex(track.findtext('FieldsBlob')))['AngleId'] == angle]
+            if key not in previous:
+                self.assertEqual(list(lane.iter('Sm2TiAudioClip')), [])
+                continue
+            trim = _parse_frame_position(clip.findtext('In'))
+            placement, = [item for item in lane.iter('Sm2TiAudioClip')
+                          if 0 <= trim - _parse_frame_position(item.findtext('Start')) <
+                          _parse_frame_position(item.findtext('Duration'))]
+            prior = previous[key]
+            self.assertEqual(placement.findtext('MediaFilePath').casefold(), prior.findtext('MediaFilePath').casefold())
+            offset = trim - _parse_frame_position(placement.findtext('Start')) + _parse_frame_position(placement.findtext('In'))
+            self.assertAlmostEqual(float(offset), float(_parse_frame_position(prior.findtext('In'))), places=6)
+            audio = recordings[prior.findtext('MediaRef')]
+            base = _field_bytes(_audio_payload(audio.findtext('FieldsBlob')), 1)
+            group = read_keyed_dictionary(read_keyed_dictionary(_field_bytes(base, 5))['0'])
+            channel = read_keyed_dictionary(read_keyed_dictionary(group['ChannelVecBA'])['0']).get('ChannelIdx', 0)
+            local, = read_audio_selector_words(clip.findtext('VirtualAudioTrackBA'))
+            words = read_audio_selector_words(placement.findtext('VirtualAudioTrackBA'))
+            self.assertEqual(int(lane.findtext('SubType')), 256 + len(words))
+            self.assertEqual(words[local - 0x4001], 0x4001 + channel)
+            verified += 1
+        self.assertEqual(verified, 998)
+
+    def _compare_compound_media(self, reference, generated, path):
+        with self.subTest(source='compound'):
+            descriptions = []
+            for source, archive_path in ((reference, MTG_WORKING), (generated, path)):
+                sequence = source.find('.//Sm2MpCompoundClip/Sequence/Sm2Sequence')
+                reference_id = read_keyed_dictionary(bytes.fromhex(sequence.findtext('FieldsBlob')))['SeqRef']
+                with ZipFile(archive_path) as archive:
+                    container = ET.fromstring(archive.read(f'SeqContainer/{reference_id}.xml').replace(b'::', b'__'))
+                    project = ET.fromstring(archive.read('project.xml').replace(b'::', b'__'))
+                cuts = list(container.iter('Sm2TiVideoClip'))
+                self.assertEqual(len(cuts), 2)
+                media_id, = {clip.findtext('MediaRef') for clip in cuts}
+                video = source.find(f'.//Sm2MpVideoClip[@DbId="{media_id}"]/Video/BtVideoInfo')
                 locator = {key: value for key, wire, value in _fields(bytes.fromhex(video.findtext('Clip'))[9:])}
                 self.assertEqual(locator[2], locator[6])
                 self.assertEqual(len(locator[7]), 36)
                 self.assertEqual((locator[15], locator[16], locator[18]), (12, 100, 16384))
                 timing = read_keyed_dictionary(bytes.fromhex(video.findtext('Time')))
                 self.assertEqual((timing['NumFrames'], timing['Timecode']), (14460, '00:00:00:00'))
+                geometry = read_keyed_dictionary(bytes.fromhex(video.findtext('Geometry')))
+                descriptions.append((locator[2], locator[5], geometry['FrameSize'], video.findtext('Radiometry')))
+                setup = read_keyed_dictionary(bytes.fromhex(project.findtext('.//SM_Config/FieldsBlob')))['SetupBA']
+                self.assertEqual(setup[8], 129)
+                self.assertIn(fields({226: display_catalog()}), _decompress(setup[9:]))
+                for clip in cuts:
+                    self.assertEqual(clip.findtext('Duration'), '47')
+                    self.assertTrue(clip.findtext('MediaFilePath').endswith('/' + locator[2].decode()))
+                    self.assertAlmostEqual(struct.unpack('>Bd', bytes.fromhex(clip.findtext('MediaTimemapBA')))[1],
+                                           14459 * 1001 / 30000, places=10)
+            self.assertEqual(descriptions[0], descriptions[1])
 
-    @unittest.skipUnless(MTG_EDIT.is_file(), 'Private two-edit MTG project unavailable')
-    def test_desktop_exports_complete_mtg_project_and_both_timelines(self):
+    @unittest.skipUnless(MTG_EDIT.is_file(), 'Private MTG project unavailable')
+    def test_mtg_multicam_source_and_placement_flags_are_distinct(self):
+        project = read_premiere_project(MTG_EDIT).project
+        sources = {source.id: source.name for source in project.multicam_sources}
+        cuts = [clip for sequence in project.sequences for track in sequence.tracks
+                if track.kind == 'video' for clip in track.clips if clip.multicam_source_id]
+        self.assertEqual(len(cuts), 395)
+        self.assertCountEqual([sources[clip.multicam_source_id] for clip in cuts if not clip.selected_video_angle],
+                              ['Scene 3_Nigel GoPro', 'Scene 3_Evan Gopro', 'Scene 3_George GoPro'])
+        enabled, = [clip for clip in cuts if sources[clip.multicam_source_id] == 'Multicam']
+        self.assertEqual(enabled.selected_video_angle, f'{enabled.multicam_source_id}:angle:9')
+
+    @unittest.skipUnless(MTG_EDIT.is_file(), 'Private MTG project unavailable')
+    def test_desktop_exports_mtg_with_one_timeline_and_one_compound(self):
         window = PremiereSolveWindow.__new__(PremiereSolveWindow)
         window.result_queue = Queue()
         with tempfile.TemporaryDirectory() as directory:
@@ -66,26 +240,56 @@ class NativeReferenceTests(unittest.TestCase):
             kind, summary = window.result_queue.get_nowait()
             self.assertEqual(kind, 'export', summary if kind == 'error' else '')
             self.assertTrue(summary['project']['succeeded'])
+            graph = summary['resolve_plan']['audio_graph']
+            nodes = {tuple(node['id']) for node in graph['nodes']}
+            self.assertEqual(len(nodes), len(graph['nodes']))
+            self.assertTrue(all(tuple(edge[key]) in nodes for edge in graph['edges'] for key in ('source', 'target')))
+            routes = [route for edge in graph['edges'] for route in edge.get('routes', ())]
+            self.assertEqual(len(routes), 1023)
+            self.assertFalse(any(route['unresolved'] for route in routes))
+            modes = [{item['mode'] for item in route['contributors'] if not item['inactive']} for route in routes]
+            self.assertEqual(modes.count({'empty'}), 25)
+            self.assertEqual(modes.count({'hard-pan', 'stereo'}), 92)
+            self.assertEqual(modes.count({'hard-pan'}), 906)
             archive = summary['resolve_archives']['drp']
             self.assertTrue(archive['succeeded'], archive.get('error'))
             project = read_resolve_project(archive['output_path']).project
             self.assertEqual(len(project.multicam_sources), 15)
-            self.assertEqual(len(project.assets), 262)
-            self.assertEqual(sum(item.is_editorial for item in project.sequences), 2)
-            self.assertEqual(len(summary['timelines']), 2)
-            for entry, counts in zip(summary['timelines'], [(492, 2219, 10), (2, 0, 0)], strict=True):
-                self.assertTrue(entry['report']['succeeded'], entry['report'].get('error'))
-                if MTG_WORKING.is_file():
-                    self._compare_mtg_profile(entry['path'])
-                restored = read_resolve_project(entry['path']).project
+            self.assertEqual(len(project.assets), 251)
+            self.assertEqual(len(project.sequences), 17)
+            entry, = summary['timelines']
+            self.assertEqual(entry['sequence_name'], 'MTG_V1')
+            self.assertTrue(entry['report']['succeeded'], entry['report'].get('error'))
+            if MTG_WORKING.is_file():
+                self._compare_mtg_profile(entry['path'])
+            for restored in (project, read_resolve_project(entry['path']).project):
+                multicams = [item for item in restored.sequences if item.is_multicam]
+                lanes = [track for item in multicams for track in item.tracks]
+                for kind, occupied in (('video', 73), ('audio', 9)):
+                    tracks = [track for track in lanes if track.kind == kind]
+                    self.assertEqual((len(tracks), sum(bool(track.clips) for track in tracks)), (109, occupied))
+                cuts = [clip for item in restored.sequences for track in item.tracks for clip in track.clips]
+                self.assertEqual(sum(bool(clip.selected_audio_lane) for clip in cuts), 1023 + 204)
+                self.assertEqual(sum(bool(clip.selected_video_angle) for clip in cuts), 395)
                 edit, = [item for item in restored.sequences if item.is_editorial]
+                compound, = [item for item in restored.sequences if item.is_compound]
+                self.assertEqual(compound.name, 'Nested Sequence 01')
+                self.assertEqual([len(track.clips) for track in compound.tracks if track.kind == 'video'], [0, 1, 1])
+                placements = [(track.index, clip.record_start.in_rate(edit.frame_rate), clip.nested_sequence_id)
+                              for track in edit.tracks for clip in track.clips if clip.kind == ClipKind.NESTED_SEQUENCE]
+                self.assertEqual(placements, [(1, 19607, compound.id)])
                 self.assertEqual(edit.name, entry['sequence_name'])
                 self.assertEqual((*[sum(len(track.clips) for track in edit.tracks if track.kind == kind)
-                                    for kind in ('video', 'audio')], len(edit.markers)), counts)
+                                    for kind in ('video', 'audio')], len(edit.markers)), (492, 2219 + 204, 10))
             feedback = Path(summary['feedback_path']).read_text()
+            self.assertIn('Linked WAV groups on adaptive tracks: 4', feedback)
+            self.assertIn('Same-bin video aliases sharing media: 15', feedback)
+            self.assertIn('Editorial timelines: 1 | Compound sources: 1', feedback)
             self.assertIn('Check centered rotation: 3', feedback)
             self.assertNotIn('Rotation not applied', feedback)
-            for text in ('Clip restoration not applied: 333', 'Disabled cuts missing mix on re-enable: 92',
+            self.assertNotIn('Disabled cuts missing mix', feedback)
+            for text in ('Clip restoration not applied: 333', 'Cuts with additional linked mix tracks: 92',
+                         'Custom fade curves not reproduced: 22', 'Clip marker entries in inventory only: 615',
                          'Silent multicam outputs: 25', 'Lumetri white balance not applied: 2',
                          'Audio ends trimmed to source: 4', 'Mixed-rate out points adjusted: 2'):
                 self.assertIn(text, feedback)
@@ -97,15 +301,52 @@ class NativeReferenceTests(unittest.TestCase):
         plan = plan_resolve(project)
         self.assertEqual((len(project.bins), len(project.assets), len(project.sync_groups)), (88, 1072, 2629))
         self.assertEqual(len({proxy.id for asset in project.assets for proxy in asset.proxies}), 149)
-        self.assertEqual((len(plan.sequence_order), len(plan.timelines), len(project.multicam_sources)), (199, 41, 158))
+        self.assertEqual((len(plan.sequence_order), len(plan.timelines), len(project.multicam_sources)), (199, 33, 158))
+        self.assertEqual(sum(item.is_compound for item in project.sequences), 8)
         tracks = [track for sequence in project.sequences for track in sequence.tracks]
         self.assertEqual(sum(len(track.clips) for track in tracks), 24173)
         self.assertEqual(sum(len(track.transitions) for track in tracks), 993)
+        self.assertEqual(sum(bool(clip.historical_media_id) for track in tracks for clip in track.clips), 38)
+        historical = {clip.historical_media_id for track in tracks for clip in track.clips if clip.historical_media_id}
+        self.assertEqual(len(plan.timelines[5].media_ids), 271)
+        self.assertTrue(historical.issubset(plan.timelines[5].media_ids))
         audio = [clip for track in tracks if track.kind == "audio" for clip in track.clips]
         self.assertEqual(sum(bool(clip.selected_audio_channels) for clip in audio), 11993)
         self.assertEqual(sum(bool(clip.sequence_output_channels) for clip in audio), 6471)
+        sequences = {item.id: item for item in project.sequences}
+        children = {source.id: sequences[source.sequence_id] for source in project.multicam_sources}
+        routes = [trace_output(children.get(clip.multicam_source_id) or sequences[clip.nested_sequence_id], clip, output)
+                  for clip in audio for output in clip.sequence_output_channels]
+        self.assertEqual(len(routes), 6482)
+        self.assertEqual(sum(route.status == 'routed' for route in routes), 6129)
+        self.assertEqual(sum(route.status == 'explicit-empty-track' for route in routes), 313)
+        self.assertEqual(sum(route.status == 'declared-unpatched' for route in routes), 40)
         self.assertFalse(any(clip.selected_audio_channels and clip.sequence_output_channels for clip in audio))
         self.assertTrue(all(item.sequence_ids[-1] == item.editorial_id for item in plan.timelines))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'all.drp'
+            with self.assertRaises(ResolveBlockers) as blocked:
+                write_resolve_project(project, output, allow_lossy=True, review=True)
+            self.assertFalse(output.exists())
+            timeline = plan.timelines[5]
+            labeled = recording_labels(project)
+            for suffix in ('drp', 'drt'):
+                selected = timeline.select(labeled, standalone_name='single' if suffix == 'drp' else None)
+                path = Path(directory) / f'single.{suffix}'
+                report = write_resolve_project(selected, path, allow_lossy=True, review=True)
+                self.assertTrue(report.succeeded)
+                self.assertEqual(sum(issue.code == 'historical-source' for issue in report.issues), 38)
+        self.assertEqual(blocked.exception.counts, {'Unsupported generator clip': 2,
+                         'Reverb not mapped (clip)': 1, 'Missing multicam video angle': 2})
+        for detail in blocked.exception.details:
+            if detail['reason'] == 'Missing multicam video angle':
+                self.assertTrue(detail['track_muted'])
+                self.assertFalse(detail['editorial'])
+                self.assertEqual(len(detail['populated_video_lanes']), 11)
+            elif detail['reason'] == 'Unsupported generator clip':
+                self.assertEqual(detail['effects'], ['AE.ADBE Shape'])
+            else:
+                self.assertEqual(len(detail['inserts']), 1)
 
     @unittest.skipUnless(BOOMERS.is_file(), "Private Boomers DRP unavailable")
     def test_boomers_desktop_package_against_drp(self):

@@ -153,6 +153,11 @@ class MediaAsset:
     audio_frame_count: int | None = None
     proxies: tuple[MediaProxy, ...] = ()
     recording_channel_index: int | None = None
+    video_codec: str | None = None
+    video_color_profile: str | None = None
+    timecode_format: int | None = None
+    previous_filenames: tuple[str, ...] = ()
+    previous_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (self.width is None) != (self.height is None):
@@ -187,6 +192,7 @@ class AudioBus:
     channel_layout: tuple[str, ...] = ()
     kind: str = "main"
     sample_rate_hz: int | None = None
+    layout_kind: str | None = None
 
     def __post_init__(self) -> None:
         if self.sample_rate_hz is not None and self.sample_rate_hz <= 0:
@@ -264,6 +270,14 @@ class Clip:
     instance_name: str | None = None
     scale_to_frame_policy: int | None = None
     audio_level_keys: tuple[Keyframe, ...] = ()
+    time_map: tuple[tuple[Fraction, Fraction], ...] = ()
+    time_interpolation: int | None = None
+    time_map_error: str | None = None
+    reverse_exclusive_trim: bool = False
+    historical_media_id: str | None = None
+    multicam_mode: str | None = None
+    source_angle_index: str | None = None
+    angle_selection_error: str | None = None
 
     def __post_init__(self) -> None:
         if self.record_end.seconds <= self.record_start.seconds:
@@ -303,6 +317,11 @@ class Track:
     direct_audio_matrix: tuple[tuple[int, tuple[int, ...]], ...] = ()
     static_balance: float | None = None
     audio_effects: tuple[Effect, ...] = ()
+    locked: bool | None = None
+    sync_locked: bool | None = None
+    targeted: bool | None = None
+    balance_error: str | None = None
+    balance_control: EffectParameter | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,6 +340,9 @@ class Sequence:
     record_origin: Time | None = None
     is_compound: bool = False
     master_audio_effects: tuple[Effect, ...] = ()
+    video_display_format: int | None = None
+    is_merged: bool = False
+    audio_output_count: int | None = None
 
     @property
     def is_editorial(self) -> bool:
@@ -341,6 +363,7 @@ class ProjectBin:
     asset_ids: tuple[str, ...] = ()
     sequence_ids: tuple[str, ...] = ()
     bin_ids: tuple[str, ...] = ()
+    search_rule_xml: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,3 +409,5 @@ class Project:
     sync_relationships: tuple[tuple[str, str, Fraction], ...] = ()
     unknown_native_records: tuple[bytes, ...] = field(default_factory=tuple)
     source_version: SourceVersion | None = None
+    source_property_counts: tuple[tuple[str, int], ...] = ()
+    multi_source_masters: tuple[tuple[str, tuple[str, ...]], ...] = ()

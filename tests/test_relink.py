@@ -3,6 +3,7 @@ from fractions import Fraction
 import struct
 import tempfile
 import unittest
+import wave
 from unittest.mock import patch
 
 from premieresolve.converters.relink import media_availability, reconcile_video_sizes, relink_missing_media
@@ -10,6 +11,80 @@ from premieresolve.model import MediaAsset, Project
 
 
 class RelinkTests(unittest.TestCase):
+    def test_recording_metadata_beats_conflicting_literal_and_unreadable_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, samples in [('take.wav', 55), ('Original.wav', 120)]:
+                with wave.open(str(root / name), 'wb') as audio:
+                    audio.setparams((2, 2, 48000, 0, 'NONE', ''))
+                    audio.writeframes(bytes(samples * 4))
+            (root / 'TAKE.wav').touch()
+            asset = MediaAsset('id', 'take.wav', '/old/take.wav', previous_filenames=('Original.wav',),
+                               audio_frame_count=120, audio_sample_rate=48000, audio_channel_count=2)
+            project = Project('project', 'edit', assets=(asset,), native_format='prproj')
+            linked, warnings = relink_missing_media(project, root, automatic=True)
+            self.assertEqual(linked.assets[0].path, str(root / 'Original.wav'))
+            self.assertIn('source properties and previous filename', warnings[0])
+
+    def test_video_sample_count_disambiguates_same_name_and_geometry(self):
+        def box(tag, data):
+            return struct.pack('>I4s', len(data) + 8, tag) + data
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for folder, samples in [('A', 48), ('B', 96)]:
+                (root / folder).mkdir()
+                sizes = box(b'stsz', struct.pack('>III', 0, 100, samples))
+                handler = box(b'hdlr', bytes(8) + b'vide')
+                media = box(b'mdia', handler + box(b'minf', box(b'stbl', sizes)))
+                (root / folder / 'clip.mov').write_bytes(box(b'moov', box(b'trak', media)))
+            asset = MediaAsset('id', 'clip.mov', '/old/A/clip.mov', frame_count=96)
+            project = Project('project', 'edit', assets=(asset,), native_format='prproj')
+            linked, _ = relink_missing_media(project, root)
+            self.assertEqual(linked.assets[0].path, str(root / 'B/clip.mov'))
+
+    def test_already_linked_card_is_not_reused_for_an_offline_card(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            online = root / '0001.mov'
+            online.touch()
+            project = Project('project', 'edit', native_format='prproj', assets=(
+                MediaAsset('offline', online.name, '/old/B/0001.mov'),
+                MediaAsset('online', online.name, str(online))))
+            linked, warnings = relink_missing_media(project, root, automatic=True)
+            self.assertEqual(linked, project)
+            self.assertIn('already linked', warnings[0])
+            other = root / 'renamed' / online.name
+            other.parent.mkdir()
+            other.touch()
+            linked, _ = relink_missing_media(project, root, automatic=True)
+            self.assertEqual([asset.path for asset in linked.assets], [str(other), str(online)])
+
+    def test_automatic_search_does_not_merge_different_camera_cards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / '0001.mov').touch()
+            project = Project('project', 'edit', native_format='prproj', assets=tuple(
+                MediaAsset(card, '0001.mov', f'/old/{card}/0001.mov') for card in ('A', 'B')))
+            linked, warnings = relink_missing_media(project, directory, automatic=True)
+            self.assertEqual(linked, project)
+            self.assertTrue(all('multiple original paths' in text for text in warnings))
+
+    def test_premiere_duplicate_recordings_prefer_matching_audio_over_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for folder, samples in [('Day 1', 10), ('Renamed', 20)]:
+                (root / folder).mkdir()
+                with wave.open(str(root / folder / 'take.wav'), 'wb') as audio:
+                    audio.setparams((2, 2, 48000, 0, 'NONE', ''))
+                    audio.writeframes(bytes(samples * 4))
+            project = Project('project', 'edit', native_format='prproj', assets=tuple(
+                MediaAsset(str(count), 'take.wav', '/other/Day 1/take.wav', audio_frame_count=count)
+                for count in (20, 30)))
+            linked, warnings = relink_missing_media(project, root, automatic=True)
+            self.assertEqual(linked.assets[0].path, str(root / 'Renamed/take.wav'))
+            self.assertEqual(linked.assets[1].path, '/other/Day 1/take.wav')
+            self.assertIn('conflict', warnings[1])
+
     def test_special_character_matches_prefer_literal_and_reject_ambiguity(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

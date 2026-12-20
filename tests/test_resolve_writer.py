@@ -2,6 +2,7 @@ from contextlib import redirect_stdout
 from dataclasses import replace
 from fractions import Fraction
 import gzip
+import hashlib
 import io
 import struct
 import zlib
@@ -16,19 +17,30 @@ from zipfile import ZipFile
 from premieresolve.cli import main
 from premieresolve.converters.resolve_audio import level_measurements, map_clip_levels, recording_labels
 from premieresolve.converters.resolve_feedback import _status, review_summary
-from premieresolve.converters.report import ConversionReport
+from premieresolve.converters.report import ConversionReport, SourceOmission
+from premieresolve.converters.resolve_plan import plan_resolve
 from premieresolve.desktop import PremiereSolveWindow
-from premieresolve.model import (Clip, ClipKind, Effect, EffectParameter, Keyframe, Marker, MulticamAngle,
+from premieresolve.model import (AudioBus, Clip, ClipKind, Effect, EffectParameter, Keyframe, Marker, MulticamAngle,
                                  MulticamSource, ProjectBin, Time, Transform, Transition)
-from premieresolve.readers.premiere import _direct_patch, read_premiere_project, TICKS_PER_SECOND
+from premieresolve.readers.premiere import _direct_patch, _video_description, read_premiere_project, TICKS_PER_SECOND
 from premieresolve.readers.resolve import _effect_blocks, read_resolve_project
 from premieresolve.readers.resolve_audio import read_audio_selector_words, read_keyed_dictionary
 from premieresolve.readers.resolve_markers import _fields
 from premieresolve.writers.fcp7 import write_fcp7_xml
-from premieresolve.writers.resolve import _audio_lane, _recording_origins, _review_timing, _verify_graph, write_resolve_project
-from premieresolve.writers.resolve_codec import envelope, fields, sequence_setup
-from premieresolve.writers.resolve_effects import filters
+from premieresolve.writers.resolve import _audio_lane, _pair_multicam_tracks, _recording_origins, _review_timing, _verify_graph, write_resolve_project
+from premieresolve.writers.resolve_codec import dictionary, envelope, fields, sequence_setup
+from premieresolve.writers.resolve_defaults import display_catalog
+from premieresolve.writers.resolve_mixer import studio_model, verify_studio_model
+from premieresolve.writers.resolve_mixer_defaults import STEREO_BUS, STUDIO_CLIENTS
+from premieresolve.readers.premiere import _historical_sources
+from premieresolve.writers.resolve_effects import compensate_anchor, filters
+from premieresolve.timecode import frame_label
+from premieresolve.writers.fcp7 import _timecode_frame
+from premieresolve.writers.resolve import _RATE_LABELS
+from premieresolve.writers.resolve_retime import read_curve
+from premieresolve.readers.premiere import _title_geometry
 from premieresolve.writers.resolve import ResolveBlockers, _read_rotation, _read_volume_keys
+from premieresolve.writers.resolve import _recording_bank, _video_aliases
 from premieresolve.writers.lumetri import add_lumetri
 from premieresolve.writers.premiere import _Builder
 from test_premiere_reader import _audio_bus_project_xml
@@ -68,6 +80,55 @@ class ResolveWriterTests(unittest.TestCase):
         self.source = self.folder / 'Cut.prproj'
         self.source.write_bytes(gzip.compress(_linked_edit()))
         self.project = read_premiere_project(self.source).project
+
+    def test_media_aliases_require_same_bin_path_and_interpretation(self):
+        asset, = self.project.assets
+        asset = replace(asset, path='/one/camera.mov')
+        alias = replace(asset, id='alias')
+        assets = {asset.id: asset, alias.id: alias}
+        shared = replace(self.project, bins=(ProjectBin('first', 'First', asset_ids=tuple(assets)),))
+        self.assertEqual(_video_aliases(shared, assets), {'alias': asset.id})
+        for change in ({'path': '/two/camera.mov'}, {'width': 640}, {'start_time': 99}, {'name': 'Custom'}):
+            self.assertFalse(_video_aliases(shared, {**assets, 'alias': replace(alias, **change)}))
+        separate = replace(self.project, bins=(ProjectBin('second', 'Second', asset_ids=('alias',)),))
+        self.assertFalse(_video_aliases(separate, assets))
+
+    def test_recording_bank_requires_linked_matching_physical_streams(self):
+        edit, = self.project.sequences
+        audio = edit.tracks[1]
+        asset = replace(self.project.assets[0], video_frame_rate=None, path='/one/mics.wav', audio_channel_count=3)
+        assets = {str(index): replace(asset, id=str(index), recording_channel_index=index) for index in range(3)}
+        lanes = tuple(replace(audio, id=str(index), index=index, name=None, static_balance=index % 2,
+                              audio_effects=(), direct_audio_matrix=((index % 2, (index,)),),
+                              clips=(replace(audio.clips[0], id=str(index), media_id=str(index),
+                                             selected_audio_channels=(0,)),)) for index in range(3))
+        child = replace(edit, tracks=lanes)
+        links = {key: frozenset(assets) for key in assets}
+        self.assertEqual(_recording_bank(child, assets, links), list(lanes))
+        self.assertIsNone(_recording_bank(child, assets, {}))
+        for change in ({'muted': True}, {'name': 'Other'}, {'static_balance': 1},
+                       {'clips': (replace(lanes[2].clips[0], audio_gain_db=-3),)},
+                       {'clips': (replace(lanes[2].clips[0], source_in=Time(2)),)}):
+            changed = replace(child, tracks=(*lanes[:2], replace(lanes[2], **change)))
+            self.assertIsNone(_recording_bank(changed, assets, links))
+        wrong = {**assets, '2': replace(assets['2'], recording_channel_index=1)}
+        self.assertIsNone(_recording_bank(child, wrong, links))
+
+    def test_native_display_catalog(self):
+        self.assertEqual(hashlib.sha256(display_catalog()).hexdigest(),
+                         '16f15bd43254bb1620cd21a633c3f8e6159f658b10ba8d0357ab68ca44246c5a')
+
+    def test_offline_codec_and_profile(self):
+        stream = ET.Element('VideoStream')
+        code = ET.SubElement(stream, 'CodecType')
+        profile = ET.SubElement(stream, 'OriginalColorSpace')
+        profile.text = '{"baseColorProfile":{"colorProfileName":"BT.709 RGB Full"}}'
+        code.text = str(int.from_bytes(b'apcn', 'big'))
+        self.assertEqual(_video_description(stream), ('apcn', 'BT.709 RGB Full'))
+        for invalid in ('-1', '4294967296', '1', str(int.from_bytes(b'UNKN', 'big'))):
+            code.text = invalid
+            profile.text = '{"baseColorProfile":null}'
+            self.assertEqual(_video_description(stream), (None, None))
 
     def test_native_sequence_setup_geometry_and_clock(self):
         for width, height, rate, timing, preset in ((3840, 2160, Fraction(24000, 1001), 1, 44),
@@ -183,6 +244,80 @@ class ResolveWriterTests(unittest.TestCase):
         self.assertEqual(result.audio_level_keys[0], Keyframe(Time.at_rate(28, 24), -150))
         self.assertEqual(result.audio_level_keys[-1].time.in_rate(24), 38)
 
+    def test_mixer_pairs_and_bus_ownership_are_not_just_channel_counts(self):
+        widths = (1, 2, 1, 2)
+        raw = studio_model(widths)
+        verify_studio_model(raw, widths)
+        altered = bytearray(zlib.decompress(raw[4:]))
+        altered[len(STUDIO_CLIENTS) + 12] ^= 1
+        with self.assertRaisesRegex(ValueError, 'strip control'):
+            verify_studio_model(raw[:4] + zlib.compress(altered), widths, neutral=True)
+        for other in ((2, 1, 2, 1), (2, 2, 2), (1,), (6,), ()):
+            with self.assertRaises(ValueError):
+                verify_studio_model(raw, other)
+        for position in (90856, 92868, 92884, 93780):
+            data = bytearray(zlib.decompress(raw[4:]))
+            data[len(data) - len(STEREO_BUS) + position + 12] ^= 1
+            with self.assertRaisesRegex(ValueError, 'bus binding'):
+                verify_studio_model(raw[:4] + zlib.compress(data), widths)
+
+    def test_historical_source_requires_independent_trim_and_path_evidence(self):
+        edit, = self.project.sequences
+        track = edit.tracks[0]
+        original = replace(self.project.assets[0], frame_count=1, previous_paths=('/a/take.mov', '/old/take.mov'))
+        candidate = replace(original, id='prior', path='/a/take.mov', previous_paths=('/old/take.mov',),
+                            start_time=Fraction(0), frame_count=10000, width=1920, height=1080)
+        cut = replace(track.clips[0], instance_name='take.mov', source_in=Time(0), source_out=Time(1))
+
+        def match(assets, placement=cut, duration=Time(1)):
+            witnesses = tuple(replace(cut, media_id=item.id, id=item.id, source_out=duration) for item in assets)
+            project = replace(self.project, assets=(original, *assets), sync_groups=(), sequences=(
+                replace(edit, tracks=(replace(track, clips=(placement,)),)),
+                replace(edit, id='other', tracks=(replace(track, clips=witnesses),))))
+            return _historical_sources(project).sequences[0].tracks[0].clips[0].historical_media_id
+
+        self.assertEqual(match([candidate]), 'prior')
+        self.assertIsNone(match([candidate, replace(candidate, id='second')]))
+        self.assertIsNone(match([replace(candidate, path='/unknown/take.mov')]))
+        self.assertIsNone(match([replace(candidate, previous_paths=())]))
+        self.assertIsNone(match([candidate], duration=Time(2)))
+        self.assertIsNone(match([candidate], replace(cut, time_map_error='unknown')))
+
+    def test_mixer_automation_and_surround_are_not_baked_into_stereo_clips(self):
+        edit, = self.project.sequences
+        video, audio = edit.tracks
+        fader = Effect('Fader', 'AudioFader', parameters=(EffectParameter('Volume', keyframes=(
+            Keyframe(Time(0), 1), Keyframe(Time(1), .2))),))
+        audio = replace(audio, output_bus_id='main', audio_effects=(fader,))
+        master = AudioBus('main', 'Main', ('L', 'R', 'C', 'LFE', 'LS', 'RS'))
+        project = replace(self.project, sequences=(replace(edit, tracks=(video, audio)),), audio_buses=(master,))
+        output = self.folder / 'surround.drt'
+        with self.assertRaises(ValueError) as failure:
+            write_resolve_project(project, output, allow_lossy=True, review=True)
+        self.assertIn('Unmapped mixer automation', str(failure.exception))
+        self.assertIn('verified speaker routing', str(failure.exception))
+        self.assertFalse(output.exists())
+
+    def test_editorial_balance_never_silently_centers(self):
+        for value, keys in (('0', ''), ('0.75', ''), ('1', ''), ('0.5', '0,0,0;254016000000,1,0')):
+            xml = _linked_edit().decode().replace('</AudioComponent>',
+                '<Component><Params><Param ObjectRef="pan"/></Params></Component></AudioComponent>')
+            xml = xml.replace('</PremiereData>', f'''<AudioComponentParam ObjectID="pan"><Name>Balance</Name>
+                <StartKeyframe>-1,{value},0</StartKeyframe><CurrentValue>{value}</CurrentValue>
+                <Keyframes>{keys}</Keyframes></AudioComponentParam></PremiereData>''')
+            self.source.write_bytes(gzip.compress(xml.encode()))
+            project = read_premiere_project(self.source).project
+            lane = project.sequences[0].tracks[1]
+            if keys:
+                self.assertEqual(lane.balance_error, 'Animated balance')
+                self.assertEqual([key.value for key in lane.balance_control.keyframes], [0, 1])
+            else:
+                self.assertEqual(lane.static_balance, float(value))
+            output = self.folder / 'pan.drp'
+            with self.assertRaisesRegex(ValueError, 'Unmapped editorial track balance'):
+                write_resolve_project(project, output, allow_lossy=True, review=True)
+            self.assertFalse(output.exists())
+
     def test_audio_bypass_mute_and_unsupported_processing(self):
         sequence = self.project.sequences[0]
         clip = sequence.tracks[1].clips[0]
@@ -196,6 +331,14 @@ class ResolveWriterTests(unittest.TestCase):
             EffectParameter('Left', .1), EffectParameter('Right', .2)))
         with self.assertRaisesRegex(ValueError, 'Independent stereo'):
             map_clip_levels(replace(clip, effects=(stereo,)))
+        linked = replace(stereo, parameters=tuple(replace(ramp, name=name) for name in ('Left', 'Right')))
+        self.assertEqual(len(map_clip_levels(replace(clip, effects=(linked,)), automation_rate=24).audio_level_keys), 25)
+        audio = replace(sequence.tracks[1], clips=(replace(clip, effects=(linked,)),))
+        edit = replace(sequence, tracks=(sequence.tracks[0], audio))
+        inventory = plan_resolve(replace(self.project, sequences=(edit,))).inventory()
+        entry = inventory['sequences'][0]['tracks'][1]['clips'][0]
+        self.assertTrue(entry['strict_audio_blockers'])
+        self.assertEqual(entry['review_audio_blockers'], [])
         limiter = Effect('Limiter', 'e0b23f05-f1a7-4ef7-9b50-7ec3e3002058')
         project = replace(self.project, sequences=(replace(sequence, master_audio_effects=(limiter,)),))
         path = self.folder / 'blocked.drt'
@@ -286,6 +429,66 @@ class ResolveWriterTests(unittest.TestCase):
             self.assertEqual(tuple(key.time.seconds for key in result.scale[1].keyframes), (0, 1))
             self.assertEqual(tuple(axis.keyframes[-1].value for axis in result.position), (0.125, -0.25))
 
+    def test_independent_timeline_and_source_clocks(self):
+        edit, = self.project.sequences
+        for rate in _RATE_LABELS:
+            with self.subTest(rate=rate):
+                path = self.folder / f'{rate.numerator}.drt'
+                tracks = tuple(replace(track, clips=tuple(replace(clip, source_in=Time(0),
+                    record_end=Time.at_rate(20, rate), source_out=Time.at_rate(20, rate)) for clip in track.clips))
+                    for track in edit.tracks)
+                project = replace(self.project, sequences=(replace(edit, frame_rate=rate, tracks=tracks),))
+                write_resolve_project(project, path, allow_lossy=True)
+                restored = read_resolve_project(path).project
+                self.assertEqual(restored.sequences[0].frame_rate, rate)
+                self.assertEqual(restored.assets[0].video_frame_rate, 24)
+
+    def test_drop_frame_boundaries(self):
+        for nominal in (30, 60):
+            rate = Fraction(nominal * 1000, 1001)
+            self.assertEqual(frame_label(nominal * 60, rate, drop=True), f'00:01:00;{nominal // 15:02}')
+            hour = 107892 * nominal // 30
+            for frame in (0, nominal * 60 - 1, nominal * 60, hour // 6, hour, hour * 24 - 1):
+                self.assertEqual(_timecode_frame(frame_label(frame, rate, drop=True), rate), (frame, True))
+            self.assertEqual(frame_label(hour * 24, rate, drop=True), '00:00:00;00')
+
+    def test_playback_speed_reverse_freeze_and_time_remap_archives(self):
+        second = TICKS_PER_SECOND
+        for case, control, finish, expected in (
+            ('slow', '<PlaybackSpeed>0.5</PlaybackSpeed>', 2, ((0, 1), (2, 2))),
+            ('reverse', '<PlaybackSpeed>-1</PlaybackSpeed>', 3, ((0, 71/24), (2, 23/24))),
+            ('reverse_keys', '<TimeRemapping ObjectRef="curve"/>', 3, ((0, 3), (2, 1))),
+            ('freeze', '<PlaybackSpeed>0</PlaybackSpeed>', 1, ((0, 1), (2, 1))),
+            ('ramp', '<TimeRemapping ObjectRef="curve"/>', 3, ((0, 1), (1, 1.5), (2, 3))),
+        ):
+            with self.subTest(case=case):
+                xml = _linked_edit().decode().replace(f'<OutPoint>{second * 3}</OutPoint>',
+                    f'<OutPoint>{second * finish}</OutPoint>{control}', 1)
+                keys = (f'{second},3,6,0;{second*3},1,6,0;' if case == 'reverse_keys' else
+                        f'{second},1,6,0;{second*2},1.5,6,0;{second*3},3,6,0;')
+                xml = xml.replace('</PremiereData>', f'''<TimeRemapping ObjectID="curve"><Keyframes ObjectRef="points"/>
+                    </TimeRemapping><TimeComponentParam ObjectID="points"><Keyframes>{keys}</Keyframes>
+                    </TimeComponentParam></PremiereData>''')
+                self.source.write_bytes(gzip.compress(xml.encode()))
+                project = read_premiere_project(self.source).project
+                path = self.folder / f'{case}.drp'
+                write_resolve_project(project, path, allow_lossy=True, review=True)
+                with ZipFile(path) as archive:
+                    container = next(name for name in archive.namelist() if name.startswith('SeqContainer/'))
+                    video = ET.fromstring(archive.read(container).replace(b'::', b'__')).find('.//Sm2TiVideoClip')
+                    raw = bytes.fromhex(video.findtext('MediaTimemapBA'))
+                    self.assertEqual(read_curve(raw, 2, 95/24), expected)
+                    with self.assertRaises(ValueError):
+                        read_curve(raw, 2, 90/24)
+
+    def test_simple_title_size_and_position(self):
+        text = Effect('Text', 'AE.ADBE Text', parameters=(EffectParameter('Position', '0.25:0.5', parameter_id=3),
+                                                         EffectParameter('Scale', 50, parameter_id=4)))
+        title = Clip('title', None, Time(0), Time(2), kind=ClipKind.TITLE, title_text='Test', effects=(text,))
+        adjusted = _title_geometry(title, 1920, 1080)
+        self.assertEqual(adjusted.title_size, 50)
+        self.assertEqual(adjusted.title_center, (.25 + 60/1920, .5 - 17.5/1080))
+
     def test_native_motion_layout_and_centered_rotation(self):
         angle = EffectParameter('Rotation', -17, parameter_id=5)
         anchor = EffectParameter('Anchor', '0.5:0.5', parameter_id=6)
@@ -298,12 +501,28 @@ class ResolveWriterTests(unittest.TestCase):
                          [42, 43, None, 40, 41, 47, None, None, None, None, None, None])
         self.assertEqual(_read_rotation(text), 17)
         for unsupported in (replace(effect, enabled=False), replace(effect, parameters=(angle,)),
-                            replace(effect, parameters=(angle, replace(anchor, value='0.25:0.5'))),
-                            replace(effect, parameters=(replace(angle, keyframes=(Keyframe(Time(1), 2),)), anchor))):
+                            replace(effect, parameters=(angle, replace(anchor, value='0.25:0.5')))):
             self.assertIsNone(_read_rotation(filters(replace(clip, effects=(unsupported,)), 24, fit=.5).hex()))
+        animated = replace(angle, keyframes=(Keyframe(Time(0), 0), Keyframe(Time(4), 80)))
+        moving = replace(clip, effects=(replace(effect, parameters=(animated, anchor)),))
+        self.assertEqual(_read_rotation(filters(moving, 24, fit=.5).hex()), ((24, -20), (72, -60)))
+        pivot = replace(anchor, value='0.25:0.5')
+        transform = Transform(anchor=(pivot,), rotation=(replace(angle, value=90),))
+        edit = replace(self.project.sequences[0], width=1920, height=1080)
+        adjusted = compensate_anchor(replace(clip, transform=transform), self.project.assets[0], edit)
+        horizontal, vertical = adjusted.transform.position[0].value
+        self.assertAlmostEqual(horizontal, .5)
+        self.assertAlmostEqual(vertical, .5 + 960 / 1080)
         malformed = fields({1: 4, 7: 2}) + b''.join(fields({9: raw}) for raw in slots + [b''])
         with self.assertRaisesRegex(ValueError, 'slot count'):
             _read_rotation(envelope(fields({1: malformed})).hex())
+        key = struct.pack('<iId', 12, 0x000c0000, 1.)
+        for data in (struct.pack('>i', -32) + key, struct.pack('>i', -32) + key * 2,
+                     struct.pack('>ii', -16, 0) + struct.pack('<Id', 0x000c0000, float('nan'))):
+            slots[0] = fields({1: 42, 10: data})
+            malformed = fields({1: 4, 7: 2}) + b''.join(fields({9: raw}) for raw in slots)
+            with self.assertRaisesRegex(ValueError, 'motion key'):
+                _read_rotation(envelope(fields({1: malformed})).hex())
 
     def test_fixed_motion_composes_with_animated_transform(self):
         def effect(identifier, values):
@@ -388,6 +607,13 @@ class ResolveWriterTests(unittest.TestCase):
         self.assertEqual([len(track.clips) for track in restored.sequences[0].tracks], [0, 1, 1, 0])
         self.assertEqual(restored.sequences[0].tracks[2].clips[0].transform.position[0].value, .125)
         with ZipFile(path) as archive:
+            member, = [name for name in archive.namelist() if name.startswith('SeqContainer/')]
+            cuts = list(ET.fromstring(archive.read(member)).iter('Sm2TiVideoClip'))
+            self.assertEqual(len(cuts), 2)
+            for cut in cuts:
+                version, endpoint = struct.unpack('>Bd', bytes.fromhex(cut.findtext('MediaTimemapBA')))
+                self.assertEqual(version, 2)
+                self.assertAlmostEqual(endpoint, 14459 * 1001 / 30000, places=10)
             folder = ET.fromstring(archive.read('MediaPool/Master/MpFolder.xml').replace(b'ListMgt::', b'ListMgt__'))
             timeline = folder.find('MediaVec/Element/Sm2MpTimelineClip')
             self.assertEqual(folder.find('MediaVec/Element/*'), timeline)
@@ -446,10 +672,12 @@ class ResolveWriterTests(unittest.TestCase):
             except ImportError:
                 self.skipTest('No Zstandard encoder installed')
         marker = Marker(Time(1), 'Review + café', 'Cyan', Time(Fraction(1, 2)), 'Note', custom_data='ref')
-        edit = replace(self.project.sequences[0], markers=(marker, Marker(Time(0), 'Start')))
+        edit = replace(self.project.sequences[0], markers=(marker, Marker(Time(0), 'Start', 'unknown')))
         path = self.folder / 'markers.drt'
-        write_resolve_project(replace(self.project, sequences=(edit,)), path, allow_lossy=True)
+        report = write_resolve_project(replace(self.project, sequences=(edit,)), path, allow_lossy=True)
+        self.assertIn('Unknown marker colors mapped to blue: 1', review_summary(report.to_dict()))
         first, second = read_resolve_project(path).project.sequences[0].markers
+        self.assertEqual(first.color, 'Blue')
         self.assertEqual(first.name, 'Start')
         self.assertEqual((second.name, second.comment, second.color, second.duration.frames, second.custom_data),
                          ('Review + café', 'Note', 'Cyan', 12, 'ref'))
@@ -484,6 +712,27 @@ class ResolveWriterTests(unittest.TestCase):
         ET.SubElement(parameter, 'Keyframes').text = '0,0,0;1,1,0'
         self.assertIsNone(_direct_patch(track, graph, partner)[1])
 
+    def test_multichannel_patch_keeps_output_order_without_assuming_balance(self):
+        track = ET.fromstring('<Track><AudioTrack><Panner ObjectRef="patch"/></AudioTrack></Track>')
+        panner = ET.fromstring('''<MultiChannelPanProcessor><DirectPanProcessor>
+            <Matrix>[[0,[5,2]],[1,[4]],[2,[]],[3,[0]],[4,[3]],[5,[1]]]</Matrix>
+            </DirectPanProcessor></MultiChannelPanProcessor>''')
+        graph = Mock()
+        graph.resolve.return_value = panner
+        matrix, balance = _direct_patch(track, graph)
+        self.assertEqual(matrix, ((0, (5, 2)), (1, (4,)), (2, ()), (3, (0,)), (4, (3,)), (5, (1,))))
+        self.assertIsNone(balance)
+        sequence = self.project.sequences[0]
+        audio = sequence.tracks[1]
+        item = replace(audio.clips[0], selected_audio_channels=tuple(range(6)))
+        source = replace(sequence, tracks=(replace(audio, direct_audio_matrix=matrix, static_balance=None, clips=(item,)),))
+        cut = replace(item, kind=ClipKind.MULTICAM, media_id=None, multicam_source_id='switch',
+                      sequence_output_channels=(3,), selected_audio_channels=())
+        self.assertEqual(_audio_lane(source, cut), ('Camera 1', 4))
+        for invalid in ('[[0,[1,1]]]', '[[0,[1]],[0,[2]]]', '[[0,[64]]]'):
+            panner.find('DirectPanProcessor/Matrix').text = invalid
+            self.assertEqual(_direct_patch(track, graph), ((), None))
+
     def test_multicam_review_never_guesses_audible_mix(self):
         edit = self.project.sequences[0]
         track = edit.tracks[1]
@@ -493,17 +742,57 @@ class ResolveWriterTests(unittest.TestCase):
         cut = replace(track.clips[0], kind=ClipKind.MULTICAM, multicam_source_id='camera', media_id=None,
                       selected_audio_channels=(), sequence_output_channels=(0,), enabled=False)
         report = ConversionReport('prproj', 'drt')
-        self.assertEqual(_audio_lane(child, cut, report), ('Audio 1', 0))
+        self.assertEqual(_audio_lane(child, cut, report), ('Camera 1', 0))
         self.assertEqual(report.issues[0].code, 'disabled-mix')
         with self.assertRaisesRegex(ValueError, 'Unresolved multicam'):
             _audio_lane(child, replace(cut, enabled=True), report)
         with self.assertRaisesRegex(ValueError, 'Unresolved multicam'):
             _audio_lane(child, cut)
+        companions = []
+        self.assertEqual(_audio_lane(child, replace(cut, enabled=True), companions=companions), ('Camera 1', 0))
+        self.assertEqual(companions, [('Camera 2', 0)])
+        centered = replace(mono, index=2, static_balance=.5)
+        with self.assertRaisesRegex(ValueError, 'calibrated pan law'):
+            _audio_lane(replace(child, tracks=(mono, centered)), cut, companions=[])
+        peers = []
+        self.assertEqual(_audio_lane(replace(child, tracks=(mono, centered)), cut, report,
+                                     companions=peers, muted_parent=True), ('Camera 1', 0))
+        self.assertEqual(peers, [('Camera 3', 0)])
+        self.assertEqual(report.issues[-1].code, 'muted-pan-law')
         silent = replace(child, tracks=(replace(mono, clips=()),))
-        self.assertEqual(_audio_lane(silent, replace(cut, enabled=True), report), ('Audio 1', 0))
+        self.assertEqual(_audio_lane(silent, replace(cut, enabled=True), report), ('Camera 1', 0))
         self.assertEqual(report.issues[-1].code, 'silent-output')
+        self.assertEqual(report.issues[-1].severity, 'info')
+        declared = replace(child, audio_output_count=6)
+        slots = {}
+        unused = replace(cut, sequence_output_channels=(5,))
+        self.assertEqual(_audio_lane(declared, unused, report, silent_lanes=slots), ('Camera 3', 0))
+        self.assertEqual(_audio_lane(declared, unused, report, silent_lanes=slots), ('Camera 3', 0))
+        self.assertEqual(len(slots), 1)
+        self.assertFalse(slots[5].clips)
+        with self.assertRaisesRegex(ValueError, 'unassigned'):
+            _audio_lane(declared, replace(cut, sequence_output_channels=(6,)), report, silent_lanes=slots)
         with self.assertRaisesRegex(ValueError, 'unassigned'):
             _audio_lane(silent, replace(cut, sequence_output_channels=(1,)), report)
+
+    def test_multicam_mixer_tail_protects_selected_silence_and_custom_tracks(self):
+        edit, = self.project.sequences
+        video, audio = edit.tracks
+        spare = replace(audio, index=1, id='spare', clips=(), name='Audio 2', audio_effects=(),
+                        static_balance=.5, direct_audio_matrix=((0, (0,)), (1, (1,))))
+        tail = replace(spare, index=2, id='tail', name='Audio 3', muted=True)
+        report = ConversionReport('prproj', 'drt')
+        for selected, changes in (((), {}), (('Camera 2',), {}), ((), {'name': 'Boom'}),
+                                  ((), {'direct_audio_matrix': ((0, (5,)),)}), ((), {'static_balance': 0}),
+                                  ((), {'audio_effects': (Effect('insert', 'Reverb'),)}),
+                                  ((), {'clips': audio.clips}), ((), {'output_bus_id': 'custom'})):
+            with self.subTest(selected=selected, changes=changes):
+                child = replace(edit, is_multicam=True, tracks=(video, audio, replace(spare, **changes), tail))
+                paired = _pair_multicam_tracks(child, selected, report)
+                expected = [0, 1] if selected or changes else [0]
+                for kind in ('video', 'audio'):
+                    self.assertEqual(sorted(track.index for track in paired.tracks if track.kind == kind), expected)
+                self.assertEqual(paired.tracks[:2], (video, audio))
 
     def test_multicam_patch_and_angle(self):
         edit = self.project.sequences[0]
@@ -525,15 +814,49 @@ class ResolveWriterTests(unittest.TestCase):
         write_resolve_project(project, path, allow_lossy=True)
         restored = read_resolve_project(path).project
         result = next(item for item in restored.sequences if item.is_editorial)
-        self.assertEqual(result.tracks[0].clips[0].selected_video_angle, angle.id)
-        self.assertEqual(result.tracks[1].clips[0].selected_audio_lane, ('Audio 1', 0))
+        self.assertEqual(result.tracks[0].clips[0].selected_video_angle, 'Camera 1')
+        self.assertEqual(result.tracks[1].clips[0].selected_audio_lane, ('Camera 1', 0))
         self.assertFalse(result.tracks[1].clips[0].enabled)
+        stereo = replace(lane(audio), direct_audio_matrix=((0, (0,)), (1, (1,))), static_balance=.5,
+                         clips=(replace(lane(audio).clips[0], selected_audio_channels=(0, 1)),))
+        stereo_root = replace(root, tracks=(root.tracks[0], cut(audio, sequence_output_channels=(0, 1))))
+        stereo_path = self.folder / 'stereo.drt'
+        write_resolve_project(replace(project, sequences=(stereo_root, replace(child, tracks=(lane(video), stereo)))),
+                              stereo_path, allow_lossy=True)
+        with ZipFile(stereo_path) as archive:
+            outer, = [item for name in archive.namelist() if name.startswith('SeqContainer/')
+                      for item in ET.fromstring(archive.read(name)).iter('Sm2TiAudioClip') if not item.findtext('MediaFilePath')]
+            self.assertEqual(read_audio_selector_words(outer.findtext('VirtualAudioTrackBA')), (0x4001, 0x4002))
+        volume = Effect('channels', 'Internal Channel Volume Stereo', parameters=(
+            EffectParameter('Left', .177827939391), EffectParameter('Right', .0889139696955)))
+        processed = replace(stereo, clips=(replace(stereo.clips[0], effects=(volume,)),))
+        processed_child = replace(child, tracks=(lane(video), processed))
+        with self.assertRaisesRegex(ValueError, 'Independent stereo'):
+            write_resolve_project(replace(project, sequences=(stereo_root, processed_child)),
+                                  self.folder / 'unsplit.drt', allow_lossy=True)
+        mono_root = replace(root, tracks=(root.tracks[0], cut(audio, sequence_output_channels=(1,))))
+        discrete_path = self.folder / 'discrete.drt'
+        write_resolve_project(replace(project, sequences=(mono_root, processed_child)), discrete_path, allow_lossy=True)
+        discrete = read_resolve_project(discrete_path).project
+        parent = next(sequence for sequence in discrete.sequences if sequence.is_editorial)
+        self.assertEqual(parent.tracks[1].clips[0].selected_audio_lane, ('Camera 2', 0))
+        inner = next(sequence for sequence in discrete.sequences if sequence.is_multicam)
+        left, right = [track.clips[0] for track in inner.tracks if track.kind == 'audio']
+        with ZipFile(discrete_path) as archive:
+            selectors = [read_audio_selector_words(item.findtext('VirtualAudioTrackBA'))
+                         for name in archive.namelist() if name.startswith('SeqContainer/')
+                         for item in ET.fromstring(archive.read(name)).iter('Sm2TiAudioClip') if item.findtext('MediaFilePath')]
+        self.assertEqual(selectors, [(0x4001,), (0x4002,)])
+        self.assertAlmostEqual(left.audio_gain_db, 0)
+        self.assertAlmostEqual(right.audio_gain_db, -6.02059991328)
         with ZipFile(path) as archive:
             documents = {name: ET.fromstring(archive.read(name).replace(b'::', b'__')) for name in archive.namelist()}
         audio_lane = next(track for document in documents.values() for track in document.iter('Sm2TiTrack')
-                          if read_keyed_dictionary(bytes.fromhex(track.findtext('FieldsBlob'))).get('AngleId') == 'Audio 1')
+                          if track.findtext('Type') == '1' and
+                          read_keyed_dictionary(bytes.fromhex(track.findtext('FieldsBlob'))).get('AngleId') == 'Camera 1')
+        self.assertEqual(audio_lane.findtext('SubType'), '258')
         blob = audio_lane.find('FieldsBlob')
-        blob.text = bytes.fromhex(blob.text).replace('Audio 1'.encode('utf-16-be'), 'Audio 2'.encode('utf-16-be')).hex()
+        blob.text = bytes.fromhex(blob.text).replace('Camera 1'.encode('utf-16-be'), 'Camera 2'.encode('utf-16-be')).hex()
         with self.assertRaisesRegex(ValueError, 'multicam angle or lane channel'):
             _verify_graph(documents)
         broken = replace(child, tracks=(lane(video), lane(audio)))
@@ -563,6 +886,27 @@ class ResolveWriterTests(unittest.TestCase):
         with ZipFile(full) as archive:
             doc = ET.fromstring(archive.read('project.xml').replace(b'::', b'__'))
             self.assertEqual(len(doc.findall('TimelineHandleVec/Element')), 2)
+
+    def test_same_source_used_as_both_nest_and_switched_camera(self):
+        edit = self.project.sequences[0]
+        video = edit.tracks[0]
+        shot = replace(video.clips[0], id='shot', record_end=Time(3), source_out=Time(4))
+        child = replace(edit, id='child', is_multicam=True, tracks=(replace(video, id='inner', clips=(shot,)),))
+        source = MulticamSource('camera', child.name, (MulticamAngle('camera:angle:0', 'Wide'),), sequence_id='child')
+        nested = replace(video.clips[0], kind=ClipKind.NESTED_SEQUENCE, media_id=None, nested_sequence_id='child')
+        switched = replace(video.clips[0], id='switch', kind=ClipKind.MULTICAM, media_id=None,
+                           multicam_source_id='camera', selected_video_angle='camera:angle:0')
+        root = replace(edit, tracks=(replace(video, clips=(nested,)),
+                                     replace(video, id='other', index=1, clips=(switched,))))
+        project = replace(self.project, sequences=(root, child), multicam_sources=(source,), sync_groups=())
+        path = self.folder / 'mixed.drt'
+        write_resolve_project(project, path, allow_lossy=True)
+        result = read_resolve_project(path).project
+        self.assertEqual(sum(item.is_compound for item in result.sequences), 1)
+        self.assertEqual(sum(item.is_multicam for item in result.sequences), 1)
+        timeline, = [item for item in result.sequences if item.is_editorial]
+        self.assertEqual([track.clips[0].kind for track in timeline.tracks],
+                         [ClipKind.NESTED_SEQUENCE, ClipKind.MULTICAM])
 
     def test_nested_audio_keeps_explicit_stereo_and_rejects_unknown_outputs(self):
         edit = self.project.sequences[0]
@@ -596,7 +940,12 @@ class ResolveWriterTests(unittest.TestCase):
         motion = Transform(position=(EffectParameter('Position', '0.75:0.25'),), scale=(scale,))
         adjustment = Clip('layer', None, Time(0), Time(2), kind=ClipKind.ADJUSTMENT, transform=motion)
         title = Clip('title', None, Time(2), Time(3), kind=ClipKind.TITLE, title_text='Café + 🎬\r第二行', title_size=52)
+        block, = _effect_blocks(filters(title, edit.frame_rate).hex())
+        self.assertEqual(block[:3], [(1, 0, 48), (3, 0, 0), (7, 0, 0)])
+        self.assertEqual(len(block[3:]), 8)
         solid = Clip('black', None, Time(3), Time(4), kind=ClipKind.GENERATOR, instance_name='Black Video')
+        title = replace(title, transform=motion, title_center=(.29, .33), title_size=52.1)
+        solid = replace(solid, transform=motion)
         layer = replace(edit.tracks[0], id='layer-track', index=1, clips=(adjustment, title, solid))
         project = replace(self.project, sequences=(replace(edit, tracks=(*edit.tracks, layer)),))
         path = self.folder / 'graphics.drt'
@@ -605,7 +954,8 @@ class ResolveWriterTests(unittest.TestCase):
         overlay, text, black = next(track.clips for track in result.tracks if track.index == 1)
         self.assertEqual(overlay.transform.position[0].value, 0.25)
         self.assertEqual(overlay.transform.scale[1].keyframes[-1].value, 1.25)
-        self.assertEqual((text.title_text, text.title_size), (title.title_text, 52))
+        self.assertEqual(text.title_text, title.title_text)
+        self.assertAlmostEqual(text.title_size, 52.1, places=5)
         self.assertEqual(black.kind, ClipKind.GENERATOR)
 
     def test_native_transition_items_and_unknown_preset(self):
@@ -640,6 +990,29 @@ class ResolveWriterTests(unittest.TestCase):
                 self.assertEqual((item.findtext('Start'), item.findtext('Duration'), item.findtext('AlignmentType')),
                                  ('20', '8', '2'))
 
+    def test_custom_fade_keeps_asymmetric_subframe_audio_cut(self):
+        edit, = self.project.sequences
+        audio = edit.tracks[1]
+        point = Fraction(1) + Fraction(1, 48000)
+        first = replace(audio.clips[0], record_end=Time(point), source_out=Time(1 + point))
+        second = replace(audio.clips[0], id='next', record_start=Time(point), source_in=Time(1 + point))
+        start = Fraction(21, 24) + Fraction(1, 48000)
+        fade = Transition('Custom Fade', Time(start), Time(Fraction(29, 24)), alignment=Time(point - start),
+                          parameters=(EffectParameter('FadeShapeValue', .75),))
+        lane = replace(audio, clips=(first, second), transitions=(fade,))
+        project = replace(self.project, sequences=(replace(edit, tracks=(lane,)),), sync_groups=())
+        path = self.folder / 'fade.drt'
+        report = write_resolve_project(project, path, allow_lossy=True)
+        self.assertIn('Custom fade curves not reproduced: 1', review_summary(report.to_dict()))
+        self.assertIn('Transition boundaries rounded: 1', review_summary(report.to_dict()))
+        with ZipFile(path) as archive:
+            name, = [member for member in archive.namelist() if member.startswith('SeqContainer/')]
+            items = ET.fromstring(archive.read(name)).findall('.//Sm2TiTrack/Items/Element/*')
+            self.assertEqual([item.tag for item in items], ['Sm2TiAudioClip', 'Sm2TiTransition', 'Sm2TiAudioClip'])
+        restored = read_resolve_project(path).project.sequences[0].tracks[0].clips
+        for value in (restored[0].record_end, restored[1].record_start):
+            self.assertEqual(round(value.seconds * TICKS_PER_SECOND), point * TICKS_PER_SECOND)
+
     def test_missing_angle_inferred_only_for_one_populated_lane(self):
         edit = self.project.sequences[0]
         video = edit.tracks[0]
@@ -654,9 +1027,18 @@ class ResolveWriterTests(unittest.TestCase):
         path = self.folder / 'angle.drt'
         report = write_resolve_project(project, path, allow_lossy=True)
         self.assertTrue(any(issue.code == 'sole-angle' for issue in report.issues))
+        invalid = replace(cut, source_angle_index='7', angle_selection_error='Unavailable angle')
+        bad_root = replace(root, tracks=(replace(video, clips=(invalid,)),))
+        with self.assertRaisesRegex(ValueError, 'Invalid explicit multicam selection') as rejected:
+            write_resolve_project(replace(project, sequences=(bad_root, child)), self.folder / 'invalid.drt',
+                                  allow_lossy=True, review=True)
+        self.assertEqual(rejected.exception.details[0]['source_angle_index'], '7')
         ambiguous = replace(child, tracks=(camera(0), camera(1)))
-        with self.assertRaisesRegex(ValueError, 'Missing multicam video angle'):
+        with self.assertRaisesRegex(ValueError, 'Missing multicam video angle') as blocked:
             write_resolve_project(replace(project, sequences=(root, ambiguous)), self.folder / 'ambiguous.drt', allow_lossy=True)
+        detail, = blocked.exception.details
+        self.assertEqual(detail['populated_video_lanes'], [1, 2])
+        self.assertIsNone(detail['selected_angle'])
 
     def test_desktop_writes_reciprocal_links_and_preserves_source_trims(self):
         window = PremiereSolveWindow.__new__(PremiereSolveWindow)
@@ -672,11 +1054,16 @@ class ResolveWriterTests(unittest.TestCase):
                 self.assertEqual('Gallery.xml' in archive.namelist(), suffix == 'drp')
                 container, = [name for name in archive.namelist() if name.startswith('SeqContainer/')]
                 root = ET.fromstring(archive.read(container))
+                sequence, = [item for name in archive.namelist() if name.endswith('MpFolder.xml')
+                             for item in ET.fromstring(archive.read(name).replace(b'::', b'__')).iter('Sm2Sequence')]
+                metadata = read_keyed_dictionary(bytes.fromhex(sequence.findtext('FieldsBlob')))
+                verify_studio_model(metadata['FLStudioModelBA'], (1,))
                 video = root.find('.//Sm2TiVideoClip')
                 audio = root.find('.//Sm2TiAudioClip')
                 self.assertEqual(video.findtext('MediaRef'), audio.findtext('MediaRef'))
                 self.assertEqual(read_audio_selector_words(audio.findtext('VirtualAudioTrackBA')), (0x4002,))
                 for item, peer in ((video, audio), (audio, video)):
+                    self.assertEqual(struct.unpack('>Bd', bytes.fromhex(item.findtext('MediaTimemapBA'))), (2, 95 / 24))
                     payload = bytes.fromhex(item.findtext('FieldsBlob'))[9:]
                     for depth in range(3):
                         payload = next(value for key, kind, value in _fields(payload) if key == 1)
@@ -689,6 +1076,27 @@ class ResolveWriterTests(unittest.TestCase):
                 clip, = track.clips
                 self.assertEqual((clip.record_start.seconds, clip.record_end.seconds,
                                   clip.source_in.seconds, clip.source_out.seconds), (0, 2, 1, 3))
+
+    def test_discrete_track_index_matches_group_not_local_channel(self):
+        sequence, = self.project.sequences
+        video, audio = sequence.tracks
+        cut = replace(audio.clips[0], selected_audio_channels=(6,))
+        sequence = replace(sequence, tracks=(video, replace(audio, clips=(cut,))))
+        asset, = self.project.assets
+        channels = tuple(replace(asset.audio_channels[0], index=index) for index in range(8))
+        asset = replace(asset, audio_channel_count=8, audio_channels=channels, audio_sample_rate=96000,
+                        audio_frame_count=384000)
+        project = replace(self.project, assets=(asset,), sequences=(sequence,))
+        path = self.folder / 'discrete.drt'
+        write_resolve_project(project, path, allow_lossy=True)
+        with ZipFile(path) as archive:
+            documents = {name: ET.fromstring(archive.read(name).replace(b'::', b'__')) for name in archive.namelist()}
+        clip, = [item for document in documents.values() for item in document.iter('Sm2TiAudioClip')]
+        self.assertEqual(clip.findtext('MediaTrackIdx'), '6')
+        self.assertEqual(read_audio_selector_words(clip.findtext('VirtualAudioTrackBA')), (0x1c001,))
+        clip.find('MediaTrackIdx').text = '0'
+        with self.assertRaisesRegex(ValueError, 'audio track selection'):
+            _verify_graph(documents)
 
     def test_rejects_broken_graph_even_if_track_edits_are_unchanged(self):
         path = self.folder / 'graph.drt'
@@ -716,13 +1124,53 @@ class ResolveWriterTests(unittest.TestCase):
         linked.text = envelope(fields({1: fields({1: fields({21: 0})})})).hex()
         with self.assertRaisesRegex(ValueError, 'nonreciprocal'):
             _verify_graph(documents)
+        video = container.find('.//Sm2TiVideoClip/FieldsBlob')
+        previous = video.text
+        video.text = linked.text
+        identity = container.findtext('.//Sm2TiTrack/Sequence')
+        with self.assertRaisesRegex(ValueError, 'linked selection members'):
+            _verify_graph(documents, originals={identity: self.project.sequences[0]}, groups=self.project.sync_groups)
+        video.text = previous
         linked.text = original
+        for tag in ('Sm2TiAudioClip', 'Sm2TiVideoClip'):
+            mapping = container.find(f'.//{tag}/MediaTimemapBA')
+            original = mapping.text
+            mapping.text = struct.pack('>Bd', 2, 4).hex()
+            with self.assertRaisesRegex(ValueError, 'last source frame'):
+                _verify_graph(documents)
+            mapping.text = original
         container.find('.//MediaRef').text = container.get('DbId')
         with self.assertRaisesRegex(ValueError, 'placement media reference'):
             _verify_graph(documents)
         container.set('DbId', 'wrong-container')
         with self.assertRaisesRegex(ValueError, 'sequence container'):
             _verify_graph(documents)
+
+    def test_native_profiles_reject_role_geometry_track_and_cache_drift(self):
+        for suffix in ('drp', 'drt'):
+            path = self.folder / f'profile.{suffix}'
+            write_resolve_project(self.project, path, allow_lossy=True)
+            with ZipFile(path) as archive:
+                documents = {name: ET.fromstring(archive.read(name).replace(b'::', b'__')) for name in archive.namelist()}
+            sequence = next(root.find('.//Sm2Timeline/Sequence/Sm2Sequence') for root in documents.values()
+                            if root.find('.//Sm2Timeline') is not None)
+            audio = next(root.find('AudioTrackVec/Element/Sm2TiTrack') for root in documents.values()
+                         if root.tag == 'Sm2SequenceContainer')
+            blob = sequence.find('FieldsBlob')
+            settings = read_keyed_dictionary(bytes.fromhex(blob.text))
+            for element, changed, error in (
+                    (blob, dictionary(**settings, SequenceType=2).hex(), 'sequence role'),
+                    (blob, dictionary(**{**settings, 'FirstMainBusFormat': 1}).hex(), 'main bus'),
+                    (sequence.find('Resolution'), struct.pack('>QQ', 320, 240).hex(), 'output setup'),
+                    (audio.find('Type'), '0', 'track vector'),
+                    (audio.find('FieldsBlob'), dictionary(ExcludeTrackFromSequenceCaching=suffix == 'drp').hex(),
+                     'audio cache')):
+                with self.subTest(suffix=suffix, error=error):
+                    original = element.text
+                    element.text = changed
+                    with self.assertRaisesRegex(ValueError, error):
+                        _verify_graph(documents)
+                    element.text = original
 
     def test_drt_project_profile_and_independent_media_locators(self):
         path = self.folder / 'profile.drt'
@@ -801,9 +1249,9 @@ class ResolveWriterTests(unittest.TestCase):
         window = PremiereSolveWindow.__new__(PremiereSolveWindow)
         window.result_queue = Queue()
         edit = self.project.sequences[0]
-        other = replace(edit, id='other', frame_rate=Fraction(25), tracks=())
+        other = replace(edit, id='other', frame_rate=Fraction(12345, 997), tracks=())
         project = replace(self.project, sequences=(edit, other))
-        with patch('premieresolve.desktop._read_source_project', return_value=(project, ('private note',))):
+        with patch('premieresolve.desktop._read_source_project', return_value=(project, (SourceOmission('private note'),))):
             for attempt in range(2):
                 window._export_worker(self.source, self.folder, '')
                 kind, summary = window.result_queue.get_nowait()
@@ -818,6 +1266,8 @@ class ResolveWriterTests(unittest.TestCase):
                 self.assertEqual([sequence.name for sequence in restored.sequences], [edit.name])
                 feedback = Path(summary['feedback_path']).read_text()
                 self.assertIn('Timeline 1 only — DRP: written, import not verified', feedback)
+                self.assertIn('Source omissions: 1', feedback)
+                self.assertEqual(summary['reader_warnings'][summary['reader_omissions'][0]], 'private note')
                 self.assertIn('Timeline 1:', feedback)
                 self.assertIn('DRT: blocked: unsupported timeline frame rate', feedback)
                 for private in ('Café', 'Interview', 'Slate', 'private note', str(self.folder)):

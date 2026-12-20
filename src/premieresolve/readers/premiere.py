@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+from collections import Counter
 import base64
 import struct
 from dataclasses import dataclass, replace
@@ -10,7 +11,9 @@ import math
 from pathlib import Path, PureWindowsPath
 import xml.etree.ElementTree as ET
 
+from premieresolve.converters.report import SourceOmission
 from premieresolve.graphics import decode_source_text
+from premieresolve.timecode import frame_label
 from premieresolve.model import (
     AudioChannel,
     AudioBus,
@@ -129,6 +132,8 @@ def read_premiere_project(path: str | Path) -> PremiereReadResult:
     angles_by_source = {
         source.id: {angle.id for angle in source.angles} for source in multicams
     }
+    nested_ids = {clip.nested_sequence_id for parent in sequences for track in parent.tracks
+                  for clip in track.clips if clip.nested_sequence_id}
     for sequence_index, sequence in enumerate(sequences):
         tracks: list[Track] = []
         for track in sequence.tracks:
@@ -143,13 +148,17 @@ def read_premiere_project(path: str | Path) -> PremiereReadResult:
                     warnings.append(
                         f"Sequence {sequence.name!r}: multicam selected track is unavailable."
                     )
-                    clip = replace(clip, selected_video_angle=None)
+                    clip = replace(clip, selected_video_angle=None, angle_selection_error='Unavailable angle')
                 clips.append(clip)
             tracks.append(replace(track, clips=tuple(clips)))
-        sequences[sequence_index] = replace(sequence, tracks=tuple(tracks))
+        sequences[sequence_index] = replace(
+            sequence, tracks=tuple(tracks),
+            is_compound=(sequence.id in nested_ids or sequence.is_merged) and not sequence.is_multicam,
+        )
     sync_groups = _read_sync_groups(root, graph, warnings)
     bins = _read_bins(root, graph, media_by_id, sequences, warnings)
     _collect_source_media(root, graph, media_by_id, warnings)
+    masters = _read_master_metadata(root, graph, media_by_id, warnings)
     _recording_channels(root, media_by_id, sequences, warnings)
     project_record = graph.resolve(root.find("Project"))
     project_id = (
@@ -170,9 +179,56 @@ def read_premiere_project(path: str | Path) -> PremiereReadResult:
         sync_groups=tuple(sync_groups),
         native_format="prproj",
         native_version=root.get("Version"),
+        source_property_counts=tuple(sorted(Counter(element.tag for element in root.iter()).items())),
+        multi_source_masters=masters,
         source_version=premiere_fingerprint(fingerprint) if fingerprint else None,
     )
-    return PremiereReadResult(project, tuple(dict.fromkeys(warnings)))
+    return PremiereReadResult(_historical_sources(project), tuple(dict.fromkeys(warnings)))
+
+
+def _historical_sources(project):
+    """Record corroborated fallback identities before timeline selection or local relinking."""
+    assets = {asset.id: asset for asset in project.assets}
+    linked = {member for group in project.sync_groups for member in group.member_ids}
+    references = {}
+    for sequence in project.sequences:
+        for track in sequence.tracks:
+            if track.kind != 'video':
+                continue
+            for clip in track.clips:
+                asset = assets.get(clip.media_id)
+                if (not asset or not asset.path or not asset.frame_count or not asset.video_frame_rate
+                        or not clip.source_in or not clip.source_out or clip.time_map or clip.time_map_error
+                        or clip.source_out.in_rate(asset.video_frame_rate) > asset.frame_count):
+                    continue
+                key = (asset.path, clip.source_in.seconds, clip.source_out.seconds)
+                references.setdefault(key, set()).add((sequence.id, asset.id))
+
+    def identify(clip, sequence_id):
+        asset = assets.get(clip.media_id)
+        if (not asset or not asset.frame_count or not asset.video_frame_rate or not clip.instance_name
+                or not clip.source_in or not clip.source_out or clip.time_map or clip.time_map_error
+                or clip.id in linked or clip.source_out.in_rate(asset.video_frame_rate) <= asset.frame_count):
+            return clip
+        candidates = {}
+        for path in asset.previous_paths:
+            if (not (Path(path).is_absolute() or PureWindowsPath(path).is_absolute())
+                    or PureWindowsPath(path).name.casefold() != clip.instance_name.casefold()):
+                continue
+            for owner, identity in references.get((path, clip.source_in.seconds, clip.source_out.seconds), ()):
+                candidate = assets[identity]
+                shared = (set(asset.previous_paths) & set(candidate.previous_paths)) - {path}
+                if (owner == sequence_id or not candidate.width or not candidate.height or candidate.start_time is None or
+                        not any(Path(other).is_absolute() or PureWindowsPath(other).is_absolute() for other in shared)):
+                    continue
+                candidates[identity] = candidate
+        if len(candidates) == 1:
+            return replace(clip, historical_media_id=next(iter(candidates)))
+        return clip
+
+    return replace(project, sequences=tuple(replace(sequence, tracks=tuple(
+        replace(track, clips=tuple(identify(clip, sequence.id) for clip in track.clips))
+        if track.kind == 'video' else track for track in sequence.tracks)) for sequence in project.sequences))
 
 
 def _read_audio_buses(
@@ -224,8 +280,13 @@ def _read_audio_buses(
                 warnings.append(
                     f"Sequence {sequence_name!r} master bus channel layout is unknown"
                 )
+            output_type = panner.findtext('DefaultPannerOutputChannelType') if panner is not None else None
+            layout_kind = {'1': 'stereo', '3': 'multichannel'}.get(output_type)
+            if output_type not in (None, '1', '3'):
+                layout_kind = f'premiere:{output_type}'
             bus = AudioBus(
                 id=bus_id,
+                layout_kind=layout_kind,
                 name=f"{sequence_name} Main",
                 channel_layout=tuple(
                     label if label is not None else f"channel-{index + 1}"
@@ -280,25 +341,43 @@ def _audio_effects(owner, graph, warnings, location):
 
 def _direct_patch(track, graph, previous=None):
     panner = graph.resolve(track.find('AudioTrack/Panner'))
-    if panner is None or panner.tag != 'StereoTo16ChannelPanProcessor':
+    if panner is None:
         return (), None
     processor = panner.find('DirectPanProcessor')
+    if panner.tag == 'StereoToStereoPanProcessor':
+        component = panner.find('PanProcessor/AudioComponent')
+        if component is None or _parse_audio_channel_labels(component.findtext('AudioChannelLayout'), [], '') != ('100', '101'):
+            return (), None
+        control = graph.resolve(component.find('Component/Params/Param'))
+        if control is None or control.findtext('Name') != 'Balance' or control.findtext('Keyframes'):
+            return (), None
+        try:
+            current = float(control.findtext('CurrentValue') or '')
+            initial = float((control.findtext('StartKeyframe') or '').split(',')[1])
+        except (ValueError, IndexError):
+            return (), None
+        if initial == current and 0 <= current <= 1:
+            return ((0, (0,)), (1, (1,))), current
+        return (), None
     if processor is None:
         return (), None
     try:
         rows = json.loads(processor.findtext('Matrix') or 'null')
-        if not isinstance(rows, list) or len(rows) != 2:
+        if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
             return (), None
         matrix = []
         for channel, outputs in rows:
-            if (type(channel) is not int or channel not in (0, 1) or not isinstance(outputs, list)
-                    or any(type(output) is not int or not 0 <= output < 32 for output in outputs)):
+            if (type(channel) is not int or not 0 <= channel < 64 or not isinstance(outputs, list)
+                    or any(type(output) is not int or not 0 <= output < 64 for output in outputs)
+                    or len(set(outputs)) != len(outputs)):
                 return (), None
             matrix.append((channel, tuple(outputs)))
-        if len({channel for channel, outputs in matrix}) != 2:
+        if len({channel for channel, outputs in matrix}) != len(rows):
             return (), None
     except (TypeError, ValueError):
         return (), None
+    if {channel for channel, outputs in matrix} != {0, 1}:
+        return tuple(matrix), None
     parameter = graph.resolve(processor.find('PanProcessor/AudioComponent/Component/Params/Param'))
     balance = None
     if (parameter is not None and parameter.findtext('Name') == 'Balance'
@@ -316,6 +395,44 @@ def _direct_patch(track, graph, previous=None):
         except (ValueError, IndexError):
             pass
     return tuple(matrix), balance
+
+
+def _read_master_metadata(root, graph, assets, warnings):
+    formats = {}
+    masters = []
+    for master in root.findall('MasterClip'):
+        logging = graph.resolve(master.find('LoggingInfo'))
+        code = _integer(logging.findtext('TimecodeFormat')) if logging is not None else None
+        members = {}
+        for reference in master.findall('Clips/Clip'):
+            holder = graph.resolve(reference)
+            if holder is None or holder.tag not in ('VideoClip', 'AudioClip'):
+                continue
+            reference = holder.find('Clip/Source')
+            if reference is None or not (reference.get('ObjectRef') or reference.get('ObjectURef')):
+                continue
+            source = graph.resolve(reference)
+            media = graph.resolve(source.find('MediaSource/Media')) if source is not None else None
+            if media is not None:
+                identity = _stable_object_id(media)
+                if identity in assets:
+                    members[identity] = None
+                if holder.tag == 'VideoClip' and code is not None:
+                    formats.setdefault(identity, set()).add(code)
+        if len(members) > 1:
+            masters.append((_stable_object_id(master), tuple(members)))
+    for identity, codes in formats.items():
+        if identity not in assets:
+            continue
+        if len(codes) == 1:
+            assets[identity] = replace(assets[identity], timecode_format=next(iter(codes)))
+        else:
+            warnings.append(f'Conflicting timecode formats for source {identity}: {sorted(codes)}')
+    return tuple(masters)
+
+
+def _track_flag(element, path):
+    return {'true': True, '1': True, 'false': False, '0': False}.get(element.findtext('ClipTrack/Track/' + path))
 
 
 def _read_sequences(
@@ -338,6 +455,7 @@ def _read_sequences(
             continue
         track_list: list[Track] = []
         master_effects = ()
+        audio_output_count = None
         timebase: int | None = None
         width = height = 0
         groups = sequence_element.findall("TrackGroups/TrackGroup")
@@ -356,6 +474,9 @@ def _read_sequences(
                     width, height = rectangle
             kind = "video" if group_type == "VideoTrackGroup" else "audio"
             if kind == "audio":
+                declared = _integer(group.findtext('NumAdaptiveChannels'))
+                if declared and 1 <= declared <= 64:
+                    audio_output_count = declared
                 master = graph.resolve(group.find('MasterTrack'))
                 if master is not None:
                     master_effects = _audio_effects(master.find('AudioTrack'), graph, warnings, 'Master audio')
@@ -368,10 +489,26 @@ def _read_sequences(
             ):
                 track_element = graph.resolve(track_ref)
                 if track_element is None:
+                    warnings.append(SourceOmission(
+                        f"Sequence {sequence_element.findtext('Name')!r}: missing {kind} track {track_ref.attrib!r}"))
                     continue
                 track_index = _integer(track_ref.get("Index"), track_position)
                 previous = track_list[-1] if track_list and track_list[-1].index == track_index - 1 else None
                 matrix, balance = _direct_patch(track_element, graph, previous) if kind == 'audio' else ((), None)
+                balance_error = None
+                balance_control = None
+                if kind == 'audio' and balance is None:
+                    panner = graph.resolve(track_element.find('AudioTrack/Panner'))
+                    if panner is not None:
+                        for reference in panner.findall('.//Component/Params/Param'):
+                            control = graph.resolve(reference)
+                            if control is not None and control.findtext('Name') == 'Balance':
+                                balance_error = 'Animated balance' if control.findtext('Keyframes') else 'Unreadable balance'
+                                balance_control = _read_effect_parameter(control, warnings, f'Audio track {track_index + 1}')
+                                current = control.findtext('CurrentValue')
+                                if current is not None and balance_control is not None:
+                                    balance_control = replace(balance_control, current_value=_parse_parameter_value(current))
+                                break
                 inserts = _audio_effects(track_element.find('AudioTrack'), graph, warnings,
                                          f'Audio track {track_index + 1}') if kind == 'audio' else ()
                 fader_mute = any(effect.enabled and effect.native_identifier == 'AudioFader'
@@ -392,6 +529,11 @@ def _read_sequences(
                         index=track_index,
                         direct_audio_matrix=matrix,
                         static_balance=balance,
+                        balance_error=balance_error,
+                        balance_control=balance_control,
+                        locked=_track_flag(track_element, 'IsLocked'),
+                        sync_locked=_track_flag(track_element, 'IsSyncLocked'),
+                        targeted=_track_flag(track_element, 'Node/Properties/MZ.TrackTargeted'),
                         audio_effects=inserts,
                         name=track_element.findtext("ClipTrack/Track/Node/Properties/MZ.TrackName")
                         or f"{kind.title()} {track_index + 1}",
@@ -412,6 +554,17 @@ def _read_sequences(
             )
             continue
         frame_rate = Fraction(TICKS_PER_SECOND, timebase)
+        track_list = [replace(track, clips=tuple(_title_geometry(clip, width, height) for clip in track.clips))
+                      if any(clip.kind == ClipKind.TITLE for clip in track.clips) else track for track in track_list]
+        display = _integer(sequence_element.findtext('Node/Properties/MZ.Sequence.VideoTimeDisplayFormat'))
+        zero = _time_from_ticks(sequence_element.findtext('Node/Properties/MZ.ZeroPoint'))
+        label = None
+        if display in (102, 103, 106, 107):
+            expected = Fraction(30000 if display in (102, 103) else 60000, 1001)
+            if frame_rate == expected:
+                label = frame_label(round(zero.in_rate(frame_rate)) if zero else 0, frame_rate, drop=display in (102, 106))
+            else:
+                warnings.append(f'Sequence display format {display} conflicts with rate {frame_rate}')
         sequences.append(
             Sequence(
                 id=sequence_element.get("ObjectUID") or "",
@@ -421,6 +574,7 @@ def _read_sequences(
                 height=height,
                 tracks=tuple(track_list),
                 master_audio_effects=master_effects,
+                audio_output_count=audio_output_count,
                 markers=_read_markers(
                     sequence_element,
                     graph,
@@ -428,12 +582,35 @@ def _read_sequences(
                     sequence_element.findtext("Name") or "Sequence",
                 ),
                 is_multicam=sequence_element.get("ObjectUID") in multicam_sequence_ids,
-                zero_point=_time_from_ticks(
-                    sequence_element.findtext("Node/Properties/MZ.ZeroPoint")
-                ),
+                zero_point=zero,
+                video_display_format=display,
+                is_merged=sequence_element.findtext('Node/Properties/BE.Sequence.IsMergedClip') in ('true', '1'),
+                start_timecode=label,
             )
         )
     return sequences
+
+
+def _title_geometry(clip, width, height):
+    if clip.kind != ClipKind.TITLE or not clip.title_text:
+        return clip
+    text = [effect for effect in clip.effects if effect.enabled and effect.native_identifier == 'AE.ADBE Text']
+    if len(text) != 1:
+        return clip
+    controls = {param.parameter_id: param for param in text[0].parameters}
+    if not {3, 4} <= controls.keys() or any(controls[index].keyframes for index in (3, 4)):
+        return clip
+    try:
+        horizontal, vertical = map(float, str(controls[3].value).split(':'))
+        size = float(controls[4].value)
+    except (ValueError, TypeError):
+        return clip
+    if not (1 <= size <= 2000 and math.isfinite(horizontal) and math.isfinite(vertical)):
+        return clip
+    lines = clip.title_text.splitlines()
+    columns = max(1, max(map(len, lines), default=1))
+    center = (horizontal + columns * size * .3 / width, vertical - (.35 - (len(lines) - 1) * .6) * size / height)
+    return replace(clip, title_size=size, title_center=center)
 
 
 def _read_transitions(track: ET.Element, graph: _ObjectGraph, warnings: list[str]) -> tuple[Transition, ...]:
@@ -444,7 +621,7 @@ def _read_transitions(track: ET.Element, graph: _ObjectGraph, warnings: list[str
         start = _time_from_ticks(core.findtext("TrackItem/Start", "0")) if core is not None else None
         end = _time_from_ticks(core.findtext("TrackItem/End")) if core is not None else None
         if core is None or start is None or end is None or end.seconds <= start.seconds:
-            warnings.append(f"Skipped transition {reference.get('ObjectRef')!r} with invalid timing")
+            warnings.append(SourceOmission(f"Skipped transition {reference.get('ObjectRef')!r} with invalid timing"))
             continue
         identifier = core.findtext("MatchName")
         parameters = []
@@ -691,7 +868,7 @@ def _read_markers(
                 raise ValueError("marker payload is not an object")
             start_ticks = int(data["mStartTime"]["ticks"])
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
-            warnings.append(f"{owner_name}: skipped a marker with unsupported data")
+            warnings.append(SourceOmission(f"{owner_name}: skipped a marker with unsupported data"))
             continue
         duration_value = data.get("mDuration")
         duration = None
@@ -703,8 +880,11 @@ def _read_markers(
                 duration = Time(Fraction(duration_ticks, TICKS_PER_SECOND))
             except (TypeError, ValueError):
                 warnings.append(f"{owner_name}: marker duration is invalid")
+        extra = {key: value for key, value in data.items() if key not in
+                 ('mName', 'mStartTime', 'mDuration', 'mComment', 'mColor')}
         markers.append(
             Marker(
+                custom_data=json.dumps({'DVAMarker': extra}, ensure_ascii=False, separators=(',', ':')) if extra else None,
                 time=Time(Fraction(start_ticks), Fraction(TICKS_PER_SECOND)),
                 name=str(data.get("mName", "")),
                 color=_marker_color(data),
@@ -864,11 +1044,11 @@ def _read_effect_parameter(
             continue
         fields = encoded.split(",")
         if len(fields) < 2:
-            warnings.append(f"{owner_name}: skipped malformed keyframe for {name!r}")
+            warnings.append(SourceOmission(f"{owner_name}: skipped malformed keyframe for {name!r}"))
             continue
         time_ticks = _integer(fields[0])
         if time_ticks is None:
-            warnings.append(f"{owner_name}: skipped keyframe with invalid time for {name!r}")
+            warnings.append(SourceOmission(f"{owner_name}: skipped keyframe with invalid time for {name!r}"))
             continue
         keyframes.append(
             Keyframe(
@@ -902,6 +1082,54 @@ def _parse_parameter_value(value: str) -> int | float | str:
         return value
 
 
+def _read_time_map(core, graph, source_in, source_out, duration, warnings, location):
+    if core is None:
+        return ()
+    remap = graph.resolve(core.find('TimeRemapping'))
+    speed = Fraction(core.findtext('PlaybackSpeed', '1'))
+    if remap is None and speed == 1:
+        return ()
+    if source_in is None or source_out is None or duration <= 0:
+        raise ValueError(f'{location}: retime requires a source range')
+    start, end = source_in.seconds, source_out.seconds
+    if remap is None:
+        if speed == 0:
+            return ((Fraction(0), start), (duration, start))
+        if abs(abs(end - start) - duration * abs(speed)) > Fraction(1, TICKS_PER_SECOND):
+            raise ValueError(f'{location}: playback speed conflicts with source range')
+        if speed < 0:
+            start, end = max(start, end), min(start, end)
+        elif start > end:
+            raise ValueError(f'{location}: positive speed with descending source range')
+        return ((Fraction(0), start), (duration, end))
+    parameter = graph.resolve(remap.find('Keyframes'))
+    if speed != 1 or parameter is None or parameter.tag != 'TimeComponentParam':
+        raise ValueError(f'{location}: unsupported combined time controls')
+    points = []
+    for entry in (parameter.findtext('Keyframes') or '').split(';'):
+        if not entry.strip():
+            continue
+        values = entry.split(',')
+        if len(values) < 3 or values[2] not in ('0', '6') or any(Fraction(value) for value in values[3:] if value):
+            raise ValueError(f'{location}: unsupported retime interpolation')
+        time = Fraction(int(values[0]), TICKS_PER_SECOND) - start
+        position = Fraction(values[1]).limit_denominator(TICKS_PER_SECOND)
+        if points and time <= points[-1][0]:
+            raise ValueError(f'{location}: unordered retime keys')
+        points.append((time, position))
+    if not points or points[0][0] > 0 or points[-1][0] < 0:
+        raise ValueError(f'{location}: missing retime origin')
+    visible = [(time, value) for time, value in points if 0 <= time <= duration]
+    for (left, first), (right, last) in zip(points, points[1:]):
+        for boundary in (0, duration):
+            if left < boundary < right:
+                visible.append((boundary, first + (last - first) * (boundary - left) / (right - left)))
+    if points[-1][0] < duration:
+        visible.append((duration, points[-1][1]))
+    warnings.append(f'{location}: time remapping uses linear segments; check speed transitions.')
+    return tuple(sorted(visible))
+
+
 def _read_track_clips(
     track: ET.Element,
     kind: str,
@@ -917,29 +1145,33 @@ def _read_track_clips(
     item_refs = track.findall("ClipTrack/ClipItems/TrackItems/TrackItem")
     for item_index, item_ref in enumerate(item_refs):
         item = graph.resolve(item_ref)
+        location = f'{sequence_name} {kind} track {track_index + 1} item {item_ref.attrib!r}'
         if item is None:
+            warnings.append(SourceOmission(f'{location}: unresolved track item'))
             continue
         clip_track = item.find("ClipTrackItem")
         timeline = None if clip_track is None else clip_track.find("TrackItem")
         if timeline is None:
-            warnings.append(f"{sequence_name} {kind} track {track_index + 1}: skipped an unknown track item")
+            warnings.append(SourceOmission(f'{location}: skipped an unknown track item'))
             continue
         start = _integer(timeline.findtext("Start"))
-        if start is None:
+        if timeline.find('Start') is None:
             start = 0
         end = _integer(timeline.findtext("End"))
-        if end is None or end <= start:
-            warnings.append(f"{sequence_name} {kind} track {track_index + 1}: skipped a track item with invalid timing")
+        if start is None or end is None or end <= start:
+            warnings.append(SourceOmission(f'{location}: skipped a track item with invalid timing'))
             continue
         subclip = graph.resolve(None if clip_track is None else clip_track.find("SubClip"))
         if subclip is None:
-            warnings.append(f"{sequence_name} {kind} track {track_index + 1}: skipped a track item without a subclip")
+            warnings.append(SourceOmission(f'{location}: skipped a track item without a subclip'))
             continue
         source_clip = graph.resolve(subclip.find("Clip"))
         core = None if source_clip is None else source_clip.find("Clip")
         master_clip = graph.resolve(subclip.find("MasterClip"))
         master_id = _stable_object_id(master_clip) if master_clip is not None else ""
-        clip_multicam = "" if core is None else (core.findtext("IsMulticam") or "").casefold()
+        clip_multicam = None if core is None else core.findtext('IsMulticam')
+        if clip_multicam is not None:
+            clip_multicam = clip_multicam.strip().casefold()
         master_multicam = (
             "" if master_clip is None
             else (master_clip.findtext("Node/Properties/Source.Monitor.Multicam.Enabled") or "").casefold()
@@ -947,7 +1179,7 @@ def _read_track_clips(
         multicam_source_id = master_id if (
             master_id in multicam_master_ids
             and (clip_multicam in {"true", "1"} or (
-                not clip_multicam and master_multicam in {"true", "1"}
+                clip_multicam is None and master_multicam in {"true", "1"}
             ))
         ) else None
         unresolved_multicam = (
@@ -1013,9 +1245,7 @@ def _read_track_clips(
         record_start = _time_from_ticks(str(start))
         record_end = _time_from_ticks(str(end))
         if record_start is None or record_end is None:
-            warnings.append(
-                f"{sequence_name} {kind} track {track_index + 1}: skipped an item with invalid timing"
-            )
+            warnings.append(SourceOmission(f'{location}: skipped an item with invalid timing'))
             continue
         clip_id = _stable_object_id(item) or f"{sequence_name}:{kind}:{track_index}:{item_index}"
         selected_angle = None
@@ -1042,18 +1272,40 @@ def _read_track_clips(
                     channels.clear()
                     break
                 channels.append(index)
+        source_angle = core.findtext('SelectedTrackIndex') if core is not None and kind == 'video' else None
+        mode = None
+        angle_error = None
+        if clip_multicam in {'false', '0'}:
+            mode = 'disabled'
+        elif clip_multicam in {'true', '1'}:
+            mode = 'explicit'
+        elif multicam_source_id:
+            mode = 'inherited'
+        elif clip_multicam is not None:
+            mode = 'invalid'
+            angle_error = 'Invalid multicam flag'
         if multicam_source_id and kind == "video" and core is not None:
-            selected_index = _integer(core.findtext("SelectedTrackIndex"))
+            selected_index = _integer(source_angle)
             if selected_index is not None and selected_index >= 0:
                 selected_angle = f"{multicam_source_id}:angle:{selected_index}"
+            elif source_angle is not None:
+                angle_error = 'Invalid angle index'
         location = f"{sequence_name} clip {name!r}"
+        time_map_error = None
+        try:
+            time_map = _read_time_map(core, graph, source_in, source_out, record_end.seconds - record_start.seconds,
+                                      warnings, location)
+        except (ValueError, ZeroDivisionError) as exc:
+            time_map = ()
+            time_map_error = str(exc)
+            warnings.append(f'{location}: unreadable time map: {exc}')
         if kind == 'audio':
             effects, transform = _audio_effects(clip_track, graph, warnings, location), None
         else:
             effects, transform = _read_clip_effects(item, graph, warnings, location)
         title_text = None
         if path == "1196574294":
-            title_text = next((parameter.value for effect in effects if effect.native_identifier == "AE.ADBE Text"
+            title_text = next((parameter.value for effect in effects if effect.enabled and effect.native_identifier == "AE.ADBE Text"
                                for parameter in effect.parameters if parameter.name == "Source Text"), None)
             if title_text:
                 clip_kind = ClipKind.TITLE
@@ -1066,7 +1318,13 @@ def _read_track_clips(
                 record_end=record_end,
                 source_in=source_in,
                 source_out=source_out,
+                time_map=time_map,
+                reverse_exclusive_trim=bool(time_map and core.find('TimeRemapping') is None
+                                            and time_map[0][1] > time_map[-1][1]),
+                time_map_error=time_map_error,
+                time_interpolation=_integer(source_clip.findtext('TimeInterpolationType')) if source_clip is not None else None,
                 selected_video_angle=selected_angle,
+                multicam_mode=mode, source_angle_index=source_angle, angle_selection_error=angle_error,
                 selected_audio_channels=tuple(channels) if media_id else (),
                 sequence_output_channels=tuple(channels) if nested_sequence_id or multicam_source_id else (),
                 audio_gain_db=gain_db,
@@ -1090,16 +1348,6 @@ def _read_track_clips(
                 title_text=title_text,
             )
         )
-        if multicam_source_id is not None:
-            warnings.append(
-                f"{sequence_name} {kind} track {track_index + 1} clip {name!r}: "
-                "multicam angle mapping is experimental and audio routing is not yet decoded"
-            )
-        if kind == "audio":
-            warnings.append(
-                f"{sequence_name} audio track {track_index + 1} clip {name!r}: "
-                "track routing and sync outside linked track-item groups are not yet decoded"
-            )
     return clips
 
 
@@ -1133,11 +1381,21 @@ def _read_bins(
         if item_id is None:
             warnings.append("A Premiere bin has no stable object identifier")
             return None
-        name = item_name(item)
+        smart = item.tag == 'SmartBinProjectItem'
+        base = item.find('BinProjectItem') if smart else None
+        if base is None:
+            base = item
+        name = item_name(base)
+        rule = None
+        if smart:
+            definition = item.find('QueryDefinition')
+            if definition is not None and (definition.get('ObjectRef') or definition.get('ObjectURef')):
+                definition = graph.resolve(definition)
+            rule = ET.tostring(definition if definition is not None else item, encoding='unicode')
         child_assets: list[str] = []
         child_sequences: list[str] = []
         child_bins: list[str] = []
-        container = item.find("ProjectItemContainer/Items")
+        container = base.find("ProjectItemContainer/Items")
         if container is not None:
             for child_ref in container.findall("Item"):
                 child = graph.resolve(child_ref)
@@ -1173,6 +1431,7 @@ def _read_bins(
                 asset_ids=tuple(child_assets),
                 sequence_ids=tuple(child_sequences),
                 bin_ids=tuple(child_bins),
+                search_rule_xml=rule,
             )
         )
         return item_id
@@ -1304,6 +1563,22 @@ def _stream_count(stream: ET.Element | None) -> int | None:
     return duration // period
 
 
+def _video_description(stream):
+    if stream is None:
+        return None, None
+    number = _integer(stream.findtext('CodecType'))
+    codec = None
+    if number is not None and 0 <= number < 2**32:
+        code = number.to_bytes(4, 'big')
+        if all(32 <= byte <= 126 for byte in code) and code.strip() not in (b'', b'UNKN'):
+            codec = code.decode('ascii')
+    try:
+        profile = json.loads(stream.findtext('OriginalColorSpace') or '{}')['baseColorProfile']['colorProfileName']
+    except (ValueError, TypeError, KeyError):
+        profile = None
+    return codec, profile if isinstance(profile, str) and profile else None
+
+
 def _media_asset(
     media: ET.Element,
     graph: _ObjectGraph,
@@ -1312,6 +1587,7 @@ def _media_asset(
 ) -> MediaAsset:
     path = _media_path(media)
     video_stream = graph.resolve(media.find("VideoStream"))
+    codec, profile = _video_description(video_stream)
     frame_ticks = (
         None
         if video_stream is None
@@ -1362,8 +1638,14 @@ def _media_asset(
             warnings.append(f'Media {name!r}: shared A/V duration rounded to nearest audio sample')
     return MediaAsset(
         id=_stable_object_id(media),
+        previous_paths=tuple(dict.fromkeys(field.text for field in media
+            if field.tag.startswith('MediaFileHistory') and field.text)),
+        previous_filenames=tuple(dict.fromkeys(PureWindowsPath(field.text).name for field in media
+            if field.tag.startswith('MediaFileHistory') and field.text and PureWindowsPath(field.text).name)),
         start_time=start.seconds if start is not None else None,
         frame_count=_stream_count(video_stream),
+        video_codec=codec,
+        video_color_profile=profile,
         audio_frame_count=samples,
         name=name,
         path=path,

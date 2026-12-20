@@ -242,7 +242,7 @@ def _validate_clip(
             warnings,
         )
     if clip.source_in is not None and clip.source_out is not None:
-        if clip.source_out.seconds <= clip.source_in.seconds:
+        if clip.source_out.seconds <= clip.source_in.seconds and not clip.time_map:
             errors.append(
                 ValidationIssue(
                     "invalid-source-range",

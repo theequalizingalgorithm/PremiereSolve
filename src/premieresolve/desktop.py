@@ -17,6 +17,7 @@ import traceback
 
 from premieresolve import __version__
 from premieresolve.backend import build_backend
+from premieresolve.converters.report import SourceOmission
 from premieresolve.converters.resolve_feedback import feedback_text, review_summary
 from premieresolve.detect import detect_format
 from premieresolve.formats import ProjectFormat
@@ -101,6 +102,10 @@ class PremiereSolveWindow:
         self.media_folder = tk.StringVar()
         self.media_roots: list[str] = []
         self.lut_overrides: dict[str, str] = {}
+        self.include_inventory = tk.BooleanVar(root)
+        self.review_luts = tk.BooleanVar(root)
+        self._banner_level = self._banner_target = 0.0
+        self._banner_timer = None
         self.media_menu = tk.Menu(self.root, tearoff=False)
         self.status = tk.StringVar(value="Choose a project to start.")
         self.result_queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -117,7 +122,7 @@ class PremiereSolveWindow:
         self.canvas.bind("<Destroy>", self._cancel_timers)
 
     def _cancel_timers(self, event):
-        for timer in (self._poll_timer, self._progress_timer, self._resize_timer):
+        for timer in (self._poll_timer, self._progress_timer, self._resize_timer, self._banner_timer):
             if timer is not None:
                 self.root.after_cancel(timer)
 
@@ -146,8 +151,18 @@ class PremiereSolveWindow:
         self.media_button = GlassButton(self.canvas, "Add folder", self._browse_media)
         self.export_button = GlassButton(self.canvas, "Export project  →", self._start_export,
                                          accent=True, state="disabled")
-        self.inventory_button = GlassButton(self.canvas, "Media inventory", self._start_inventory)
-        self.lut_button = GlassButton(self.canvas, "Link LUTs", self._start_luts, state="disabled")
+        self.tools = tk.Menu(self.root, tearoff=False, background="#162442", foreground=TEXT,
+                             activebackground="#284f77", activeforeground=CYAN)
+        self.tools.add_command(label="Inspect source media…", command=self._start_inventory, state="disabled")
+        self.tools.add_command(label="Assign color LUTs…", command=self._start_luts, state="disabled")
+        self.tools_button = GlassButton(self.canvas, "Tools  ▾", self._show_tools)
+        style.layout("Option.TCheckbutton", [("Checkbutton.label", {"sticky": "nswe"})])
+        style.configure("Option.TCheckbutton", anchor="center", foreground=MUTED, font=(FONT, -13), padding=0)
+        style.map("Option.TCheckbutton", foreground=[("disabled", "#8195b2"), ("active", CYAN), ("selected", TEXT)])
+        self.inventory_option = self._option("Include media list", self.include_inventory,
+            "Adds original paths and timeline usage to the private report. No media is copied.")
+        self.lut_option = self._option("Review LUTs first", self.review_luts,
+            "Review or replace color lookups before export. Automatic matching runs either way.")
         self.open_button = GlassButton(self.canvas, "Open folder", self._open_export_folder, state="disabled")
         self.fields = []
         for value in (self.destination, self.media_folder):
@@ -181,16 +196,64 @@ class PremiereSolveWindow:
             self.browse_button.dnd_bind("<<Drop>>", self._on_drop)
         self.canvas.bind("<Configure>", self._resize)
         self.canvas.bind("<Motion>", self._hover)
+        self.canvas.bind("<Leave>", lambda event: self._highlight_banner(False))
+        self.browse_button.bind("<Enter>", lambda event: self._highlight_banner(not self.busy), add=True)
+        self.browse_button.bind("<Leave>", lambda event: self._highlight_banner(False), add=True)
         self.canvas.bind("<ButtonRelease-1>", self._choose_from_banner)
         self.status.trace_add("write", self._update_status)
         self.root.bind("<Command-o>" if sys.platform == "darwin" else "<Control-o>",
                        lambda event: self._browse_input() if not self.busy else None)
 
+    def _show_tools(self):
+        try:
+            self.tools.tk_popup(self.tools_button.winfo_rootx(), self.tools_button.winfo_rooty() + 38)
+        finally:
+            self.tools.grab_release()
+
+    def _option(self, label, variable, hint):
+        from premieresolve.glass import GlassCheck
+        control = GlassCheck(self.canvas, label, variable)
+        for event in ("<Enter>", "<FocusIn>"):
+            control.bind(event, lambda event: self.canvas.itemconfigure("empty", text=hint), add=True)
+        for event in ("<Leave>", "<FocusOut>"):
+            control.bind(event, lambda event: self.canvas.itemconfigure("empty", text=self._empty_hint), add=True)
+        return control
+
+    _empty_hint = "Export details will appear here. Hover over an option to learn more."
+
     def _inside_banner(self, event):
         return not self.busy and 32 <= event.x <= self.canvas.winfo_width() - 32 and 84 <= event.y <= 282
 
     def _hover(self, event):
-        self.canvas.configure(cursor="hand2" if self._inside_banner(event) else "arrow")
+        inside = self._inside_banner(event)
+        self.canvas.configure(cursor="hand2" if inside else "arrow")
+        self._highlight_banner(inside)
+
+    def _highlight_banner(self, active):
+        self._banner_target = float(active)
+        if self._banner_timer is None and self._banner_level != self._banner_target:
+            self._animate_banner()
+
+    def _animate_banner(self):
+        self._banner_timer = None
+        self._banner_level += (self._banner_target - self._banner_level) * .22
+        if abs(self._banner_target - self._banner_level) < .01:
+            self._banner_level = self._banner_target
+        else:
+            self._banner_timer = self.root.after(16, self._animate_banner)
+        self._banner_indicator(max(760, self.canvas.winfo_width()))
+
+    def _banner_indicator(self, width):
+        self.canvas.delete("indicator")
+        level = self._banner_level
+        center = width - 87
+        radius = 21 + level * 4
+        color = '#%02x%02x%02x' % (round(115 + 100 * level), round(186 + 61 * level), 255)
+        self.canvas.create_oval(center - radius, 183 - radius, center + radius, 183 + radius,
+                                outline=color, width=1 + level, tags="indicator")
+        offset = level * 4
+        self.canvas.create_line(center - 7 + offset, 190 - offset, center + 7 + offset, 176 - offset,
+                                arrow="last", arrowshape=(9, 10, 4), width=2, fill=color, tags="indicator")
 
     def _choose_from_banner(self, event):
         if self._inside_banner(event):
@@ -227,6 +290,7 @@ class PremiereSolveWindow:
         self._text(self.canvas.bbox(title)[2] + 12, 44, f"v{__version__}", 13, MUTED)
         self.canvas.create_oval(width - 190, 38, width - 182, 46, fill="#65ecc0", outline="")
         self._text(width - 172, 42, "Local processing", 14, MUTED)
+        self.tools_button.place_on(image, width - 309, 25, 98, 34)
         self._banner(width)
         self.browse_button.place_on(image, 62, 214, 165, 42)
         for row, (label, button) in enumerate((("Destination", self.folder_button), ("Media folders", self.media_button))):
@@ -240,11 +304,13 @@ class PremiereSolveWindow:
         self.export_button.place_on(image, width - 252, 448, 196, 46)
         self._text(58, 471, "", 14, MUTED, width=width - 330, tags="status")
         self._update_status()
-        self._text(58, 558, "Activity", 18, bold=True)
-        self.lut_button.place_on(image, width - 490, 540, 114, 36)
-        self.inventory_button.place_on(image, width - 360, 540, 164, 36)
+        self._text(58, 558, "Options", 17, bold=True)
+        self.inventory_option.place_on(image, 156, 541, 184, 34)
+        self.lut_option.place_on(image, 352, 541, 180, 34)
+        if self._format not in (ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE):
+            self.lut_option.place_forget()
         self.open_button.place_on(image, width - 184, 540, 128, 36)
-        self._text(58, 602, "Export details and media reports will appear here.", 14, MUTED, tags="empty")
+        self._text(58, 602, self._empty_hint, 14, MUTED, tags="empty", width=width - 116)
         if self.output.get("1.0", "end-1c"):
             self._show_output()
 
@@ -252,6 +318,7 @@ class PremiereSolveWindow:
         from tkinter import font
 
         self.canvas.delete("banner")
+        self._banner_indicator(width)
         path = self.input_path.get()
         label = Path(path).name if path else "Drop a project here"
         size = 26 if path else 32
@@ -264,7 +331,10 @@ class PremiereSolveWindow:
         self._text(64, 116, title, 12, CYAN, True, tags="banner")
         self._text(62, 154, label, size, bold=True, tags="banner")
         subtitle = str(Path(path).parent) if path else "DaVinci Resolve (.drp, .drt)   ·   Premiere Pro (.prproj)"
-        self._text(64, 188, subtitle if len(subtitle) <= 65 else "…" + subtitle[-64:], 14, MUTED, tags="banner")
+        detail = font.Font(root=self.root, family=FONT, size=-14)
+        while len(subtitle) > 2 and detail.measure(subtitle) > width - 205:
+            subtitle = "…" + subtitle[2:]
+        self._text(64, 188, subtitle, 14, MUTED, tags="banner")
         self.browse_button.configure(text="Change project" if path else "Choose project")
 
     def _update_status(self, *args):
@@ -309,7 +379,12 @@ class PremiereSolveWindow:
         if self.busy:
             return
         self.lut_overrides.clear()
-        self.lut_button.configure(state="disabled")
+        self.review_luts.set(False)
+        if self._format:
+            self.include_inventory.set(False)
+        self.lut_option.place_forget()
+        self.tools.entryconfigure(0, state="disabled")
+        self.tools.entryconfigure(1, state="disabled")
         self._format = None
         self.export_folder = None
         self.report_text = ""
@@ -330,12 +405,14 @@ class PremiereSolveWindow:
         if not self.destination.get():
             self.destination.set(str(path.parent))
         self._format = detected
+        self.tools.entryconfigure(0, state="normal")
         self._banner(max(760, self.canvas.winfo_width()))
         self.export_button.configure(state="normal")
         if detected is ProjectFormat.PREMIERE:
             self.status.set("Ready to export XML and check Resolve archive eligibility.")
         else:
-            self.lut_button.configure(state="normal")
+            self.tools.entryconfigure(1, state="normal")
+            self.lut_option.place(x=352, y=541, width=180, height=34)
             self.status.set("Ready to export a Premiere Pro project.")
 
     def _browse_destination(self) -> None:
@@ -377,7 +454,7 @@ class PremiereSolveWindow:
         self.media_roots.remove(folder)
         self._update_media_folders()
 
-    def _start_export(self) -> None:
+    def _start_export(self, *, reviewed=False) -> None:
         if self.busy:
             return
         source = Path(self.input_path.get()).expanduser()
@@ -388,11 +465,16 @@ class PremiereSolveWindow:
         if not destination.is_dir():
             self._show_result("error", "Choose an existing destination folder.")
             return
+        if self.review_luts.get() and not reviewed and self._format in (
+                ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE):
+            self._start_luts(before_export=True)
+            return
         self._set_busy(True)
         self.status.set("Reading project…")
         threading.Thread(
             target=self._export_worker,
-            args=(source, destination, tuple(self.media_roots), self._queue_progress, self.lut_overrides.copy()),
+            args=(source, destination, tuple(self.media_roots), self._queue_progress, self.lut_overrides.copy(),
+                  self.include_inventory.get()),
             daemon=True,
         ).start()
 
@@ -407,16 +489,16 @@ class PremiereSolveWindow:
         self.status.set("Reading media identities and timeline usage...")
         threading.Thread(target=self._inventory_worker, args=(source,), daemon=True).start()
 
-    def _start_luts(self):
+    def _start_luts(self, *, before_export=False):
         if self.busy:
             return
         self._set_busy(True)
         self.status.set("Reading active grades and locating LUTs…")
         threading.Thread(target=self._lut_worker, daemon=True, args=(
-            Path(self.input_path.get()), tuple(map(Path, self.media_roots)), self.lut_overrides.copy(),
+            Path(self.input_path.get()), tuple(map(Path, self.media_roots)), self.lut_overrides.copy(), before_export,
         )).start()
 
-    def _lut_worker(self, source, folders, overrides):
+    def _lut_worker(self, source, folders, overrides, before_export=False):
         from premieresolve.converters.luts import grade_items, link_luts
 
         try:
@@ -426,19 +508,34 @@ class PremiereSolveWindow:
             rows = [(clip.id, f"{seq.name}  V{track.index + 1}  ·  frame {round(clip.record_start.in_rate(seq.frame_rate))}"
                      f"  ·  {assets.get(clip.media_id, clip.kind.value)}  ·  {', '.join(clip.lut_names)}")
                     for seq, track, clip in grade_items(project)]
-            self.result_queue.put(("luts", (rows, report)))
+            self.result_queue.put(("luts", (rows, report, before_export)))
         except Exception as exc:
             self.result_queue.put(("error", f"Could not inspect grades: {exc}"))
 
-    def _show_luts(self, rows, report):
+    def _show_luts(self, rows, report, before_export=False):
         if not rows:
             self.status.set("No active clip grades detected.")
+            if before_export:
+                self._start_export(reviewed=True)
             return
         dialog = tk.Toplevel(self.root)
         dialog.title("Link LUTs · PremiereSolve")
         dialog.geometry("850x520")
         dialog.transient(self.root)
         dialog.grab_set()
+
+        def finish():
+            dialog.destroy()
+            if before_export:
+                self._start_export(reviewed=True)
+
+        def cancel():
+            dialog.destroy()
+            self.status.set("Export canceled. Your LUT choices are retained for this project.")
+
+        if before_export:
+            dialog.protocol("WM_DELETE_WINDOW", cancel)
+            dialog.bind("<Escape>", lambda event: cancel())
         self.status.set("LUT assignments apply to the next export.")
         tabs = ttk.Notebook(dialog)
         tabs.pack(fill="both", expand=True, padx=14, pady=10)
@@ -490,7 +587,9 @@ class PremiereSolveWindow:
             search.trace_add("write", refresh)
             ttk.Button(buttons, text="Choose cube…", command=assign).pack(side="left")
             ttk.Button(buttons, text="Clear override", command=lambda: assign(True)).pack(side="left")
-            ttk.Button(buttons, text="Done", command=dialog.destroy).pack(side="right")
+            ttk.Button(buttons, text="Continue export" if before_export else "Done", command=finish).pack(side="right")
+            if before_export:
+                ttk.Button(buttons, text="Cancel", command=cancel).pack(side="right")
             refresh()
 
         page("Source LUTs", sources, "Choose a replacement for all uses of a LUT. Detection results are from the last scan.")
@@ -505,9 +604,11 @@ class PremiereSolveWindow:
         self._poll_timer = self.root.after(100, self._poll_results) if busy else None
         state = "disabled" if busy else "normal"
         self.export_button.configure(state="disabled" if busy or not self._format else "normal")
-        self.lut_button.configure(state="normal" if not busy and self._format in (
+        self._highlight_banner(False)
+        self.tools.entryconfigure(0, state="normal" if not busy and self._format else "disabled")
+        self.tools.entryconfigure(1, state="normal" if not busy and self._format in (
             ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE) else "disabled")
-        for control in (self.inventory_button, self.browse_button, self.folder_button,
+        for control in (self.inventory_option, self.lut_option, self.tools_button, self.browse_button, self.folder_button,
                         self.media_button, self.fields[0]):
             control.configure(state=state)
         self.fields[1].configure(state="disabled" if busy else "readonly")
@@ -533,13 +634,18 @@ class PremiereSolveWindow:
         self.result_queue.put(("progress", (fraction, label)))
 
     def _export_worker(self, source: Path, destination: Path, media_folder: str | tuple[str, ...],
-                       progress=None, lut_overrides=None) -> None:
+                       progress=None, lut_overrides=None, include_inventory=False) -> None:
         try:
             from premieresolve.converters.relink import media_availability, reconcile_video_sizes, relink_missing_media
             from premieresolve.converters.luts import link_luts
             from premieresolve.converters.sequence_selection import select_editorial_sequence
             backend = build_backend()
             project, warnings = _read_source_project(source)
+            reader_warnings = tuple(warnings)
+            if include_inventory:
+                from premieresolve.converters.media_inventory import media_inventory
+                inventory = media_inventory(project)
+                inventory['reader_warnings'] = warnings
             roots = (media_folder,) if isinstance(media_folder, str) else media_folder
             available = []
             for selected_root in roots:
@@ -550,10 +656,16 @@ class PremiereSolveWindow:
                     available.append(folder)
                 else:
                     warnings += (f"Media folder not found: {folder}. This folder was skipped.",)
-            if available:
+            search_roots = available
+            automatic = project.native_format == 'prproj' and not any(roots)
+            if automatic:
+                parent = source.resolve().parent
+                if len(parent.parts) > 2 and parent != Path.home().resolve() and parent.is_dir():
+                    search_roots = [parent]
+            if search_roots:
                 if progress:
                     progress(0.22, "Searching media folders…")
-                project, relink_warnings = relink_missing_media(project, *available)
+                project, relink_warnings = relink_missing_media(project, *search_roots, automatic=automatic)
                 warnings += relink_warnings
             if project.native_format in {"drp", "drt"}:
                 if progress:
@@ -620,7 +732,12 @@ class PremiereSolveWindow:
                 ],
                 "timelines": timelines,
             }
+            if include_inventory:
+                summary['media_inventory'] = inventory
             if project.native_format == "prproj":
+                summary['reader_warnings'] = reader_warnings
+                summary['reader_omissions'] = [index for index, warning in enumerate(reader_warnings)
+                                               if isinstance(warning, SourceOmission)]
                 _export_resolve(project, folder, source.stem, summary, progress)
                 feedback = folder / "PremiereSolve Feedback.txt"
                 feedback.write_text(feedback_text(project, summary), encoding="utf-8")
@@ -703,10 +820,8 @@ class PremiereSolveWindow:
 
 
 def _export_resolve(project, folder, stem, summary, progress):
-    from dataclasses import replace
     from premieresolve.converters.resolve_audio import recording_labels
     from premieresolve.converters.resolve_plan import plan_resolve
-    from premieresolve.converters.sequence_selection import select_editorial_sequence
     from premieresolve.writers.resolve import ResolveBlockers
 
     backend = build_backend()
@@ -729,15 +844,8 @@ def _export_resolve(project, folder, stem, summary, progress):
         try:
             if summary["resolve_plan"]["stage"] == "blocked":
                 raise ValueError("Resolve planning failed; see private report")
-            selected = select_editorial_sequence(project, sequence.id) if sequence else project
-            if sequence and path.suffix == '.drp':
-                required = set(dependencies[sequence.id].media_ids)
-                selected = replace(selected, name=path.stem,
-                    sequences=tuple(replace(item, is_compound=True) if item.is_editorial and item.id != sequence.id
-                                    else item for item in selected.sequences),
-                    assets=tuple(asset for asset in selected.assets if asset.id in required),
-                    bins=tuple(replace(folder, asset_ids=tuple(key for key in folder.asset_ids if key in required))
-                               for folder in selected.bins))
+            selected = dependencies[sequence.id].select(
+                project, standalone_name=path.stem if path.suffix == '.drp' else None) if sequence else project
             writer = backend.destination(project.native_format, path.suffix[1:]).write
             return writer(selected, path, allow_lossy=True, review=True,
                           timeline_id=sequence.id if sequence and path.suffix == '.drt' else None).to_dict()
@@ -778,6 +886,8 @@ def _summary_lines(summary: dict) -> list[tuple[str, str]]:
     lines.append(("muted", summary["folder"]))
     plan = summary.get("resolve_plan")
     if plan:
+        if summary.get('reader_omissions'):
+            lines.append(('error', f"Source items skipped while reading: {len(summary['reader_omissions'])}. Check the private report."))
         archives = summary.get("resolve_archives", {})
         written = any(entry["succeeded"] for entry in archives.values()) or any(
             entry["report"]["succeeded"] for entry in summary["timelines"])

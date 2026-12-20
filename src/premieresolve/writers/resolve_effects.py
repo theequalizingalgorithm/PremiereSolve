@@ -22,7 +22,7 @@ def _constant(value):
 
 
 def _block(kind, slots):
-    body = fields({1: kind, 7: 0 if kind == 124 else 2})
+    body = fields({1: kind, 3: 0, 7: 0} if kind == 48 else {1: kind, 7: 0 if kind == 124 else 2})
     for parameter in slots:
         body += fields({9: parameter})
     return fields({1: body})
@@ -45,6 +45,20 @@ def _point(value, index):
     if not isinstance(parts, (tuple, list)) or len(parts) != 2:
         raise ValueError('Invalid Premiere position')
     return _number(parts[index])
+
+
+def sample(parameter, time, axis=None):
+    convert = _number if axis is None else lambda value: _point(value, axis)
+    keys = parameter.keyframes
+    if not keys:
+        return convert(parameter.value)
+    if time <= keys[0].time.seconds:
+        return convert(keys[0].value)
+    for left, right in zip(keys, keys[1:]):
+        if time <= right.time.seconds:
+            fraction = float((time - left.time.seconds) / (right.time.seconds - left.time.seconds))
+            return convert(left.value) + fraction * (convert(right.value) - convert(left.value))
+    return convert(keys[-1].value)
 
 
 def compose_motion(effects, source, sequence, clip=None, *, review_rotation=False):
@@ -91,19 +105,6 @@ def compose_motion(effects, source, sequence, clip=None, *, review_rotation=Fals
         last = clip.source_out.in_rate(sequence.frame_rate)
         if first.denominator != 1 or last.denominator != 1 or not 0 < last - first <= 100000:
             raise ValueError('Stacked motion effects require composition')
-
-        def sample(parameter, time, axis=None):
-            convert = _number if axis is None else lambda value: _point(value, axis)
-            keys = parameter.keyframes
-            if not keys:
-                return convert(parameter.value)
-            if time <= keys[0].time.seconds:
-                return convert(keys[0].value)
-            for left, right in zip(keys, keys[1:]):
-                if time <= right.time.seconds:
-                    fraction = float((time - left.time.seconds) / (right.time.seconds - left.time.seconds))
-                    return convert(left.value) + fraction * (convert(right.value) - convert(left.value))
-            return convert(keys[-1].value)
 
         positions, heights, widths = [], [], []
         for frame in range(int(first), int(last) + 1):
@@ -181,22 +182,69 @@ def resolve_motion(clip, fit):
                                axis(position, 0, lambda value: 0.5 - _point(value, 1))))
 
 
-def static_rotation(clip):
+def compensate_anchor(clip, source, sequence):
+    transform = clip.transform
+    if not transform or len(transform.anchor) != 1:
+        return clip
+    anchor = transform.anchor[0]
+    if not anchor.keyframes and all(_point(anchor.value, axis) == .5 for axis in (0, 1)):
+        return clip
+    if not source or not source.width or not source.height:
+        raise ValueError('Missing anchor source dimensions')
+    controls = {param.name.casefold(): param for param in (*transform.scale, *transform.position)}
+    position = controls.get('position') or EffectParameter('Position', (.5, .5))
+    height = controls.get('scale height') or controls.get('scale') or EffectParameter('Scale', 100)
+    width = height if transform.uniform_scale else controls.get('scale width') or height
+    rotation = next(iter(transform.rotation), EffectParameter('Rotation', 0))
+    fit = min(sequence.width / source.width, sequence.height / source.height) if clip.scale_to_frame_policy == 1 else 1
+    parameters = (position, anchor, width, height, rotation)
+    for parameter in parameters:
+        if any(left.time.seconds >= right.time.seconds for left, right in zip(parameter.keyframes, parameter.keyframes[1:])):
+            raise ValueError('Motion requires distinct, ordered keys')
+
+    def center(time):
+        angle = math.radians(sample(rotation, time))
+        horizontal = (.5 - sample(anchor, time, 0)) * source.width * fit * sample(width, time) / 100
+        vertical = (.5 - sample(anchor, time, 1)) * source.height * fit * sample(height, time) / 100
+        return (sample(position, time, 0) + (horizontal * math.cos(angle) - vertical * math.sin(angle)) / sequence.width,
+                sample(position, time, 1) + (horizontal * math.sin(angle) + vertical * math.cos(angle)) / sequence.height)
+
+    start = clip.source_in.seconds if clip.source_in else 0
+    keys = ()
+    if any(parameter.keyframes for parameter in parameters):
+        duration = (clip.record_end.seconds - clip.record_start.seconds) * sequence.frame_rate
+        if duration.denominator != 1 or not 0 < duration <= 100000:
+            raise ValueError('Invalid anchor sampling duration')
+        keys = tuple(Keyframe(Time(time), center(time)) for frame in range(int(duration) + 1)
+                     for time in (start + frame / sequence.frame_rate,))
+    adjusted = EffectParameter('Position', center(start), keys)
+    return replace(clip, transform=replace(transform, position=(adjusted,), anchor=(EffectParameter('Anchor', (.5, .5)),)))
+
+
+def resolve_rotation(clip):
     for effect in clip.effects:
-        if not effect.enabled or effect.native_identifier != 'AE.ADBE Motion':
+        if not effect.enabled or effect.native_identifier not in ('AE.ADBE Motion', 'AE.ADBE Geometry2'):
             continue
         controls = {param.parameter_id: param for param in effect.parameters}
-        rotation, anchor = controls.get(5), controls.get(6)
-        if not rotation or rotation.keyframes or not anchor or anchor.keyframes:
+        rotation, anchor = ((controls.get(5), controls.get(6)) if effect.native_identifier == 'AE.ADBE Motion'
+                            else (controls.get(7), controls.get(1)))
+        if not rotation or not (rotation.value or rotation.keyframes):
+            continue
+        if clip.transform and len(clip.transform.anchor) == 1:
+            anchor = clip.transform.anchor[0]
+        if not anchor or anchor.keyframes or any(_point(anchor.value, axis) != .5 for axis in (0, 1)):
             return None
-        if rotation.value and all(_point(anchor.value, axis) == 0.5 for axis in (0, 1)):
-            return -_number(rotation.value) or None
+        trim = clip.source_in.seconds if clip.source_in else 0
+        keys = tuple(Keyframe(Time(key.time.seconds - trim), -_number(key.value)) for key in rotation.keyframes)
+        keys = _visible_keys(keys, clip.record_end.seconds - clip.record_start.seconds)
+        return EffectParameter('Rotation', keys[0].value if keys else -_number(rotation.value),
+                               keys if len(keys) > 1 else ())
     return None
 
 
 def _motion(clip, rate, fit):
     motion = resolve_motion(clip, fit)
-    rotation = static_rotation(clip)
+    rotation = resolve_rotation(clip)
     if motion is None and rotation is None:
         return b''
     origin = clip.source_in.in_rate(rate) if clip.source_in else 0
@@ -210,7 +258,7 @@ def _motion(clip, rate, fit):
                                           (*motion.scale, *motion.position), strict=True):
             slots[slot] = _axis(identifier, axis, rate, origin)
     if rotation is not None:
-        slots[5] = fields({1: 47, 3: _constant(rotation)})
+        slots[5] = _axis(47, rotation, rate, origin)
     return _block(4, slots)
 
 

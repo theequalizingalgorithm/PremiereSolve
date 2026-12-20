@@ -51,7 +51,7 @@ def write_fcp7_xml(
         )
     for issue in validate_project(project).errors:
         _add_issue(report, IssueSeverity.ERROR, issue.code, issue.message, issue.path)
-    if not any(not sequence.is_multicam for sequence in project.sequences):
+    if not any(sequence.is_editorial for sequence in project.sequences):
         _add_issue(
             report,
             IssueSeverity.ERROR,
@@ -100,6 +100,8 @@ def write_fcp7_xml(
     file_nodes: dict[str, ET.Element] = {}
     sequence_nodes: set[str] = set()
     for sequence_index, sequence in enumerate(project.sequences):
+        if sequence.is_compound:
+            continue
         _write_sequence(
             root,
             sequence,
@@ -168,7 +170,7 @@ def _write_sequence(
         return
     sequence_nodes.add(sequence.id)
     ancestors = (*ancestors, sequence.id)
-    if sequence.zero_point is not None and sequence.zero_point.seconds != 0:
+    if sequence.zero_point is not None and sequence.zero_point.seconds != 0 and not sequence.start_timecode:
         _add_issue(
             report,
             IssueSeverity.LOSS,
@@ -531,10 +533,10 @@ def _write_nested_clip(
 def _report_retiming(
     clip: Clip, source_in: Time, source_out: Time, location: str, report: ConversionReport
 ) -> None:
-    if source_out.seconds - source_in.seconds != clip.record_end.seconds - clip.record_start.seconds:
+    if clip.time_map or clip.time_map_error or source_out.seconds - source_in.seconds != clip.record_end.seconds - clip.record_start.seconds:
         _add_issue(
             report, IssueSeverity.LOSS, "clip-retiming-not-exported",
-            f"Clip {clip.id!r} has different source and timeline durations; retiming is not mapped",
+            f"Clip {clip.id!r} has retiming or different source and timeline durations; XML retiming is not mapped",
             location,
         )
 

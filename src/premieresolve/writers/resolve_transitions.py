@@ -1,5 +1,6 @@
 """Translate Premiere transition spans and edit alignment to Resolve track items."""
 from dataclasses import dataclass
+from fractions import Fraction
 
 
 _VIDEO = {
@@ -21,7 +22,7 @@ class TransitionPlacement:
     preset: str
     start: int
     duration: int
-    cut: int
+    cut: Fraction
     alignment: int
     position: int
 
@@ -38,11 +39,20 @@ def placement(transition, track, rate):
     start, end = round(begin), round(finish)
     if start < 0 or end <= start:
         raise ValueError('Invalid transition span')
+    boundaries = {point.in_rate(rate) for clip in track.clips for point in (clip.record_start, clip.record_end)}
     if transition.alignment is not None:
-        cut = round(begin + transition.alignment.in_rate(rate))
+        target = begin + transition.alignment.in_rate(rate)
+        if target in boundaries:
+            cut = target
+        else:
+            matches = {point for point in boundaries if round(point) == round(target)}
+            if len(matches) > 1:
+                raise ValueError('Ambiguous transition cut')
+            if not matches or round(target) not in matches:
+                raise ValueError('Transition does not match the edit')
+            cut, = matches
     else:
-        boundaries = {round(point.in_rate(rate)) for clip in track.clips
-                      for point in (clip.record_start, clip.record_end) if begin <= point.in_rate(rate) <= finish}
+        boundaries = {point for point in boundaries if begin <= point <= finish}
         if len(boundaries) != 1:
             raise ValueError('Ambiguous transition cut')
         cut, = boundaries
@@ -50,8 +60,8 @@ def placement(transition, track, rate):
              if param.name in ('HasOutgoingClip', 'HasIncomingClip')}
     incoming = any(clip.record_start.in_rate(rate) == cut for clip in track.clips)
     outgoing = any(clip.record_end.in_rate(rate) == cut for clip in track.clips)
-    if (not start <= cut <= end or not (incoming or outgoing)
+    if (not start <= round(cut) <= end or not (incoming or outgoing)
             or (sides.get('HasIncomingClip') and not incoming) or (sides.get('HasOutgoingClip') and not outgoing)):
         raise ValueError('Transition does not match the edit')
-    alignment = 0 if cut == start else 1 if cut == end else 2
+    alignment = 0 if round(cut) == start else 1 if round(cut) == end else 2
     return TransitionPlacement(preset, start, end - start, cut, alignment, 2 if audio else 1)

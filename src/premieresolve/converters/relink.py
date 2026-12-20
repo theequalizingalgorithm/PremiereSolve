@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 import os
+import wave
+from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import unicodedata
 from urllib.parse import unquote
 
 from premieresolve.model import Project
-from premieresolve.readers.media_size import local_video_size
+from premieresolve.readers.media_size import local_video_samples, local_video_size
 
 _MAX_MEDIA_FILES = 100_000
 # macOS and removable-drive system folders that are protected or never hold media.
@@ -67,9 +69,41 @@ def media_availability(project: Project) -> dict[str, object]:
             "unavailable": unavailable}
 
 
-def relink_missing_media(project: Project, media_folder: str | Path, *additional_folders: str | Path) -> tuple[Project, tuple[str, ...]]:
+def _media_properties(path):
+    if path.suffix.casefold() in ('.wav', '.wave', '.bwf'):
+        try:
+            with wave.open(str(path), 'rb') as audio:
+                return dict(audio_sample_rate=audio.getframerate(), audio_channel_count=audio.getnchannels(),
+                            audio_frame_count=audio.getnframes())
+        except (wave.Error, OSError, EOFError, ValueError):
+            return {}
+    size = local_video_size(path)
+    properties = dict(width=size[0], height=size[1]) if size else {}
+    if path.suffix.casefold() in ('.mov', '.mp4', '.m4v'):
+        count = local_video_samples(path)
+        if count:
+            properties['frame_count'] = count
+    return properties
+
+
+def _evidence(asset, properties):
+    score = 0
+    for field, actual in properties.items():
+        expected = getattr(asset, field)
+        if field == 'audio_channel_count' and asset.recording_channel_index is not None:
+            expected = len(asset.audio_channel_names) or None
+        if expected is not None and expected != actual:
+            return -1
+        if expected is not None:
+            score += 4 if field in ('frame_count', 'audio_frame_count') else 1
+    return score
+
+
+def relink_missing_media(project: Project, media_folder: str | Path, *additional_folders: str | Path,
+                         automatic=False) -> tuple[Project, tuple[str, ...]]:
     """Prefer literal filenames over normalized and unambiguous encoding variants."""
     roots: list[Path] = []
+    probe = lru_cache(maxsize=4096)(_media_properties)
     for supplied in (media_folder, *additional_folders):
         folder = Path(supplied).expanduser().resolve()
         if not folder.is_dir():
@@ -79,17 +113,25 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
             roots.append(folder)
     missing = {}
     linked_names = set()
+    linked_paths = set()
     for asset in project.assets:
         if not _available(asset.path):
             missing[asset.id] = PureWindowsPath(asset.path or asset.name).name
         else:
             linked_names.add(_name_key(Path(asset.path).name))
+            if project.native_format == 'prproj':
+                linked_paths.add(Path(asset.path).resolve())
     if not missing:
         return project, ()
     wanted: dict[str, set[str]] = {}
     for name in missing.values():
         for key in _search_keys(name):
             wanted.setdefault(key, set()).add(_name_key(name))
+    if project.native_format == 'prproj':
+        for asset in project.assets:
+            if asset.id in missing:
+                for previous in asset.previous_filenames:
+                    wanted.setdefault(_name_key(previous), set()).add(_name_key(missing[asset.id]))
     index: dict[str, list[Path]] = {}
     alternatives: dict[str, list[Path]] = {}
     count = 0
@@ -102,6 +144,8 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
     directories = (entry for root in roots for entry in os.walk(root, onerror=record_error, followlinks=False))
     for directory, dirnames, filenames in directories:
         dirnames[:] = [name for name in dirnames if name not in _SKIPPED_DIRECTORIES]
+        if automatic:
+            dirnames[:] = [name for name in dirnames if not name.startswith('.') and not name.endswith('.app')]
         for filename in filenames:
             key = _name_key(filename)
             variants = _search_keys(filename)
@@ -110,7 +154,7 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
                 continue
             path = Path(directory) / filename
             try:
-                if not path.is_file():
+                if not path.is_file() or (automatic and path.is_symlink()):
                     continue
             except OSError:
                 unreadable += 1
@@ -131,6 +175,8 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
             "skipped; media stored only there cannot be relinked."
         )
     assets = []
+    claims = {}
+    matched_warnings = {}
     for asset in project.assets:
         if asset.id not in missing:
             assets.append(asset)
@@ -144,6 +190,34 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
         if fallback:
             matches = alternatives.get(_name_key(filename), [])
             method = "plus-sign or percent-encoding variant"
+        if project.native_format == 'prproj':
+            history = [path for name in asset.previous_filenames for path in index.get(_name_key(name), ())]
+            variants = alternatives.get(_name_key(filename), [])
+            matches = list(dict.fromkeys(candidates + variants + history))
+        if matches and project.native_format == 'prproj':
+            matches = [path for path in matches if path.resolve() not in linked_paths]
+            if not matches:
+                warnings.append(f'Media {asset.name!r}: filename matches already linked to another source; no relink was made.')
+                assets.append(asset)
+                continue
+            ranked = {}
+            for path in matches:
+                evidence = _evidence(asset, probe(path))
+                name_rank = 3 if path in exact else 2 if path in candidates else 1 if path in history else 0
+                if evidence < 0 or (name_rank == 1 and evidence < 4):
+                    continue
+                ranked[path] = (evidence, name_rank)
+            if not ranked:
+                warnings.append(f'Media {asset.name!r}: source properties conflict with all filename matches; no relink was made.')
+                assets.append(asset)
+                continue
+            best = max(ranked.values())
+            matches = [path for path, rank in ranked.items() if rank == best]
+            fallback = best[1] < 2
+            method = ('plus-sign or percent-encoding variant', 'previous filename',
+                      'case/Unicode-normalized filename', 'filename')[best[1]]
+            if best[0]:
+                method = 'source properties and ' + method
         match = matches[0] if len(matches) == 1 else None
         if not fallback and len(matches) > 1 and asset.path:
             source_parts = (
@@ -161,6 +235,9 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
                 method = f"folder and {method}"
         if match is not None:
             new_path = str(match.resolve())
+            if project.native_format == 'prproj' and asset.path:
+                claims.setdefault(new_path, {}).setdefault(asset.path, []).append(len(assets))
+                matched_warnings[len(assets)] = len(warnings)
             assets.append(replace(asset, path=new_path))
             warnings.append(
                 f"Media {asset.name!r}: matched by {method} to {new_path!r}; "
@@ -176,6 +253,13 @@ def relink_missing_media(project: Project, media_folder: str | Path, *additional
                 warnings.append(
                     f"Media {asset.name!r}: no file named {filename!r} was found in the media folder."
                 )
+    for originals in claims.values():
+        if len(originals) > 1:
+            for placements in originals.values():
+                for index in placements:
+                    assets[index] = project.assets[index]
+                    warnings[matched_warnings[index]] = (
+                        f'Media {assets[index].name!r}: multiple original paths claim the same local file; no relink was made.')
     return replace(project, assets=tuple(assets)), tuple(warnings)
 
 
