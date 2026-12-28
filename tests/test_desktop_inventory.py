@@ -174,6 +174,39 @@ class DesktopSummaryTests(unittest.TestCase):
 
 
 class DesktopWindowTests(unittest.TestCase):
+    def test_adaptive_layout_and_option_help_after_export(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(root.destroy)
+        window = self._window(root)
+        root.update()
+        self.assertTrue(window.browse_button.accent)
+        self.assertFalse(window.open_button.winfo_ismapped())
+        with patch('premieresolve.desktop.detect_format', return_value=ProjectFormat.PREMIERE):
+            window._set_input(Path('/shared') / ('Long project ' * 12 + '.prproj'))
+        self.assertFalse(window.browse_button.accent)
+        window._write_output([('heading', 'Results')])
+        for size in ('720x664', '920x736', '1240x784'):
+            with self.subTest(size=size):
+                root.geometry(size)
+                root.update()
+                window._redraw()
+                root.update()
+                layout = window.layout
+                self.assertLessEqual(layout.hero[2] - layout.margin, 1024)
+                self.assertLess(window.canvas.bbox('banner')[2], window.canvas.bbox('indicator')[0])
+                self.assertLess(window.canvas.bbox('hint')[2], layout.right)
+                self.assertGreater(window.results_card.winfo_height(), 60)
+                self.assertLess(window.results_card.winfo_y() + window.results_card.winfo_height(),
+                                window.export_button.winfo_y())
+                window.auto_option.event_generate('<Enter>')
+                self.assertIn('metadata', window.canvas.itemcget('hint', 'text'))
+                self.assertEqual(window.output.get('1.0', 'end-1c').strip(), 'Results')
+                window.auto_option.event_generate('<Leave>')
+                self.assertEqual(window.canvas.itemcget('hint', 'text'), window._option_hint)
+
     def test_progress_gradient_cycles_smoothly(self):
         self.assertEqual([_progress_color(step / 4) for step in range(5)],
                          ["#439dff", "#ff556c", "#ffd948", "#3aeba0", "#439dff"])

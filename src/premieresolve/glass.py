@@ -2,11 +2,50 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from math import pi, sin
 import tkinter as tk
 from tkinter import ttk
 
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
+
+
+@dataclass(frozen=True)
+class Layout:
+    width: int
+    height: int
+
+    @property
+    def margin(self):
+        return max(24 if self.width < 840 else 32, (self.width - 1024) // 2)
+
+    @property
+    def left(self):
+        return self.margin + 24
+
+    @property
+    def right(self):
+        return self.width - self.left
+
+    @property
+    def hero(self):
+        return self.margin, 72, self.width - self.margin, 248 - max(0, 704 - self.height)
+
+    @property
+    def settings(self):
+        return self.hero[3] + 16
+
+    @property
+    def field(self):
+        return self.left + 144
+
+    @property
+    def report(self):
+        return self.settings + 216
+
+    @property
+    def footer(self):
+        return self.height - 88
 
 
 def _tint(start, end, amount):
@@ -57,29 +96,32 @@ def _waves(width, height):
         pen.line(points, (*crest, 225), width=3)
     fade = Image.new("L", (128, 1))
     fade.putdata([round(255 * min(1, max(0, (value - 28) / 63)) ** 1.6) for value in range(128)])
-    art = Image.composite(art, Image.new("RGB", art.size, "#172342"), fade.resize(art.size))
+    art = Image.composite(art, Image.new("RGB", art.size, "#182139"), fade.resize(art.size))
     return art.filter(ImageFilter.GaussianBlur(1.6)).resize((width, height), Image.Resampling.LANCZOS)
 
 
-def backdrop(width, height):
-    haze = Image.new("RGB", (180, 140), "#080f21")
+def backdrop(layout):
+    width, height = layout.width, layout.height
+    haze = Image.new("RGB", (180, 140), "#101219")
     pen = ImageDraw.Draw(haze)
-    pen.ellipse((-50, -44, 65, 55), "#313266")
-    pen.ellipse((116, 4, 214, 95), "#084f68")
-    pen.ellipse((10, 90, 100, 176), "#24214a")
+    pen.ellipse((-50, -44, 65, 55), "#292b49")
+    pen.ellipse((116, 4, 214, 95), "#123044")
+    pen.ellipse((10, 90, 100, 176), "#1e1d30")
     image = haze.filter(ImageFilter.GaussianBlur(21)).resize((width, height))
-    hero = (32, 84, width - 32, 282)
-    art = _waves(width - 64, 198)
+    hero = layout.hero
+    art = _waves(hero[2] - hero[0], hero[3] - hero[1])
     mask = Image.new("L", art.size)
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, art.width - 1, art.height - 1), 24, 255)
     image.paste(art, hero[:2], mask)
     _surface(image, hero, 24, (149, 190, 255, 27), (16, 22, 55, 62), (211, 230, 255, 78))
-    for box in ((32, 298, width - 32, 508), (32, 524, width - 32, height - 26)):
-        _surface(image, box, 22, (83, 112, 160, 55), (18, 27, 51, 161), (208, 230, 255, 40))
-    for upper in (320, 374):
-        _surface(image, (198, upper, width - 172, upper + 40), 12,
-                 (17, 28, 53, 255), (17, 28, 53, 255), (186, 219, 255, 31))
-    ImageDraw.Draw(image, "RGBA").line((56, 434, width - 56, 434), (190, 225, 255, 38))
+    for top, bottom in ((layout.settings, layout.report - 16), (layout.report, layout.footer)):
+        _surface(image, (hero[0], top, hero[2], bottom), 20,
+                 (65, 75, 92, 95), (34, 40, 54, 150), (208, 230, 255, 36))
+    for upper in (layout.settings + 20, layout.settings + 72):
+        _surface(image, (layout.field, upper, layout.right - 128, upper + 36), 10,
+                 (20, 24, 34, 255), (20, 24, 34, 255), (186, 219, 255, 54))
+    divider = layout.settings + 120
+    ImageDraw.Draw(image, "RGBA").line((layout.left, divider, layout.right, divider), (210, 225, 255, 36))
     return image
 
 
@@ -122,17 +164,17 @@ class GlassCheck(ttk.Checkbutton):
             self.level = target
         face = self.base.copy()
         lit = self.instate(['active']) or self.instate(['focus'])
-        _surface(face, (0, 0, face.width, face.height), 12,
-                 (122, 205, 255, 55 if lit else 20), (82, 170, 255, 12),
-                 (140, 230, 255, 176 if lit else round(40 + 65 * self.level)))
+        if lit:
+            _surface(face, (0, 0, face.width, face.height), 9,
+                     (122, 205, 255, 38), (82, 170, 255, 12), (140, 230, 255, 160))
         pen = ImageDraw.Draw(face)
-        pen.rounded_rectangle((12, 9, 28, 25), 5, fill=_tint((17, 32, 60), (125, 235, 255), self.level),
-                              outline='#8eeaff' if lit or self.level else '#90a9c7')
+        pen.rounded_rectangle((12, 9, 28, 25), 5, fill=_tint((32, 38, 50), (22, 119, 248), self.level),
+                              outline='#67b8ff' if lit or self.level else '#90a0b7')
         if self.level:
             pen.line((16, 17, 19, 20, 19 + round(6 * self.level), 20 - round(7 * self.level)),
-                     fill='#092441', width=2)
+                     fill='#ffffff', width=2)
         self.photo = ImageTk.PhotoImage(face, master=self)
-        self.configure(image=self.photo)
+        self.configure(image=(self.photo, 'disabled', self.photo))
 
 
 class GlassButton(ttk.Button):
@@ -204,12 +246,12 @@ class GlassButton(ttk.Button):
         active = not self.instate(["disabled"])
         shine = min(self.level, 1) if active else 0
         inset = round(max(0, self.level - 1) * 3) if active else 0
-        if self.accent:
-            top = (87, 172, 255, 250 if active else 96)
-            bottom = (54, 91, 241, 250 if active else 88)
+        if self.accent and active:
+            top = (32, 126, 252, 255)
+            bottom = (10, 86, 221, 255)
         else:
             top, bottom = (197, 222, 255, 40), (154, 200, 255, 17)
-        edge = (194, 230, 255, 225 if self.instate(["focus"]) else round(78 + 120 * shine))
+        edge = (194, 230, 255, 255 if self.instate(["focus"]) else round(64 + 120 * shine))
         _surface(face, (inset, inset, face.width - inset, face.height - inset), face.height // 2,
                  _tint(top, (167, 237, 255, 220), shine * 0.36), bottom, edge)
         if 0 < self.level < 1 and active:

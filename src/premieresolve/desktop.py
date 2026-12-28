@@ -23,10 +23,10 @@ from premieresolve.detect import detect_format
 from premieresolve.formats import ProjectFormat
 from premieresolve.model import Project
 
-BACKGROUND = "#0b1125"
+BACKGROUND = "#101219"
 TEXT = "#f4f8ff"
-MUTED = "#b0c1db"
-CYAN = "#8eeaff"
+MUTED = "#b8c2d3"
+CYAN = "#94ceff"
 PINK = "#ff9db9"
 FONT = "Helvetica Neue" if sys.platform == "darwin" else "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
 _SPECTRUM = ((67, 157, 255), (255, 85, 108), (255, 217, 72), (58, 235, 160))
@@ -94,8 +94,8 @@ class PremiereSolveWindow:
     def __init__(self, root: tk.Tk, drop_files_type: str):
         self.root = root
         self.root.title(f"PremiereSolve {__version__}")
-        self.root.geometry("960x760")
-        self.root.minsize(760, 704)
+        self.root.geometry("920x736")
+        self.root.minsize(720, 664)
         self.root.configure(background=BACKGROUND)
         self.input_path = tk.StringVar()
         self.destination = tk.StringVar()
@@ -132,61 +132,65 @@ class PremiereSolveWindow:
 
     def _build_layout(self, drop_files_type: str) -> None:
         from PIL import Image, ImageTk
-        from premieresolve.glass import GlassButton
+        from tkinter import font
+        from premieresolve.glass import GlassButton, Layout
+
+        self.layout = Layout(920, 736)
+        self.family = font.nametofont('TkDefaultFont', root=self.root).actual('family') if sys.platform == 'darwin' else FONT
 
         style = ttk.Style(self.root)
         style.theme_use("clam")
         style.layout("Glass.TButton", [("Button.label", {"sticky": "nswe"})])
         style.configure("Glass.TButton", anchor="center", background=BACKGROUND,
-                        foreground=TEXT, font=(FONT, -14, "bold"), padding=0, borderwidth=0)
-        style.map("Glass.TButton", foreground=[("disabled", "#a3b8d7")])
-        style.configure("Vertical.TScrollbar", background="#48638b", troughcolor="#162442",
-                        bordercolor="#162442", arrowcolor=TEXT, arrowsize=12)
+                        foreground=TEXT, font=(self.family, -13, "bold"), padding=0, borderwidth=0)
+        style.map("Glass.TButton", foreground=[("disabled", "#a2adbe")])
+        style.configure("Vertical.TScrollbar", background="#51617b", troughcolor="#222936",
+                        bordercolor="#222936", arrowcolor=TEXT, arrowsize=12)
         self.canvas = tk.Canvas(self.root, highlightthickness=0, background=BACKGROUND, bd=0)
         self.canvas.pack(fill="both", expand=True)
         with Image.open(_resource_path("assets/premieresolve-icon.png")) as icon:
-            self._icon = ImageTk.PhotoImage(icon.resize((46, 46), Image.Resampling.LANCZOS))
+            self._icon = ImageTk.PhotoImage(icon.resize((40, 40), Image.Resampling.LANCZOS))
             self.root.iconphoto(True, self._icon)
-        self.browse_button = GlassButton(self.canvas, "Choose project", self._browse_input)
-        self.folder_button = GlassButton(self.canvas, "Browse", self._browse_destination)
-        self.media_button = GlassButton(self.canvas, "Add folder", self._browse_media)
-        self.export_button = GlassButton(self.canvas, "Export project  →", self._start_export,
+        self.browse_button = GlassButton(self.canvas, "Choose Project…", self._browse_input, accent=True)
+        self.folder_button = GlassButton(self.canvas, "Browse…", self._browse_destination)
+        self.media_button = GlassButton(self.canvas, "Add Folder…", self._browse_media)
+        self.export_button = GlassButton(self.canvas, "Export Project", self._start_export,
                                          accent=True, state="disabled")
         self.tools = tk.Menu(self.root, tearoff=False, background="#162442", foreground=TEXT,
                              activebackground="#284f77", activeforeground=CYAN)
         self.tools.add_command(label="Inspect source media…", command=self._start_inventory, state="disabled")
         self.tools.add_command(label="Assign color LUTs…", command=self._start_luts, state="disabled")
-        self.tools_button = GlassButton(self.canvas, "Tools  ▾", self._show_tools)
+        self.tools_button = GlassButton(self.canvas, "Tools  ▾", self._show_tools, state="disabled")
         style.layout("Option.TCheckbutton", [("Checkbutton.label", {"sticky": "nswe"})])
-        style.configure("Option.TCheckbutton", anchor="center", foreground=MUTED, font=(FONT, -13), padding=0)
+        style.configure("Option.TCheckbutton", anchor="center", foreground=TEXT, font=(self.family, -13), padding=0)
         style.map("Option.TCheckbutton", foreground=[("disabled", "#8195b2"), ("active", CYAN), ("selected", TEXT)])
         self.inventory_option = self._option("Include media list", self.include_inventory,
-            "Adds original paths and timeline usage to the private report. No media is copied.")
-        self.auto_option = self._option("Auto media", self.auto_media,
-            "Check original paths, the project folder and selected folders for metadata. Keep Premiere paths.")
+            "Add source paths and timeline usage to the private report.")
+        self.auto_option = self._option("Use local metadata", self.auto_media,
+            "Read available media metadata without changing source paths.")
         self.lut_option = self._option("Review LUTs first", self.review_luts,
-            "Review or replace color lookups before export. Automatic matching runs either way.")
-        self.open_button = GlassButton(self.canvas, "Open folder", self._open_export_folder, state="disabled")
+            "Review or replace color lookup tables before exporting.")
+        self.open_button = GlassButton(self.canvas, "Open Folder", self._open_export_folder, state="disabled")
         self.fields = []
         for value in (self.destination, self.media_folder):
-            entry = tk.Entry(self.canvas, textvariable=value, font=(FONT, -14), bg="#111c35",
-                             fg=TEXT, disabledbackground="#111c35", disabledforeground=MUTED,
+            entry = tk.Entry(self.canvas, textvariable=value, font=(self.family, -14), bg="#141822",
+                             fg=TEXT, disabledbackground="#141822", disabledforeground=MUTED,
                              insertbackground=CYAN, relief="flat", bd=0,
                              selectbackground="#3366aa", highlightthickness=0)
             entry.bind("<FocusIn>", self._field_focus)
             entry.bind("<FocusOut>", self._field_focus)
             self.fields.append(entry)
-        self.fields[1].configure(state="readonly", readonlybackground="#111c35", cursor="hand2")
+        self.fields[1].configure(state="readonly", readonlybackground="#141822", cursor="hand2", takefocus=True)
         self.fields[1].bind("<Button-1>", self._media_menu)
         self.fields[1].bind("<Return>", self._media_menu)
-        self.results_card = tk.Frame(self.canvas, background="#162442")
-        self.output = tk.Text(self.results_card, wrap="word", state="disabled", background="#162442",
-                              foreground=TEXT, relief="flat", padx=12, pady=8, spacing3=4,
-                              highlightthickness=0, borderwidth=0, font=(FONT, -14))
-        self.output.tag_configure("heading", foreground=CYAN, font=(FONT, -15, "bold"), spacing1=6)
+        self.results_card = tk.Frame(self.canvas, background="#222936")
+        self.output = tk.Text(self.results_card, wrap="word", state="disabled", background="#222936",
+                              foreground=TEXT, relief="flat", padx=8, pady=4, spacing3=4,
+                              highlightthickness=0, borderwidth=0, font=(self.family, -14))
+        self.output.tag_configure("heading", foreground=CYAN, font=(self.family, -15, "bold"), spacing1=6)
         self.output.tag_configure("loss", foreground=TEXT)
         self.output.tag_configure("unsupported", foreground=PINK)
-        self.output.tag_configure("error", foreground=PINK, font=(FONT, -14, "bold"))
+        self.output.tag_configure("error", foreground=PINK, font=(self.family, -14, "bold"))
         self.output.tag_configure("muted", foreground=MUTED)
         scrollbar = ttk.Scrollbar(self.results_card, command=self.output.yview)
         scrollbar.pack(side="right", fill="y")
@@ -217,15 +221,16 @@ class PremiereSolveWindow:
         from premieresolve.glass import GlassCheck
         control = GlassCheck(self.canvas, label, variable)
         for event in ("<Enter>", "<FocusIn>"):
-            control.bind(event, lambda event: self.canvas.itemconfigure("empty", text=hint), add=True)
+            control.bind(event, lambda event: self.canvas.itemconfigure("hint", text=hint), add=True)
         for event in ("<Leave>", "<FocusOut>"):
-            control.bind(event, lambda event: self.canvas.itemconfigure("empty", text=self._empty_hint), add=True)
+            control.bind(event, lambda event: self.canvas.itemconfigure("hint", text=self._option_hint), add=True)
         return control
 
-    _empty_hint = "Export details will appear here. Hover over an option to learn more."
+    _option_hint = "Original media is optional. Files are never moved."
 
     def _inside_banner(self, event):
-        return not self.busy and 32 <= event.x <= self.canvas.winfo_width() - 32 and 84 <= event.y <= 282
+        left, top, right, bottom = self.layout.hero
+        return not self.busy and left <= event.x <= right and top <= event.y <= bottom
 
     def _hover(self, event):
         inside = self._inside_banner(event)
@@ -244,30 +249,34 @@ class PremiereSolveWindow:
             self._banner_level = self._banner_target
         else:
             self._banner_timer = self.root.after(16, self._animate_banner)
-        self._banner_indicator(max(760, self.canvas.winfo_width()))
+        self._banner_indicator()
 
-    def _banner_indicator(self, width):
+    def _banner_indicator(self):
         self.canvas.delete("indicator")
         level = self._banner_level
-        center = width - 87
-        radius = 21 + level * 4
-        color = '#%02x%02x%02x' % (round(115 + 100 * level), round(186 + 61 * level), 255)
-        self.canvas.create_oval(center - radius, 183 - radius, center + radius, 183 + radius,
-                                outline=color, width=1 + level, tags="indicator")
-        offset = level * 4
-        self.canvas.create_line(center - 7 + offset, 190 - offset, center + 7 + offset, 176 - offset,
-                                arrow="last", arrowshape=(9, 10, 4), width=2, fill=color, tags="indicator")
+        center = self.layout.right - 40
+        middle = (self.layout.hero[1] + self.layout.hero[3]) / 2
+        radius = 30 + level * 3
+        self.canvas.create_oval(center - radius, middle - radius, center + radius, middle + radius,
+                                outline=TEXT, width=1 + level, tags="indicator")
+        self.canvas.create_line(center, middle + 5 - level * 4, center, middle - 11 - level * 4,
+                                arrow="last", arrowshape=(8, 9, 5), width=2, fill=TEXT, tags="indicator")
+        self.canvas.create_line(center - 11, middle + 5, center - 11, middle + 11, center + 11, middle + 11,
+                                center + 11, middle + 5, width=2, fill=TEXT, joinstyle="round", tags="indicator")
 
     def _choose_from_banner(self, event):
         if self._inside_banner(event):
             self._browse_input()
 
     def _field_focus(self, event):
+        self._focus_line(event.widget if event.type == tk.EventType.FocusIn else None)
+
+    def _focus_line(self, widget):
         self.canvas.delete("focus")
-        if event.type == tk.EventType.FocusIn:
-            row = self.fields.index(event.widget)
-            self.canvas.create_line(210, 359 + row * 54, self.canvas.winfo_width() - 184,
-                                    359 + row * 54, fill=CYAN, tags="focus")
+        if widget in self.fields:
+            top = self.layout.settings + 55 + self.fields.index(widget) * 52
+            self.canvas.create_line(self.layout.field + 8, top, self.layout.right - 136, top,
+                                    fill=CYAN, width=2, tags="focus")
 
     def _resize(self, event):
         if self._resize_timer is not None:
@@ -276,97 +285,152 @@ class PremiereSolveWindow:
 
     def _text(self, left, top, text, size=14, color=TEXT, bold=False, **options):
         return self.canvas.create_text(left, top, text=text, fill=color, anchor="w",
-                                       font=(FONT, -size, "bold" if bold else "normal"), **options)
+                                       font=(self.family, -size, "bold" if bold else "normal"), **options)
 
     def _redraw(self):
         from PIL import ImageTk
-        from premieresolve.glass import backdrop
+        from premieresolve.glass import Layout, backdrop
 
+        if self._resize_timer is not None:
+            self.root.after_cancel(self._resize_timer)
         self._resize_timer = None
-        width, height = max(760, self.canvas.winfo_width()), max(704, self.canvas.winfo_height())
-        image = backdrop(width, height)
+        layout = Layout(max(720, self.canvas.winfo_width()), max(664, self.canvas.winfo_height()))
+        self.layout = layout
+        image = backdrop(layout)
         self._backdrop = ImageTk.PhotoImage(image)
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, image=self._backdrop, anchor="nw")
-        self.canvas.create_image(54, 42, image=self._icon)
-        title = self._text(86, 42, "PremiereSolve", 23, bold=True)
-        self._text(self.canvas.bbox(title)[2] + 12, 44, f"v{__version__}", 13, MUTED)
-        self.canvas.create_oval(width - 190, 38, width - 182, 46, fill="#65ecc0", outline="")
-        self._text(width - 172, 42, "Local processing", 14, MUTED)
-        self.tools_button.place_on(image, width - 309, 25, 98, 34)
-        self._banner(width)
-        self.browse_button.place_on(image, 62, 214, 165, 42)
+        self.canvas.create_image(layout.margin + 18, 36, image=self._icon)
+        title = self._text(layout.margin + 46, 36, "PremiereSolve", 20, bold=True)
+        self._text(self.canvas.bbox(title)[2] + 10, 38, f"v{__version__}", 12, MUTED)
+        edge = layout.hero[2]
+        self.canvas.create_oval(edge - 254, 32, edge - 246, 40, fill="#62dba5", outline="")
+        self._text(edge - 238, 36, "Local processing", 13, MUTED)
+        self.tools_button.place_on(image, edge - 92, 19, 92, 34)
+        self._banner()
+        self.browse_button.place_on(image, layout.left, layout.hero[3] - 58, 160, 38)
         for row, (label, button) in enumerate((("Destination", self.folder_button), ("Media folders", self.media_button))):
-            top = 320 + row * 54
-            self._text(58, top + (20 if not row else 12), label, 15, bold=True)
+            top = layout.settings + 20 + row * 52
+            self._text(layout.left, top + (18 if not row else 9), label, 14, bold=True)
             if row:
-                self._text(58, top + 31, "", 12, MUTED, tags="media_hint")
+                self._text(layout.left, top + 28, "", 12, MUTED, tags="media_hint")
                 self._text_media_hint()
-            self.fields[row].place(x=210, y=top + 7, width=width - 394, height=26)
-            button.place_on(image, width - 156, top, 100, 40)
-        self.export_button.place_on(image, width - 252, 448, 196, 46)
-        self._text(58, 471, "", 14, MUTED, width=width - 330, tags="status")
-        self._update_status()
-        self._text(58, 558, "Options", 17, bold=True)
-        self.inventory_option.place_on(image, 156, 541, 184, 34)
-        self.auto_option.place_on(image, 352, 541, 180, 34)
-        if self._format is not ProjectFormat.PREMIERE:
-            self.auto_option.place_forget()
-        self.lut_option.place_on(image, 352, 541, 180, 34)
-        if self._format not in (ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE):
-            self.lut_option.place_forget()
-        self.open_button.place_on(image, width - 184, 540, 128, 36)
-        self._text(58, 602, self._empty_hint, 14, MUTED, tags="empty", width=width - 116)
+            self.fields[row].place(x=layout.field + 10, y=top + 5, width=layout.right - layout.field - 148, height=26)
+            button.place_on(image, layout.right - 112, top, 112, 36)
+        self._focus_line(self.root.focus_get())
+        self._text(layout.left, layout.settings + 146, "Options", 14, bold=True)
+        self.inventory_option.place_on(image, layout.field - 12, layout.settings + 129, 180, 34)
+        for control, visible in ((self.auto_option, self._format is ProjectFormat.PREMIERE),
+                                 (self.lut_option, self._format in (ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE))):
+            if visible:
+                control.place_on(image, layout.field + 180, layout.settings + 129, 196, 34)
+            else:
+                control.place_forget()
+        self._text(layout.field, layout.settings + 178, self._option_hint, 13, MUTED, tags="hint")
+        self._text(layout.left, layout.report + 28, "Export Summary" if self.input_path.get() else "Supported Projects",
+                   16, bold=True, tags="summary_title")
+        if self.export_folder:
+            self.open_button.place_on(image, layout.right - 124, layout.report + 10, 124, 34)
+        else:
+            self.open_button.place_forget()
+        self._preview()
         if self.output.get("1.0", "end-1c"):
             self._show_output()
+        self.export_button.place_on(image, edge - 180, layout.footer + 23, 180, 42)
+        self._text(layout.margin, layout.footer + 44, "", 14, MUTED, width=edge - layout.margin - 212, tags="status")
+        self._update_status()
+        if self.busy:
+            self.canvas.coords("status", layout.margin, layout.footer + 28)
+            self._draw_progress()
 
-    def _banner(self, width):
+    def _preview(self):
         from tkinter import font
 
+        layout = self.layout
+        rows = (("Premiere Pro", ".prproj   →   Resolve project, timelines and XML"),
+                ("DaVinci Resolve", ".drp or .drt   →   Premiere Pro project"))
+        if self.input_path.get():
+            source = self.input_path.get()
+            detail = font.Font(root=self.root, family=self.family, size=-14)
+            while len(source) > 2 and detail.measure(source) > layout.right - layout.field:
+                source = "…" + source[2:]
+            output = "Choose a supported project to continue."
+            if self._format is ProjectFormat.PREMIERE:
+                output = "Resolve (.drp, .drt), XML and conversion report"
+            elif self._format:
+                output = "Premiere Pro (.prproj) and conversion report"
+            rows = (("Source", source), ("Export targets", output))
+        for index, (label, detail) in enumerate(rows):
+            top = layout.report + 64 + index * 32
+            self._text(layout.left, top, label, 14, tags="empty")
+            self._text(layout.field, top, detail, 14, MUTED, tags="empty")
+
+    def _banner(self):
+        from tkinter import font
+
+        layout = self.layout
         self.canvas.delete("banner")
-        self._banner_indicator(width)
+        self._banner_indicator()
         path = self.input_path.get()
         label = Path(path).name if path else "Drop a project here"
-        size = 26 if path else 32
-        face = font.Font(root=self.root, family=FONT, size=-size, weight="bold")
-        while len(label) > 8 and face.measure(label) > width - 185:
-            label = label[:-2] + "…"
-        title = "SOURCE PROJECT" if not self._format else (
-            "PREMIERE PRO   →   DAVINCI RESOLVE" if self._format is ProjectFormat.PREMIERE
-            else "DAVINCI RESOLVE   →   PREMIERE PRO")
-        self._text(64, 116, title, 12, CYAN, True, tags="banner")
-        self._text(62, 154, label, size, bold=True, tags="banner")
-        subtitle = str(Path(path).parent) if path else "DaVinci Resolve (.drp, .drt)   ·   Premiere Pro (.prproj)"
-        detail = font.Font(root=self.root, family=FONT, size=-14)
-        while len(subtitle) > 2 and detail.measure(subtitle) > width - 205:
-            subtitle = "…" + subtitle[2:]
-        self._text(64, 188, subtitle, 14, MUTED, tags="banner")
-        self.browse_button.configure(text="Change project" if path else "Choose project")
+        size = 24 if path else 28
+        limit = (layout.right - layout.left) * .66
+        face = font.Font(root=self.root, family=self.family, size=-size, weight="bold")
+        if face.measure(label) > limit:
+            suffix = label[-12:]
+            prefix = label[:-12]
+            while prefix and face.measure(prefix + "…" + suffix) > limit:
+                prefix = prefix[:-1]
+            label = prefix + "…" + suffix
+        description = "Premiere Pro (.prproj) or DaVinci Resolve (.drp, .drt)"
+        if path:
+            description = "Unrecognized project format"
+            if self._format:
+                description = ("Premiere Pro  →  DaVinci Resolve" if self._format is ProjectFormat.PREMIERE
+                               else "DaVinci Resolve  →  Premiere Pro")
+        middle = (layout.hero[1] + layout.hero[3]) // 2
+        self._text(layout.left, middle - 42, label, size, bold=True, tags="banner")
+        self._text(layout.left, middle - 10, description, 14, CYAN if path else MUTED, tags="banner")
+        self._text(layout.left + 174, layout.hero[3] - 39, "⌘O" if sys.platform == 'darwin' else "Ctrl+O",
+                   13, MUTED, tags="banner")
+        self.browse_button.accent = not self._format
+        self.browse_button.configure(text="Change Project…" if path else "Choose Project…")
 
     def _update_status(self, *args):
         self.canvas.itemconfigure("status", text=self.status.get())
 
     def _show_output(self):
+        layout = self.layout
         self.canvas.itemconfigure("empty", state="hidden")
-        self.results_card.place(x=54, y=586, relwidth=1, width=-108, relheight=1, height=-628)
+        self.canvas.itemconfigure("summary_title", text="Export Summary")
+        self.results_card.place(x=layout.left - 8, y=layout.report + 48, width=layout.right - layout.left + 16,
+                                height=layout.footer - layout.report - 60)
+
+    def _draw_progress(self):
+        self.canvas.delete("progress")
+        layout = self.layout
+        start = layout.margin + 4
+        span = layout.hero[2] - start - 260
+        top = layout.footer + 59
+        length = span * self._fill
+        self.canvas.create_line(start, top, start + span, top, width=8, capstyle="round",
+                                fill="#36425a", tags="progress")
+        phase = time.monotonic() * 0.22
+        segments = min(150, max(1, math.ceil(length / 3)))
+        for index in range(segments):
+            left = start + length * index / segments
+            self.canvas.create_line(left, top, left + length / segments, top, width=6,
+                                    capstyle="round", fill=_progress_color(index / segments - phase), tags="progress")
+        self._text(start + span + 16, top, f"{self._fill:.0%}", 13, bold=True, tags="progress")
 
     def _progress(self):
-        self.canvas.delete("progress")
+        self.canvas.coords("status", self.layout.margin, self.layout.footer + (28 if self.busy else 44))
         if self.busy:
-            span = max(100, self.canvas.winfo_width() - 164)
             self._fill += (self._stage - self._fill) * 0.12
-            length = span * self._fill
-            self.canvas.create_line(56, 432, 56 + span, 432, width=10, capstyle="round",
-                                    fill="#314766", tags="progress")
-            phase = time.monotonic() * 0.22
-            segments = min(150, max(1, math.ceil(length / 3)))
-            for index in range(segments):
-                left = 56 + length * index / segments
-                self.canvas.create_line(left, 432, left + length / segments, 432, width=8,
-                                        capstyle="round", fill=_progress_color(index / segments - phase),
-                                        tags="progress")
-            self._text(72 + span, 432, f"{self._fill:.0%}", 13, bold=True, tags="progress")
+            self._draw_progress()
             self._progress_timer = self.root.after(24, self._progress)
+        else:
+            self.canvas.delete("progress")
 
     def _on_drop(self, event: object) -> None:
         paths = self.root.tk.splitlist(getattr(event, "data", ""))
@@ -394,6 +458,7 @@ class PremiereSolveWindow:
         self.tools.entryconfigure(0, state="disabled")
         self.tools.entryconfigure(1, state="disabled")
         self._format = None
+        self.tools_button.configure(state="disabled")
         self.export_folder = None
         self.report_text = ""
         self.output.configure(state="normal")
@@ -407,22 +472,22 @@ class PremiereSolveWindow:
             detected = detect_format(path)
         except (OSError, ValueError) as exc:
             self.export_button.configure(state="disabled")
-            self.status.set(f"Could not identify input: {exc}")
-            self._banner(max(760, self.canvas.winfo_width()))
+            self._redraw()
+            self.status.set("Couldn’t open the project. Check the file format.")
+            self._write_output([("error", str(exc))])
             return
         if not self.destination.get():
             self.destination.set(str(path.parent))
         self._format = detected
+        self.tools_button.configure(state="normal")
         self.tools.entryconfigure(0, state="normal")
-        self._banner(max(760, self.canvas.winfo_width()))
         self.export_button.configure(state="normal")
         if detected is ProjectFormat.PREMIERE:
-            self.auto_option.place(x=352, y=541, width=180, height=34)
-            self.status.set("Ready to export XML and check Resolve archive eligibility.")
+            self.status.set("Ready to convert to DaVinci Resolve.")
         else:
             self.tools.entryconfigure(1, state="normal")
-            self.lut_option.place(x=352, y=541, width=180, height=34)
             self.status.set("Ready to export a Premiere Pro project.")
+        self._redraw()
 
     def _browse_destination(self) -> None:
         folder = filedialog.askdirectory(title="Choose where to create the export")
@@ -529,7 +594,9 @@ class PremiereSolveWindow:
             return
         dialog = tk.Toplevel(self.root)
         dialog.title("Link LUTs · PremiereSolve")
-        dialog.geometry("850x520")
+        dialog.geometry("820x520")
+        dialog.minsize(580, 360)
+        dialog.configure(background=BACKGROUND)
         dialog.transient(self.root)
         dialog.grab_set()
 
@@ -546,22 +613,44 @@ class PremiereSolveWindow:
             dialog.protocol("WM_DELETE_WINDOW", cancel)
             dialog.bind("<Escape>", lambda event: cancel())
         self.status.set("LUT assignments apply to the next export.")
-        tabs = ttk.Notebook(dialog)
-        tabs.pack(fill="both", expand=True, padx=14, pady=10)
+        style = ttk.Style(dialog)
+        style.configure('Review.TNotebook', background=BACKGROUND, borderwidth=0,
+                        bordercolor='#394456', lightcolor='#394456', darkcolor='#394456')
+        style.configure('Review.TNotebook.Tab', background='#222936', foreground=MUTED,
+                        padding=(16, 8), font=(self.family, -13, 'bold'), bordercolor='#394456',
+                        lightcolor='#394456', darkcolor='#394456')
+        style.map('Review.TNotebook.Tab', background=[('selected', '#2359b7')], foreground=[('selected', TEXT)],
+                  padding=[('selected', (16, 8))])
+        style.configure('Review.TFrame', background='#222936')
+        style.configure('Review.TLabel', background='#222936', foreground=TEXT, font=(self.family, -14))
+        style.configure('Review.TEntry', fieldbackground='#141822', foreground=TEXT, insertcolor=TEXT,
+                        bordercolor='#47536a', lightcolor='#141822', darkcolor='#141822')
+        style.configure('Review.TButton', font=(self.family, -13), padding=(10, 6), background='#374355',
+                        foreground=TEXT, bordercolor='#51617b', lightcolor='#374355', darkcolor='#374355')
+        style.map('Review.TButton', background=[('pressed', '#29374b'), ('active', '#475c76')])
+        style.configure('Primary.Review.TButton', foreground=TEXT, background='#195dcf')
+        style.map('Primary.Review.TButton', background=[('pressed', '#1246a3'), ('active', '#2069e2')])
+        tabs = ttk.Notebook(dialog, style='Review.TNotebook')
+        tabs.pack(fill="both", expand=True, padx=20, pady=20)
         clip_ids = {key for key, _ in rows}
         sources = [(entry["name"], f"{entry['name']}  ·  {entry['clips']} clips  ·  {entry['status']}  "
                     f"{entry['path'] or ''}") for entry in report if entry["name"] not in clip_ids]
 
         def page(title, items, hint):
-            frame = ttk.Frame(tabs)
+            frame = ttk.Frame(tabs, style='Review.TFrame', padding=16)
             tabs.add(frame, text=title)
-            ttk.Label(frame, text=hint, wraplength=760).pack(anchor="w", pady=8)
+            description = ttk.Label(frame, text=hint, style='Review.TLabel', wraplength=700)
+            description.pack(anchor="w", pady=(0, 16))
+            frame.bind('<Configure>', lambda event: description.configure(wraplength=max(300, event.width - 40)))
             search = tk.StringVar()
-            ttk.Label(frame, text="Filter by name, timeline or frame").pack(anchor="w")
-            ttk.Entry(frame, textvariable=search).pack(fill="x", pady=5)
-            buttons = ttk.Frame(frame)
-            buttons.pack(side="bottom", fill="x", pady=8)
-            listing = tk.Listbox(frame, selectmode="extended", exportselection=False)
+            ttk.Label(frame, text="Filter by name, timeline or frame", style='Review.TLabel').pack(anchor="w")
+            ttk.Entry(frame, textvariable=search, font=(self.family, -14), style='Review.TEntry').pack(
+                fill="x", pady=8, ipady=4)
+            buttons = ttk.Frame(frame, style='Review.TFrame')
+            buttons.pack(side="bottom", fill="x", pady=(16, 0))
+            listing = tk.Listbox(frame, selectmode="extended", exportselection=False, bg='#141822', fg=TEXT,
+                                 font=(self.family, -14), selectbackground='#2359b7', relief='flat',
+                                 highlightbackground='#47536a', highlightcolor=CYAN, highlightthickness=1)
             scroll = ttk.Scrollbar(frame, command=listing.yview)
             scroll.pack(side="right", fill="y")
             listing.configure(yscrollcommand=scroll.set)
@@ -594,11 +683,12 @@ class PremiereSolveWindow:
                 refresh()
 
             search.trace_add("write", refresh)
-            ttk.Button(buttons, text="Choose cube…", command=assign).pack(side="left")
-            ttk.Button(buttons, text="Clear override", command=lambda: assign(True)).pack(side="left")
-            ttk.Button(buttons, text="Continue export" if before_export else "Done", command=finish).pack(side="right")
+            ttk.Button(buttons, text="Choose LUT…", style='Review.TButton', command=assign).pack(side="left")
+            ttk.Button(buttons, text="Clear Override", style='Review.TButton', command=lambda: assign(True)).pack(side="left", padx=8)
+            ttk.Button(buttons, text="Continue Export" if before_export else "Done", style='Primary.Review.TButton',
+                       command=finish).pack(side="right")
             if before_export:
-                ttk.Button(buttons, text="Cancel", command=cancel).pack(side="right")
+                ttk.Button(buttons, text="Cancel", style='Review.TButton', command=cancel).pack(side="right", padx=8)
             refresh()
 
         page("Source LUTs", sources, "Choose a replacement for all uses of a LUT. Detection results are from the last scan.")
@@ -617,7 +707,8 @@ class PremiereSolveWindow:
         self.tools.entryconfigure(0, state="normal" if not busy and self._format else "disabled")
         self.tools.entryconfigure(1, state="normal" if not busy and self._format in (
             ProjectFormat.RESOLVE_PROJECT, ProjectFormat.RESOLVE_TIMELINE) else "disabled")
-        for control in (self.inventory_option, self.auto_option, self.lut_option, self.tools_button, self.browse_button, self.folder_button,
+        self.tools_button.configure(state=state if self._format else 'disabled')
+        for control in (self.inventory_option, self.auto_option, self.lut_option, self.browse_button, self.folder_button,
                         self.media_button, self.fields[0]):
             control.configure(state=state)
         self.fields[1].configure(state="disabled" if busy else "readonly")
@@ -787,7 +878,7 @@ class PremiereSolveWindow:
             self._show_luts(*payload)
             return
         if kind == "error":
-            self.status.set("Export failed. See the message below.")
+            self.status.set("Export failed. See the export summary.")
             self._write_output([("error", str(payload))])
             return
         if kind == "inventory":
@@ -799,6 +890,7 @@ class PremiereSolveWindow:
         assert isinstance(summary, dict)
         self.export_folder = Path(str(summary["folder"]))
         self.open_button.configure(state="normal")
+        self._redraw()
         self.report_text = json.dumps(summary, indent=2)
         project_report = summary["project"]
         ok = project_report.get("succeeded") and all(
