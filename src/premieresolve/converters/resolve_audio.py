@@ -94,6 +94,12 @@ def _volume_db(value):
     return 20 * math.log10(level / _UNITY) if level else None
 
 
+def premiere_volume_level(decibels):
+    if not -150 <= decibels <= 60:
+        raise ValueError('Invalid Fairlight level')
+    return _level(0.0 if decibels == -150 else _UNITY * 10 ** (decibels / 20))
+
+
 def level_measurements(effect, control):
     names = {'Level'} if effect.native_identifier in _VOLUME else set()
     if effect.native_identifier == 'Internal Channel Volume Stereo':

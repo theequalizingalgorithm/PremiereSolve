@@ -21,6 +21,32 @@ Keep reports private: they can include paths, marker notes and titles.
 
 ## Cross-stage audit — 2026-12-20
 
+Motion + Transform stacks now account for both pivots, both rotation angles,
+independent zoom and the source-to-sequence pixel ratio. Adjustment layers use
+the sequence raster, not a guessed footage size. For animated combinations the
+writer samples visible whole frames, up to 100,000 frames, and writes one native
+transform. This preserves sampled geometry, not two separately editable effects.
+The adjustment regression checks an off-center 50% zoom rotating through 90°
+over 48 frames and reads all 49 rotation samples back in Premiere coordinates.
+Inner rotation combined with nonuniform outer scaling can require shear and is
+not approximated. Explicit skew, third-party effects, arbitrary node grades and
+Bezier/hold interpolation are not solved by this transform mapping.
+
+Timeline marker type, target and location travel as custom metadata, not Resolve
+actions. Resolve timeline marker positions and durations are still whole frames.
+Speed changes, reverse, holds and piecewise-linear ramps are checked against the
+native time-map decoder. Animated effects on retimed clips, pitch preservation
+and optical-flow equivalence are not covered by those checks.
+
+The bidirectional regression fixture checks a six-frame audio offset at 24 fps,
+a renamed right-channel edit and the original media identity through both DRP
+and DRT. Duplicate or incomplete Premiere link groups are not reduced to smaller
+linked selections. A dangling object reference remains an input error. Native
+archive verification checks reciprocal peer IDs against the intended timeline
+items. The clip-volume fixture also reads the exported Fairlight envelope back
+through Premiere and compares sampled levels on the source clock. This tests
+clip automation, not track faders, buses, plug-ins or the audible mix.
+
 The five V8 full-project blockers are not a fidelity score. The measurements
 below include source sequences and alternate versions, not just shots audible
 or visible in the final cut. No new Resolve host import is established here.
@@ -275,6 +301,16 @@ Premiere audio selections. The offline test recovers 38 of 134 WAV stream names;
 the remaining labels need recording metadata or editor confirmation.
 
 ### Native dissolve differential
+
+The editor confirmed the 0.3.14 MTG camera and dissolve fixes. The subsequent
+change retains the same default filter bytes and maps static Premiere Start/End
+percentages into normalized progress endpoints for two-sided Cross Dissolve
+and Dip to Black. The private plan includes these endpoints. File round trips
+cover partial and descending ranges, an off-center cut, and the original native
+24-frame records. Animated or malformed endpoint controls are reported, not
+treated as verified equivalents. Check partial ranges and preset easing in the
+host before claiming visual parity. The [inverse audit](resolve_to_premiere_audit.md)
+tracks the new Premiere-side checks separately.
 
 Resolve's `Timeline 2.drt` has two centered 24-frame transitions at absolute
 frames 86468 and 86551. Both have `AlignmentType=2` and `Position=2`, not
@@ -615,20 +651,124 @@ The Premiere reader distinguishes `Clip/PlaybackSpeed` from the separate
 `TimeRemapping` → `TimeComponentParam` graph. The latter's ordinates are
 source positions in seconds, not speed percentages. The private inventory stores
 record/source point pairs as rational seconds. An unreadable curve blocks its
-native export rather than silently becoming a 1× cut. Direct-media linear maps
+native export rather than silently becoming a 1× cut. Direct-media and compound video linear maps
 use `Sm2TimeMap` with a separate source limit. A constant hold uses two equal
 source positions and an empty In. A descending speed range starts one source
 frame before its exclusive high endpoint. The writer re-parses the serialized
-curve and compares the placement and points; the reverse converter is unchanged.
+curve and compares the placement and points. Read-back also checks that the
+reader decoded the same retimed placements, including compound sources.
 Check actual playback, endpoint cadence, pitch and interpolation in both hosts.
-Eased curves, nested retimes, animated effects combined with speed changes and
+Eased curves, nested audio retimes, animated effects combined with speed changes and
 Premiere hold modes other than a zero speed or flat curve remain unverified.
+
+### Paired Premiere retime references
+
+Both `37_retime.prproj` and `25_time_remap.prproj` place Seq A in Seq B at
+30000/1001 fps. The child uses a still with a synthetic duration not divisible
+by the frame period. Only a stream marked `IsStill` may use the whole frames
+of this duration. The nested audio remains at 1× for all 178 frames.
+
+- `37_retime`: 178 record frames consume 89 source frames. `PlaybackSpeed`
+  is 0.5; `TimeInterpolationType` is a separate video property, not a speed key.
+- `25_time_remap`: native record → source pairs in frames are 0 → 0, 51 → 51,
+  87.5 → 124 and 141.5 → 178. These slopes are 1×, 2×, 1×. The cut ends at
+  frame 142. Resolve's last valid source frame is 177, not the exclusive 178.
+  The exported curve clamps there, preserving the half-frame speed change.
+
+Regression checks sample each visible video frame in both DRP and DRT, then
+compare the returned PRPROJ keys and independent audio timing. Separate synthetic
+tests cover constant 2×, reverse, hold, normal and 1× → 0.25× → 1×. Neither
+reference establishes eased handles or optical flow; unsupported interpolation
+blocks native export. These are structural checks, not host playback tests.
+
+### Gradual speed changes and interpreted footage
+
+`Swimmer.prproj` has a 390-frame normal edit and a 658-frame final edit at
+60000/1001. Its three paired 7/8 transitions have zero handles. The neighboring
+source slopes are 1× → 0.5× → 0.1× → 1×. For each transition, the source span
+agrees with elapsed time times the mean of its two neighboring speeds. The
+reader checks this condition before integrating a linear speed change, sampling
+source positions at visible frame times and retaining subframe boundaries.
+This is a reconstruction, not a render comparison or editable handle transfer.
+
+The Live Class car sequence records 16 native 50 fps video streams with an
+explicit 25 fps interpretation (`IsFrameRateOverridden`, `OveriddenFrameRate`).
+Use the ratio of native to interpreted tick periods to convert source positions
+to physical seconds, without changing file metadata, timeline rate or linked
+audio. Four of its 13 time-remapped cuts trim away all nonzero handles. Nine
+intersect at least one such transition. Their handles cannot be calibrated from
+endpoints alone; a matched source-frame readout or render would distinguish
+curves with identical integrated duration. Do not silently substitute a linear
+speed change. Other export blockers in this project include fractional edits,
+three graphics, animated processing on a retimed placement, Mirror/Replicate
+adjustments and Lumetri controls.
+
+Three of the four cuts outside the eased intervals also have `PlayBackwards`
+on the clip alongside `TimeRemapping`. Do not interpret these as forward cuts:
+the reverse clock relative to a trimmed remap needs separate verification.
+Plain reverse is independent of speed magnitude. The reader accepts a negative
+legacy speed or the direction flag; the Premiere writer emits the direction flag
+and a positive magnitude when it differs from 1×.
+
+### Testing handle interpretations without a render
+
+See the [patent-based calibration study](retime_calibration.md) for additional
+curve families, ranked host probe positions and the independent measurement protocol.
+
+Run `PYTHONPATH=src python scripts/compare_speed_handles.py path/to/project.prproj`.
+This diagnostic compares two hypothetical symmetric velocity envelopes for each
+paired 7/8 interval with equal positive handle widths. It does not claim that
+the stored fields are CSS coordinates. For a width `w`, the diagnostic tests
+horizontal arms of `w/100` and `w/200`, setting both endpoint tangents horizontal
+in both alternatives. It does not fit the remaining handle fields. The unit
+cubic maps parameter `u` to elapsed fraction `x(u)` and velocity fraction `y(u)`.
+Invert `x` first, then integrate `y(u) x'(u)` to recover source displacement.
+This differs from evaluating a position curve directly.
+
+On all 20 saved Live Class intervals both candidate totals agree with the
+stored source spans to within 4.4e-11 seconds. Yet 15 midpoint differences exceed
+one interpreted frame at 25 fps; the largest is 0.31723 seconds (7.93 frames).
+These are full saved intervals, not necessarily visible edits or observed host
+errors. Symmetry alone yields the same area for different curve shapes. Neither
+candidate drives conversion. A matched source-position trace or numbered-frame
+render is needed to distinguish them. The comparison uses original math code,
+not copied external implementations or new dependencies.
 
 External checks used the public py-premiere minimal fixtures 20, 21, 23, 25,
 32, 37 and 48, and the davinci-resolve-mcp vendor format's half-speed and
 dynamic time-map hex fixtures. These were read for comparison only, not bundled.
 The half-speed map's last coordinate extends a fraction of a frame past the
 last valid frame; allow that only at the endpoint, not at internal speed keys.
+
+### Retime validation and frame interpolation
+
+Before publishing a DRP or DRT, compare both the serialized points and the
+timeline reader's recovered record/source coordinates with the normalized map
+(absolute tolerance one nanosecond for decoded seconds). This includes constant
+holds, reversed exclusive trims and final-frame clipping. A synthetic 24 fps
+100% → 25% → 100% test checks all 48 visible frame positions against accumulated
+mid-frame velocities through both archives and back to Premiere. This validates
+the converter's math, not a render or a save/reopen inside either application.
+
+[CrossFlow's retiming notes](https://nablast.com/crossflow/docs/keyframes-and-time-remapping/)
+distinguish a transition extending beyond an edit from the visible retime.
+PremiereSolve reports the number of timeline frames outside each affected map
+at a two-sided transition: post-cut for outgoing, pre-cut for incoming. This is
+a check for unverified extrapolation, not proof the source lacks handles. It
+does not change the cut, invent keys or extend source trims.
+
+[Premiere interpolation](https://helpx.adobe.com/premiere/desktop/edit-projects/change-clip-speed/apply-time-interpolation-methods-to-adjust-clip-speed.html)
+and [Resolve speed processing](https://docs.imaster.org/davinci-resolve-21-manual/part-7-editing-effects-and-transitions/ch.-58-speed-effects)
+describe how to render a fractional source position, not how to derive it.
+Frame Sampling / Nearest, Frame Blending / Frame Blend and Optical Flow are
+functional comparisons, not proven enum pairs or identical pixel algorithms.
+Explicit Premiere `TimeInterpolationType` values remain in the private inventory
+and are reported as unapplied, even without a speed change. No numeric mode
+is inferred from a label. Neither [RIFE](https://github.com/hzwer/ECCV2022-RIFE)
+nor [Super SloMo](https://jianghz.me/projects/superslomo/) supplies native
+project parameter mappings; no model, rendered substitute or Fusion effect is
+added. The [drpkit](https://github.com/higuchiki/drpkit) source and format notes
+reviewed did not establish the missing parameter mapping either.
 
 `BE.Sequence.IsMergedClip` marks a source, not a standalone editorial timeline.
 It uses a compound sequence with its own placements; explicit Premiere links

@@ -12,6 +12,7 @@ import uuid
 import xml.etree.ElementTree as ET
 
 from premieresolve.converters.report import ConversionIssue, ConversionReport, IssueSeverity, SourceOmission
+from premieresolve.converters.resolve_audio import premiere_volume_level
 from premieresolve.model import Clip, ClipKind, Marker, MediaAsset, Project, Sequence, Time
 from premieresolve.readers.premiere import MARKER_COLORS, TICKS_PER_SECOND
 from premieresolve.versions import select_writer_profile
@@ -22,11 +23,14 @@ from premieresolve.graphics import add_graphic
 
 
 _CLASSES = {
+    'TimeRemapping': ('ace5148e-9c9b-40ed-9f82-64cb67308464', '2', False),
+    'TimeComponentParam': ('278ae1f9-ab7b-4dff-a53c-21029a399a9d', '9', False),
     "Project": ("62ad66dd-0dcd-42da-a660-6d8fbde94876", "45", False),
     "RootProjectItem": ("1c307a89-9318-47d7-a583-bf2553736543", "1", True),
     "BinProjectItem": ("dbfd6653-24da-480e-a35e-ba45e9504e4b", "1", True),
     "ClipProjectItem": ("cb4e0ed7-aca1-4171-8525-e3658dec06dd", "1", True),
     "Sequence": ("6a15d903-8739-11d5-af2d-9b7855ad8974", "12", True),
+    "Link": ("149d4ea5-a7d4-4b34-9bb7-16d783904bf2", "1", False),
     "VideoTrackGroup": ("9e9abf7a-0918-49c2-91ae-991b5dde77bb", "13", False),
     "AudioTrackGroup": ("9b9238b9-53a8-4cc3-b03f-b36246d052e6", "6", False),
     "DataTrackGroup": ("b714b71d-6838-48dd-9b77-db19088ced7e", "1", False),
@@ -60,6 +64,8 @@ _CLASSES = {
     "AudioStream": ("0b5cf52f-2b85-4863-890b-8844b64ecfe9", "8", False),
     "VideoComponentChain": ("0970e08a-f58f-4108-b29a-1a717b8e12e2", "3", False),
     "VideoFilterComponent": ("d10da199-beea-4dd1-b941-ed3a78766d50", "9", False),
+    "VideoTransitionTrackItem": ("3eeaed31-f78e-4144-b8e8-077656517181", "6", False),
+    "AudioTransitionTrackItem": ("23f687b6-9c5a-42f4-bea1-e7b3e28e7082", "4", False),
     "PointComponentParam": ("ca81d347-309b-44d2-acc7-1c572efb973c", "4", False),
     "VideoComponentParam": ("fe47129e-6c94-4fc0-95d5-c056a517aaf3", "10", False),
     "ArbVideoComponentParam": ("313e54d4-6903-49ad-b0bf-8262cdd10f4e", "3", False),
@@ -106,6 +112,7 @@ class _Builder:
         self.audio_channels: dict[ET.Element, tuple[int, ...]] = {}
         self.audio_rates = {}
         self.gain_count = self.fade_count = self.skipped_fades = 0
+        self.automated_levels = self.skipped_levels = 0
         self.quantized = 0
         self.frame_size = (1920, 1080)
         self.video_sizes = {}
@@ -177,11 +184,28 @@ class _Builder:
                 "mStartTime": {"ticks": self.ticks(marker.time)},
                 "mType": marker.native_type or "Comment",
             }
+            cues = []
+            if marker.custom_data:
+                try:
+                    payload = json.loads(marker.custom_data)
+                except (ValueError, RecursionError):
+                    payload = None
+                extra = payload.get('DVAMarker') if isinstance(payload, dict) else None
+                if isinstance(extra, dict):
+                    existing = extra.get('mCuePointList')
+                    if isinstance(existing, list):
+                        cues.extend(cue for cue in existing if isinstance(cue, dict)
+                                    and isinstance(cue.get('mKey'), str) and isinstance(cue.get('mValue'), str)
+                                    and not cue['mKey'].startswith('keywordExtDVAv1_'))
+                else:
+                    cues.append({'mKey': 'PremiereSolve.Resolve.CustomData', 'mValue': marker.custom_data})
             if marker.color in MARKER_COLORS:
-                data["mCuePointList"] = [{
+                cues.append({
                     "mKey": f"keywordExtDVAv1_{uuid.uuid4()}",
                     "mValue": json.dumps({"color": MARKER_COLORS[marker.color]}, separators=(",", ":")),
-                }]
+                })
+            if cues:
+                data['mCuePointList'] = cues
             if marker.duration is not None and marker.duration.in_rate(rate) > 1:
                 data["mDuration"] = {"ticks": self.ticks(marker.duration)}
             if marker.comment is not None:
@@ -294,20 +318,75 @@ class _Builder:
         _node(master, "Name", name)
         return master, sources
 
+    def video_time_map(self, core, clip, source, origin):
+        duration = clip.record_end.seconds - clip.record_start.seconds
+        if clip.time_map[0][0] != 0 or clip.time_map[-1][0] != duration:
+            raise ValueError(f'{clip.id}: incomplete video time map')
+        extent = Fraction(int(source.findtext('OriginalDuration')), TICKS_PER_SECOND)
+        keys = []
+        previous = None
+        if origin > 0 and clip.time_map[0][1] == Fraction(origin, TICKS_PER_SECOND):
+            keys.append('0,0.000000000000000000000000,6,0,0,0,0,0;')
+        for record, position in clip.time_map:
+            tick = origin + self.ticks(Time(record))
+            if previous is not None and tick <= previous:
+                raise ValueError(f'{clip.id}: overlapping speed keys')
+            if not 0 <= position <= extent:
+                raise ValueError(f'{clip.id}: speed key outside source duration')
+            keys.append(f'{tick},{float(position):.24f},6,0,0,0,0,0;')
+            previous = tick
+        remaining = self.ticks(Time(extent - clip.time_map[-1][1]))
+        if remaining > 0 and clip.time_map[-1][1] > clip.time_map[-2][1]:
+            keys.append(f'{previous + remaining},{float(extent):.24f},6,0,0,0,0,0;')
+        remap = self.object('TimeRemapping')
+        parameter = self.object('TimeComponentParam')
+        reference = self.ref(core, 'TimeRemapping', remap)
+        core.remove(reference)
+        core.insert(list(core).index(core.find('Source')) + 1, reference)
+        self.ref(remap, 'Keyframes', parameter)
+        _node(parameter, 'Name', 'Speed')
+        _node(parameter, 'IsTimeVarying', 'true')
+        _node(parameter, 'IsLocked', 'false')
+        _node(parameter, 'DiscontinuousInterpolate', 'false')
+        _node(parameter, 'LowerBound', 0)
+        _node(parameter, 'UpperBound', format(float(extent), '.17g'))
+        _node(parameter, 'StartKeyframe', '-91445760000000000,0.000000000000000000000000,0,0,0,0,0,0')
+        _node(parameter, 'Keyframes', ''.join(keys))
+        _node(parameter, 'CurrentValue', 0)
+        _node(parameter, 'ParameterID', -1)
+
     def timeline_clip(
         self, parent: ET.Element, clip: Clip, kind: str, name: str,
         master: ET.Element, source: ET.Element, index: int,
         selected_track_index: int | None = None,
-    ) -> None:
+    ) -> ET.Element:
         start, end = self.ticks(clip.record_start), self.ticks(clip.record_end)
         source_in = clip.source_in or Time(Fraction(0))
         source_out = clip.source_out or Time(
             source_in.seconds + clip.record_end.seconds - clip.record_start.seconds
         )
         source_start, source_end = self.ticks(source_in), self.ticks(source_out)
-        if end <= start or source_end <= source_start:
+        speed = None
+        if len(clip.time_map) == 2:
+            (origin, first), (finish, last) = clip.time_map
+            if origin != 0 or finish != clip.record_end.seconds - clip.record_start.seconds:
+                raise ValueError(f'{clip.id}: retime does not cover the visible edit')
+            speed = (last - first) / finish
+        elif kind == 'Video' and len(clip.time_map) > 2:
+            source_end = source_start + end - start
+        if end <= start or source_end < source_start or (source_end == source_start and speed != 0):
             raise ValueError(f"Clip {clip.id!r} has an invalid or quantized-empty range")
         clip_source = self.source_clip(kind, source, source_start, source_end)
+        if speed is not None:
+            core = clip_source.find('Clip')
+            if speed < 0:
+                _node(core, 'PlayBackwards', 'true')
+            if abs(speed) != 1:
+                _node(core, 'PlaybackSpeed', format(float(abs(speed)), '.17g'))
+        elif kind == 'Video' and len(clip.time_map) > 2:
+            self.video_time_map(clip_source.find('Clip'), clip, source, source_start)
+        if kind == 'Video' and clip.time_interpolation is not None:
+            _node(clip_source, 'TimeInterpolationType', clip.time_interpolation)
         if clip.kind is ClipKind.ADJUSTMENT:
             _node(clip_source, "AdjustmentLayer", "true")
         if kind == "Audio":
@@ -327,12 +406,26 @@ class _Builder:
         self.ref(subclip, "MasterClip", master)
         if kind == "Audio" and len(self.audio_channels.get(source, ())) > 2 and len(channels) == 1:
             _node(subclip, "OrigChGrp", channels[0])
-        _node(subclip, "Name", name)
+        _node(subclip, "Name", clip.instance_name or name)
         item = self.object(f"{kind}ClipTrackItem")
         item_core = _versioned(item, "ClipTrackItem", 8)
         owner = _versioned(item_core, "ComponentOwner")
         size = self.video_sizes.get(source, self.frame_size)
         chain = self.video_chain(clip, size, source_start) if kind == "Video" else self.chain(kind)
+        if kind == 'Audio' and clip.audio_level_keys:
+            try:
+                if len(channels) not in (1, 2) or clip.fade_in or clip.fade_out:
+                    raise ValueError('Unsupported volume stack')
+                points = {self.ticks(key.time): format(premiere_volume_level(key.value), '.15g')
+                          for key in clip.audio_level_keys if key.interpolation == 'linear'}
+                if (len(points) != len(clip.audio_level_keys) or list(points) != sorted(points)
+                        or min(points) < 0):
+                    raise ValueError('Unsupported volume timing')
+            except ValueError:
+                self.skipped_levels += 1
+            else:
+                self.audio_volume(chain, len(channels), self.audio_rates.get(source, 48000), points)
+                self.automated_levels += 1
         if kind == "Audio" and (clip.fade_in or clip.fade_out):
             if len(channels) in (1, 2):
                 self.audio_fades(chain, clip, len(channels), self.audio_rates.get(source, 48000),
@@ -372,6 +465,102 @@ class _Builder:
         else:
             _node(item, "ID", str(uuid.uuid4()))
         self.ref(parent, "TrackItem", item, Index=str(index))
+        return item
+
+    def linked_selections(self, project, sequences, written, report):
+        counts = Counter(member for group in project.sync_groups for member in group.member_ids)
+        exported = 0
+        for group in project.sync_groups:
+            members = group.member_ids
+            owners = {written[member][0] for member in members if written.get(member)}
+            if (len(owners) != 1 or len(members) < 2 or
+                    any(not written.get(member) or counts[member] != 1 for member in members)):
+                report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'linked-selection-omitted',
+                    'Missing, overlapping or cross-sequence linked items; clips left in place.', group.id))
+                continue
+            owner, = owners
+            container = sequences[owner].find('PersistentGroupContainer/LinkContainer')
+            links = container.find('Links')
+            if links is None:
+                links = _versioned(container, 'Links')
+            link = self.object('Link')
+            self.ref(links, 'Link', link, Index=str(len(links)))
+            items = _versioned(_versioned(link, 'TrackItemGroup'), 'TrackItems')
+            for member in members:
+                self.ref(items, 'TrackItem', written[member][1], Index=str(len(items)))
+            exported += 1
+        if exported:
+            report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'linked-selections-written',
+                f'Wrote {exported} linked selections without moving clips. Check linked editing in Premiere.'))
+
+    def dissolve_component(self, item, transition, match):
+        effect = self.object('VideoFilterComponent')
+        self.ref(item, 'VideoFilterComponent', effect)
+        component = _versioned(effect, 'Component', 7)
+        params = _versioned(component, 'Params')
+        for identifier, name, kind, value, lower, upper, control in _dissolve_controls(transition):
+            tag = {'point': 'PointComponentParam', 'curve': 'ArbVideoComponentParam'}.get(kind, 'VideoComponentParam')
+            param = self.object(tag)
+            if kind in _DISSOLVE_CLASSES:
+                param.set('ClassID', _DISSOLVE_CLASSES[kind])
+            self.ref(params, 'Param', param, Index=str(len(params)))
+            if name:
+                _node(param, 'Name', name)
+            if control is not None:
+                _node(param, 'ParameterControlType', control)
+            if kind == 'enum':
+                _node(param, 'DiscontinuousInterpolate', 'true')
+            _node(param, 'ParameterID', identifier)
+            if kind == 'curve':
+                _node(param, 'StartKeyframePosition', -91445760000000000)
+            else:
+                suffix = ',5,4,0,0,0,0' if kind == 'point' else ''
+                _node(param, 'StartKeyframe', f'-91445760000000000,{value},0,0,0,0,0,0{suffix}')
+            if lower is not None:
+                _node(param, 'LowerBound', lower)
+            if upper is not None:
+                _node(param, 'UpperBound', upper)
+        _node(component, 'DisplayName', transition.name)
+        _node(effect, 'VideoFilterType', 2)
+        _node(effect, 'MatchName', match)
+
+    def track_transition(self, parent, kind, transition, written):
+        video = {'Cross Dissolve': 'AE.AE_Impact_Dissolve', 'Dip to Black': 'AE.AE_Impact_Dip_To_Black'}
+        audio = {'Constant Gain': 'Constant Gain', 'Constant Power': 'Constant Power'}
+        match = (video if kind == 'Video' else audio).get(transition.name)
+        if not match or transition.alignment is None:
+            raise ValueError('unsupported preset or unknown alignment')
+        cut = transition.record_start.seconds + transition.alignment.seconds
+        outgoing = [core for clip, core in written if clip.record_end.seconds == cut]
+        incoming = [core for clip, core in written if clip.record_start.seconds == cut]
+        if (not transition.record_start.seconds <= cut <= transition.record_end.seconds
+                or len(outgoing) != 1 or len(incoming) != 1
+                or outgoing[0].find('TailTransition') is not None or incoming[0].find('HeadTransition') is not None):
+            raise ValueError('no unique available pair of written clips')
+        item = self.object(f'{kind}TransitionTrackItem')
+        core = _versioned(item, 'TransitionTrackItem', 3)
+        span = _versioned(core, 'TrackItem', 4)
+        _node(span, 'Start', self.ticks(transition.record_start))
+        _node(span, 'End', self.ticks(transition.record_end))
+        _node(core, 'HasOutgoingClip', 'true')
+        _node(core, 'HasIncomingClip', 'true')
+        _node(core, 'DisplayName', transition.name)
+        _node(core, 'MatchName', match)
+        _node(core, 'Alignment', self.ticks(transition.alignment))
+        if kind == 'Video':
+            self.dissolve_component(item, transition, match)
+        else:
+            _node(item, 'AudioChannelLayout', _audio_layout(2))
+            if match == 'Constant Gain':
+                _node(item, 'FadeShapeType', 0)
+                _node(item, 'FadeShapeValue', 0)
+        items = parent.find('TrackItems')
+        if items is None:
+            items = ET.Element('TrackItems', Version='1')
+            parent.insert(0, items)
+        self.ref(items, 'TrackItem', item, Index=str(len(items)))
+        self.ref(outgoing[0], 'TailTransition', item)
+        self.ref(incoming[0], 'HeadTransition', item)
 
     def audio_fades(self, chain, clip, channels, rate, start, end):
         incoming = self.ticks(clip.fade_in) if clip.fade_in else 0
@@ -382,6 +571,11 @@ class _Builder:
         unity = "0.177827939391"
         points = {start: "0" if incoming else unity, end: "0" if outgoing else unity}
         points[start + incoming] = points[end - outgoing] = unity
+        self.audio_volume(chain, channels, rate, points)
+        self.fade_count += 1
+
+    def audio_volume(self, chain, channels, rate, points):
+        start = min(points)
         volume = self.object("AudioFilterComponent")
         self.ref(chain.find("ComponentChain/Components"), "Component", volume, Index="0")
         audio = _versioned(volume, "AudioComponent", 3)
@@ -415,7 +609,6 @@ class _Builder:
         }, separators=(",", ":")))
         _node(volume, "FilterMatchName", f"Internal Volume {label}")
         _node(volume, "FilterIndex", -1)
-        self.fade_count += 1
 
     def video_chain(self, clip: Clip, size: tuple[int, int], source_start: int) -> ET.Element:
         chain = self.object("VideoComponentChain")
@@ -423,7 +616,9 @@ class _Builder:
         mapped = bool(transform and tuple(axis.name for axis in transform.scale) ==
                       ("Resolve Zoom X", "Resolve Zoom Y") and len(transform.position) == 2)
         fit = min(self.frame_size[0] / size[0], self.frame_size[1] / size[1]) * 100
-        default = not mapped and fit == 100
+        angle = (transform.rotation[0] if transform and len(transform.rotation) == 1
+                 and transform.rotation[0].name == 'Resolve Rotation' else None)
+        default = not mapped and angle is None and fit == 100
         adjustment = clip.kind is ClipKind.ADJUSTMENT
         if default or adjustment:
             _node(chain, "DefaultMotion", "true")
@@ -440,10 +635,16 @@ class _Builder:
         params = _versioned(component, "Params")
         position = anchor = "0.5:0.5"
         scale = width = fit
+        rotation = 0
         animated = {}
         uniform = True
-        if mapped:
+        if angle is not None:
+            rotation = -angle.value
+            if angle.keyframes:
+                animated[5] = [(source_start + self.ticks(key.time), -key.value) for key in angle.keyframes]
+        if mapped or angle is not None:
             self.motion_count += 1
+        if mapped:
             horizontal, vertical = transform.position
             zoom_x, zoom_y = transform.scale
             position = f"{0.5 + horizontal.value}:{0.5 - vertical.value}"
@@ -458,11 +659,11 @@ class _Builder:
                                 f"{0.5 + _axis_value(horizontal, moment)}:{0.5 - _axis_value(vertical, moment)}")
                                for moment in positions]
         if adjustment:
-            self.adjustment_transform(motion, component, params, position, scale, width, uniform, animated)
+            self.adjustment_transform(motion, component, params, position, scale, width, uniform, rotation, animated)
             return chain
         for index, (name, value) in enumerate((
             ("Position", position), ("Scale", scale), ("Scale Width", width), (" ", str(uniform).lower()),
-            ("Rotation", 0), ("Anchor Point", anchor), ("Anti-flicker Filter", 0),
+            ("Rotation", rotation), ("Anchor Point", anchor), ("Anti-flicker Filter", 0),
             ("Crop Left", 0), ("Crop Top", 0), ("Crop Right", 0), ("Crop Bottom", 0),
         ), 1):
             point = index in (1, 6)
@@ -496,12 +697,12 @@ class _Builder:
         _node(motion, "MatchName", "AE.ADBE Motion")
         return chain
 
-    def adjustment_transform(self, motion, component, params, position, scale, width, uniform, animated):
+    def adjustment_transform(self, motion, component, params, position, scale, width, uniform, rotation, animated):
         controls = (
             (1, "Anchor Point", "0.5:0.5", None), (2, "Position", position, 1),
             (11, None, str(uniform).lower(), None), (3, "Scale Height", scale, 2),
             (4, "Scale Width", width, 3), (5, "Skew", 0, None), (6, "Skew Axis", 0, None),
-            (7, "Rotation", 0, None), (8, "Opacity", 100, None), (9, None, "true", None),
+            (7, "Rotation", rotation, 5), (8, "Opacity", 100, None), (9, None, "true", None),
             (10, "Shutter Angle", 0, None), (12, "Sampling", 0, None),
         )
         bounds = {3: (-30000, 30000), 4: (-30000, 30000), 5: (-70, 70), 6: (-32768, 32767),
@@ -537,6 +738,63 @@ class _Builder:
         _node(component, "DisplayName", "Transform")
         _node(motion, "VideoFilterType", 2)
         _node(motion, "MatchName", "AE.ADBE Geometry2")
+
+
+_DISSOLVE_CLASSES = {
+    'number': 'a4ff2d6e-7ac2-44f8-9d52-17d9ca50e542', 'bool': 'cc12343e-f113-4d3b-ae05-b287db77d461',
+    'enum': '6e02e8bb-2569-46b2-8ab1-4ab11c43e9c8', 'layer': '2f2eb0a3-318c-4a93-99fc-f1d319edc864',
+}
+
+
+def _dissolve_controls(transition):
+    def toggle(identifier, label=None, control=None):
+        return identifier, label, 'bool', 'false', None, 'false' if control in (11, 12) else None, control
+
+    def number(identifier, label, value, upper=100, lower=0):
+        return identifier, label, 'number', float(value), lower, upper, None
+
+    dip = transition.name == 'Dip to Black'
+    yield toggle(8100, 'Error occurred', 16)
+    yield toggle(8120, 'Transition Timing', 11)
+    yield number(2, 'Start', transition.progress[0] * 100)
+    yield number(3, 'End', transition.progress[1] * 100)
+    yield toggle(8121, 'Transition Timing', 12)
+    yield toggle(16 if dip else 19, 'Controls', 11)
+    yield toggle(8040, control=16)
+    yield number(19 if dip else 22, 'Seed', 0, 99999)
+    yield toggle(8020, 'Visual Curve Editor', 11)
+    yield 8022, 'Curve Graph', 'curve', None, None, None, 9
+    if dip:
+        yield number(7080, 'Blur Duration', 75)
+        yield number(7081, 'Dissolve Center', 50)
+        yield number(7060, 'Dissolve Time', 10, lower=1)
+        yield toggle(8021, 'Visual Curve Editor', 12)
+        yield number(5, 'Blur Amount', 0)
+        yield number(6, 'Blur Duration', 75)
+        yield number(8, 'Dissolve Time', 10)
+    else:
+        yield number(16, 'Ease In', 34)
+        yield number(17, 'Ease Out', 34)
+        yield toggle(8021, 'Visual Curve Editor', 12)
+        yield 5, 'Type', 'enum', 0, 0, 4, None
+        yield 34, 'Type', 'enum', 0, 0, 3, None
+        yield number(31, 'Focus Amount', 0)
+        yield 32, 'Focus Position', 'point', '0.5:0.5', None, None, None
+        yield toggle(33, 'Invert Focus')
+    yield toggle(17 if dip else 20, 'Controls', 12)
+    yield 8280, '_ Overlay Mode', 'enum', 0, 0, 2, None
+    yield toggle(8281, '_ Overlay Info')
+    yield toggle(8141, control=16)
+    if dip:
+        yield number(21, '_ Applied Version', 260300, 999999)
+    else:
+        yield number(24, '_ Applied Version', 260200, 999999)
+        yield number(8300, None, 0, 16777215)
+        yield number(8301, None, 0, 16777215)
+    yield 9000, '_ Source B Layer', 'layer', 4294967293, None, None, None
+    yield toggle(9020, '_ Overlay Enabled')
+    for identifier, label in enumerate(('Width', 'Height', 'Pixel Ratio'), 9040):
+        yield number(identifier, f'_ Sequence {label}', -1, 1000000000, -1)
 
 
 def _axis_value(axis, moment: Fraction) -> float:
@@ -719,6 +977,7 @@ def _expand_multicam_audio(project: Project, report: ConversionReport) -> Projec
     sequences = {sequence.id: sequence for sequence in project.sequences}
     sources = {source.id: sequences.get(source.sequence_id) for source in project.multicam_sources}
     assets = {asset.id: asset for asset in project.assets}
+    expansions = {}
 
     def resolve(cut: Clip) -> tuple[Clip, ...]:
         source = sources.get(cut.multicam_source_id)
@@ -750,8 +1009,18 @@ def _expand_multicam_audio(project: Project, report: ConversionReport) -> Projec
                 continue
             previous = right
             covered += right - left
+            levels = route.audio_level_keys
+            if cut.audio_level_keys:
+                if levels:
+                    report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'stacked-volume',
+                        'Retained recording automation; overlapping multicam automation not applied.', cut.id))
+                else:
+                    levels = tuple(replace(key, time=Time(key.time.seconds + offset - left))
+                                   for key in cut.audio_level_keys)
             pieces.append(replace(
                 route, id=f"{cut.id}:{route.id}", enabled=cut.enabled and route.enabled,
+                audio_level_keys=levels,
+                instance_name=cut.instance_name or route.instance_name,
                 audio_gain_db=route.audio_gain_db + cut.audio_gain_db,
                 fade_in=(cut.fade_in if left == start else None) or (
                     route.fade_in if left == route.record_start.seconds else None),
@@ -768,14 +1037,27 @@ def _expand_multicam_audio(project: Project, report: ConversionReport) -> Projec
             f"Audio selection {cut.selected_audio_lane!r} written as independent recording edits; "
             f"{float(end - start - covered):.6f} seconds outside recording coverage. Verify sync.", cut.id,
         ))
+        expansions[cut.id] = tuple(piece.id for piece in pieces)
         return tuple(pieces)
 
-    return replace(project, sequences=tuple(
+    expanded = tuple(
         replace(sequence, tracks=tuple(
             replace(track, clips=tuple(piece for cut in track.clips for piece in resolve(cut)))
             if track.kind == "audio" else track for track in sequence.tracks
         )) for sequence in project.sequences
-    ))
+    )
+    if not expansions:
+        return replace(project, sequences=expanded)
+    starts = {clip.id: clip.record_start.seconds for sequence in expanded for track in sequence.tracks
+              for clip in track.clips}
+    groups = []
+    for group in project.sync_groups:
+        members = tuple(piece for member in group.member_ids for piece in expansions.get(member, (member,)))
+        if members != group.member_ids and all(member in starts for member in members):
+            origin = min(starts[member] for member in members)
+            group = replace(group, member_ids=members, offsets=tuple((member, starts[member] - origin) for member in members))
+        groups.append(group)
+    return replace(project, sequences=expanded, sync_groups=tuple(groups))
 
 
 def _bin_destinations(builder: _Builder, project: Project, root_items: ET.Element):
@@ -859,6 +1141,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             markers = sequence.markers
             if project.native_format in {"drp", "drt"}:
                 markers = tuple(replace(marker, comment=marker.comment or marker.name or None)
+                                if not marker.native_type else marker
                                 for marker in markers)
             builder.sequence_markers(record, markers, sequence.frame_rate)
         _versioned(_versioned(record, "PersistentGroupContainer"), "LinkContainer")
@@ -1014,6 +1297,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
     inferred = 0
     inferred_details: list[tuple[str, str]] = []
     retimed = 0
+    written_clips = {}
     multicam_written = 0
     multicam_gaps = 0
     for sequence in project.sequences:
@@ -1044,9 +1328,14 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                 builder.ref(group_tracks, "Track", record, Index=str(track_index))
                 clip_track = _versioned(record, "ClipTrack", 2)
                 track_core = _versioned(clip_track, "Track", 4)
+                if track.name:
+                    properties = _versioned(_versioned(track_core, 'Node'), 'Properties')
+                    _node(properties, 'MZ.TrackName', track.name)
                 _node(track_core, "ID", track_index + first_id)
                 _node(track_core, "MediaType", media_type)
                 _node(track_core, "Index", track_index)
+                if not track.enabled or track.muted:
+                    _node(track_core, 'IsMuted', 'true')
                 clip_items = _versioned(clip_track, "ClipItems", 3)
                 track_items = _versioned(clip_items, "TrackItems")
                 _node(clip_items, "MediaType", media_type)
@@ -1056,6 +1345,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                 _node(transitions, "Index", track_index)
                 if kind == "Audio":
                     _add_audio_track(builder, record, rate)
+                written = []
                 for clip in track.clips:
                     selected_track_index = None
                     if kind == "Audio" and clip.media_id and ("media", clip.media_id) in masters:
@@ -1107,15 +1397,37 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
                                 f"of {name!r} at {float(clip.record_start.seconds):.3f} seconds.",
                                 f"{sequence.id}/{track.id}/{clip.id}",
                             ))
+                    elif len(clip.time_map) == 2:
+                        report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'playback-speed',
+                            'Constant speed control written. Verify playback, source frames and pitch in Premiere.', clip.id))
+                    elif clip.time_map and kind == 'Video':
+                        report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'video-time-remapping',
+                            'Linear video speed keys written. Verify speed changes and last frame in Premiere.', clip.id))
+                    elif clip.time_map:
+                        report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'clip-retiming-not-mapped',
+                            f'Variable speed curve ({len(clip.time_map)} points) not applied in Premiere. '
+                            'Record cut and source bounds retained; playback differs.', clip.id))
                     elif clip.source_out.seconds - clip.source_in.seconds != clip.record_end.seconds - clip.record_start.seconds:
                         retimed += 1
-                    builder.timeline_clip(
+                    item = builder.timeline_clip(
                         track_items, clip, kind, name, master, source, len(track_items),
                         selected_track_index,
                     )
+                    written.append((clip, item.find('ClipTrackItem')))
+                    written_clips[clip.id] = None if clip.id in written_clips else (sequence.id, item)
                     written_items += 1
                     if selected_track_index is not None:
                         multicam_written += 1
+                for index, transition in enumerate(track.transitions):
+                    location = f'{sequence.id}/{track.id}/transitions/{index}'
+                    try:
+                        builder.track_transition(transitions, kind, transition, written)
+                    except ValueError as exc:
+                        report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'transition-not-written',
+                            f'{transition.name} omitted: {exc}.', location))
+                    else:
+                        report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'transition-preset',
+                            f'{transition.name}: check handles and preset easing against the original.', location))
             if kind == "Audio":
                 _add_audio_mixer(builder, group, track_records, Fraction(48_000))
         if sequence.is_compound and not written_items and any(track.clips for track in sequence.tracks):
@@ -1133,6 +1445,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         _node(reference, "First", _DATA)
         builder.ref(reference, "Second", data)
 
+    builder.linked_selections(project, sequences, written_clips, report)
     if inferred:
         report.issues.append(ConversionIssue(
             IssueSeverity.LOSS, "source-range-inferred",
@@ -1151,15 +1464,6 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         report.issues.append(ConversionIssue(
             IssueSeverity.LOSS, "clip-retiming-not-mapped",
             f"{retimed} clips have source and timeline durations that require retiming.",
-        ))
-    disabled_tracks = sum(
-        not track.enabled for sequence in project.sequences for track in sequence.tracks
-    )
-    if disabled_tracks:
-        report.issues.append(ConversionIssue(
-            IssueSeverity.LOSS, "disabled-tracks-not-mapped",
-            f"{disabled_tracks} disabled tracks were written without their disabled state; "
-            "they may play in Premiere.",
         ))
     if multicam_written:
         report.issues.append(ConversionIssue(
@@ -1212,6 +1516,12 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
             IssueSeverity.WARNING, "lumetri-luts", f"Wrote {builder.lut_count} Lumetri input LUT effect(s). "
             "Keep cube files in place and verify the result in Premiere.",
         ))
+    if builder.automated_levels or builder.skipped_levels:
+        report.issues.append(ConversionIssue(
+            IssueSeverity.LOSS if builder.skipped_levels else IssueSeverity.WARNING, 'audio-automation',
+            f'Wrote editable volume keys on {builder.automated_levels} clips. Skipped {builder.skipped_levels} '
+            'unsupported envelopes (range, timing, channel layout or stacked fades). Check interpolation by ear.',
+        ))
     if builder.gain_count or builder.fade_count or builder.skipped_fades:
         report.issues.append(ConversionIssue(
             IssueSeverity.LOSS if builder.skipped_fades else IssueSeverity.WARNING, "audio-levels",
@@ -1227,7 +1537,7 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
     if builder.motion_count:
         report.issues.append(ConversionIssue(
             IssueSeverity.WARNING, "motion-review",
-            f"Mapped position and zoom on {builder.motion_count} clips. Check framing, adjustment "
+            f"Mapped motion on {builder.motion_count} clips. Check framing, rotation, adjustment "
             "layer playback and linearized keyframes in Premiere.",
         ))
     marker_count = sum(len(sequence.markers) for sequence in project.sequences)
@@ -1255,8 +1565,9 @@ def _build_project(project: Project, destination: Path, report: ConversionReport
         ))
     if marker_custom_data:
         report.issues.append(ConversionIssue(
-            IssueSeverity.LOSS, "sequence-marker-custom-data-not-mapped",
-            f"Custom data for {marker_custom_data} sequence markers was not written.",
+            IssueSeverity.WARNING, 'sequence-marker-metadata',
+            f'{marker_custom_data} markers with metadata: mapped type, location, target and text cues. '
+            'Opaque Resolve data uses a custom cue; unknown Premiere fields are not restored.',
         ))
     if project.markers or clip_markers:
         report.issues.append(ConversionIssue(

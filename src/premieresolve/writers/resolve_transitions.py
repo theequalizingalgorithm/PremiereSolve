@@ -8,6 +8,7 @@ _VIDEO = {
     'dissolve': 'Cross Dissolve', 'fade': 'Cross Dissolve', 'fade in': 'Cross Dissolve',
     'fade out': 'Cross Dissolve', 'film dissolve': 'Film Dissolve',
     'dip to black': 'Dip To Color Dissolve', 'dip to white': 'Dip To White',
+    'ae.ae_impact_dip_to_black': 'Dip To Color Dissolve',
     'flash': 'Dip To White', 'white flash': 'Dip To White', 'flash to white': 'Dip To White',
     'wipe': 'Edge Wipe', 'edge wipe': 'Edge Wipe', 'barn doors': 'Barn Door',
     'slide': 'Slide', 'push': 'Push', 'split': 'Split',
@@ -27,6 +28,8 @@ class TransitionPlacement:
     alignment: int
     position: int
     dissolve: tuple[int, int] | None = None
+    progress: tuple[float, float] = (0.0, 1.0)
+    two_sided: bool = False
 
 
 def placement(transition, track, rate):
@@ -70,4 +73,7 @@ def placement(transition, track, rate):
     two_sided = incoming and outgoing and not one_sided and all(sides.values())
     dissolve = _DISSOLVES.get(preset) if two_sided else None
     position = 2 if audio or dissolve else 1
-    return TransitionPlacement(preset, start, end - start, cut, alignment, position, dissolve)
+    if not dissolve and transition.progress != (0.0, 1.0):
+        raise ValueError('Unsupported transition progress outside a two-sided dissolve')
+    return TransitionPlacement(preset, start, end - start, cut, alignment, position, dissolve,
+                               transition.progress, two_sided)

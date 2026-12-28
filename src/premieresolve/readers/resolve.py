@@ -14,16 +14,17 @@ from premieresolve.detect import detect_format
 from premieresolve.formats import ProjectFormat, UnsupportedFormatError
 from premieresolve.model import (
     AudioSourceReference, Clip, ClipKind, MediaAsset, MulticamAngle, MulticamSource, Project,
-    EffectParameter, Keyframe, ProjectBin, Sequence, Time, Track, Transform,
+    EffectParameter, Keyframe, ProjectBin, Sequence, SyncGroup, Time, Track, Transform, Transition,
 )
 from premieresolve.readers.resolve_audio import (
-    decode_selector_address, read_audio_info_channel_count, read_audio_info_frame_count,
+    _audio_payload, _field_bytes, decode_selector_address, read_audio_info_channel_count, read_audio_info_frame_count,
     read_audio_info_sample_rate,
     read_audio_pool_path, read_audio_selector_words, read_custom_audio_groups,
     read_keyed_dictionary, read_media_pool_path,
 )
-from premieresolve.readers.resolve_markers import _decompress, _fields, read_timeline_markers
+from premieresolve.readers.resolve_markers import _decompress, _fields, _library_decoder, read_timeline_markers
 from premieresolve.readers.resolve_grades import GradeReader
+from premieresolve.readers.resolve_retime import decode_time_map
 from premieresolve.versions import read_resolve_version
 
 _MAX_XML_BYTES = 128 * 1024 * 1024
@@ -122,6 +123,8 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                 multicam_sequences[source_id] = sequence_id
                 multicam_records[source_id] = multicam
                 names[source_id] = multicam.findtext("Name") or "Multicam"
+                if multicam.findtext('MpFolder'):
+                    sequence_folders[source_id] = multicam.findtext('MpFolder')
         for record in root.iter("Sm2Sequence"):
             if record.get("DbId"):
                 sequence_records[record.get("DbId", "")] = record
@@ -271,6 +274,20 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             "channel routing and synchronization are not verified."
         )
     sequences: list[Sequence] = []
+    sync_groups = []
+    decode_links = None
+
+    def decompress_links(data):
+        nonlocal decode_links
+        if decode_links is None:
+            try:
+                import zstandard
+            except ImportError:
+                decode_links = _library_decoder()
+            else:
+                decode_links = _decompress
+        return decode_links(data)
+
     if clip_markers_present:
         warnings.append(SourceOmission("Resolve clip markers are not decoded."))
     for sequence_id, record in sequence_records.items():
@@ -278,7 +295,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             warnings.append(f"Timeline {sequence_id}: no matching timeline tracks found.")
             continue
         rate = _decode_rate(record.findtext("FrameRate"))
-        width, height = _decode_resolution(record.findtext("Resolution"))
+        width, height = _decode_resolution(record.findtext("Resolution"), record.findtext('FieldsBlob'))
         name = names.get(record.findtext("Parent") or "", f"Timeline {sequence_id}")
         origin = _sequence_origin(record.findtext("MediaExtents"), rate)
         if origin is None:
@@ -309,6 +326,9 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                             "timeline origin is unverified."
                         )
         tracks: list[Track] = []
+        link_records = {}
+        link_members = {}
+        invalid_links = 0
         track_counts = {"video": 0, "audio": 0}
         split_audio_clips = 0
         for track in track_records[sequence_id]:
@@ -320,16 +340,20 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             index = track_counts[track_kind]
             track_counts[track_kind] += 1
             lanes: dict[int, list[Clip]] = {}
-            transitions = track.findall("Items/Element/Sm2TiTransition")
-            if transitions:
-                warnings.append(SourceOmission(
-                    f"Timeline {name!r} {track_kind} track {index + 1}: "
-                    f"{len(transitions)} transition(s) omitted."
-                ))
             for entry in track.findall("Items/Element"):
                 for item in entry:
                     if item.tag == "Sm2TiTransition":
                         continue
+                    identity = item.get('DbId')
+                    if identity and item.findtext('FieldsBlob') and item.tag in (
+                            'Sm2TiAudioClip', 'Sm2TiVideoClip', 'Sm2TiGenerator'):
+                        try:
+                            peers = _link_peers(item, decompress_links, strict=False)
+                        except ValueError:
+                            invalid_links += 1
+                        else:
+                            if peers:
+                                link_records[identity] = peers | {identity}
                     generated_kind = None
                     if item.tag == "Sm2TiGenerator":
                         generated_kind = ClipKind.TITLE if item.findtext("PrettyType") == "Rich" else ClipKind.GENERATOR
@@ -348,6 +372,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                             generator = _with_motion(generator, item, rate, warnings)
                             generator = grades.read(generator, item)
                         elif generated_kind == ClipKind.TITLE and item.findtext("PrettyType") == "Rich":
+                            generator = _with_motion(generator, item, rate, warnings)
                             try:
                                 generator = _read_rich_title(generator, item)
                             except (ValueError, struct.error) as exc:
@@ -355,6 +380,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         if origin is not None:
                             generator = _shift_to_origin(generator, origin, rate, name, warnings)
                         lanes.setdefault(0, []).append(generator)
+                        link_members[identity] = [generator]
                         continue
                     if item.tag not in {"Sm2TiVideoClip", "Sm2TiAudioClip"}:
                         warnings.append(SourceOmission(
@@ -364,10 +390,12 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         continue
                     clip = _read_clip(
                         item, rate, assets, warnings, name, nested_sequences, source_names,
-                        multicam_sequences,
+                        multicam_sequences, sequence_records,
                     )
                     if clip is None:
                         continue
+                    if item.findtext('Name'):
+                        clip = replace(clip, instance_name=item.findtext('Name'))
                     if item.tag == "Sm2TiVideoClip":
                         clip = _with_motion(clip, item, rate, warnings)
                         clip = grades.read(clip, item)
@@ -385,6 +413,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         if origin is not None:
                             routed = _shift_to_origin(routed, origin, rate, name, warnings)
                         lanes.setdefault(lane, []).append(routed)
+                        link_members.setdefault(identity, []).append(routed)
             flags = _parse_int(track.findtext("Flags"), 0)
             angle = None
             if sequence_id in multicam_sequences.values() and track.findtext("FieldsBlob"):
@@ -401,6 +430,8 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         f"Multicam {name!r} {track_kind} track {index + 1}: "
                         f"angle identifier could not be decoded: {exc}."
                     )
+            transitions = _track_transitions(track, track_kind, origin or 0, rate, lanes, warnings,
+                                             f"Timeline {name!r} {track_kind} track {index + 1}")
             for lane in sorted(lanes or {0: []}):
                 if lane:
                     lane_index = track_counts[track_kind]
@@ -416,11 +447,25 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
                         name=track.findtext("UserDefinedName") or None,
                         enabled=not bool(flags & 2),
                         clips=tuple(lanes.get(lane, [])),
+                        transitions=transitions if not lane else (),
                         multicam_audio_lane=(angle, lane) if angle and track_kind == "audio" else None,
                     )
                 )
             if angle and track_kind == "video":
                 multicam_track_angles.setdefault(sequence_id, {})[tracks[-1].id] = angle
+        for members in sorted(set(link_records.values()), key=min):
+            if any(link_records.get(member) != members or not link_members.get(member) for member in members):
+                invalid_links += 1
+                continue
+            clips = [clip for member in sorted(members) for clip in link_members[member]]
+            start = min(clip.record_start.seconds for clip in clips)
+            sync_groups.append(SyncGroup(
+                id=f'{sequence_id}:link:{min(members)}', member_ids=tuple(clip.id for clip in clips),
+                offsets=tuple((clip.id, clip.record_start.seconds - start) for clip in clips),
+            ))
+        if invalid_links:
+            warnings.append(SourceOmission(f'Timeline {name!r}: {invalid_links} incomplete or unreadable '
+                                           'linked-selection records; no links inferred from timing.'))
         if split_audio_clips:
             warnings.append(
                 f"Timeline {name!r}: {split_audio_clips} audio clip(s) carry several recording "
@@ -544,8 +589,6 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             raw_native_data=ET.tostring(multicam_records[source_id], encoding="utf-8"),
             sequence_id=sequence_id if sequence_id in sequence_ids else None,
         ))
-    if folder_records and multicams:
-        warnings.append(SourceOmission("Multicam folder membership is not represented."))
     bins = _read_bins(folder_records, source_records, sequences, sequence_records,
                       sequence_folders, warnings)
     return ResolveReadResult(
@@ -556,6 +599,7 @@ def read_resolve_project(path: str | Path) -> ResolveReadResult:
             sequences=tuple(sequences),
             bins=bins,
             multicam_sources=tuple(multicams),
+            sync_groups=tuple(sync_groups),
             native_format=kind.value,
             source_version=read_resolve_version(project_xml),
         ),
@@ -617,6 +661,21 @@ def _read_bins(
     )
 
 
+def _link_peers(item, decompress=_decompress, *, strict=True):
+    payload = _field_bytes(_audio_payload(item.findtext('FieldsBlob'), decompress=decompress), 1)
+    if item.tag != 'Sm2TiGenerator':
+        if not strict and not any((number, wire) == (1, 2) for number, wire, _ in _fields(payload)):
+            return frozenset()
+        payload = _field_bytes(payload, 1)
+    records = [value for number, wire, value in _fields(payload) if (number, wire) == (1, 2)]
+    peers = read_keyed_dictionary(records[0]) if records else {}
+    if (len(records) > 1 or not all(isinstance(peer, str) and peer for peer in peers.values())
+            or len(set(peers.values())) != len(peers) or item.get('DbId') in peers.values()
+            or set(peers) != {str(index) for index in range(len(peers))}):
+        raise ValueError('Invalid Resolve linked selection')
+    return frozenset(peers.values())
+
+
 def _read_multicam_angle(text: str | None) -> str:
     if not text or len(text) > 32 * 1024 * 1024:
         raise ValueError("angle metadata is missing or exceeds the size limit")
@@ -650,7 +709,8 @@ def _read_multicam_angle(text: str | None) -> str:
     return name
 
 
-def _motion_values(data: bytes, origin: Fraction, rate: Fraction) -> EffectParameter:
+def _motion_values(data: bytes, origin: Fraction, rate: Fraction, *, limit=100) -> EffectParameter:
+    curved = set()
     if len(data) == 11 and data[:3] == b"\x0a\x09\x11":
         values = [(0, struct.unpack_from("<d", data, 3)[0])]
     else:
@@ -662,13 +722,16 @@ def _motion_values(data: bytes, origin: Fraction, rate: Fraction) -> EffectParam
             frame, mode, value = struct.unpack_from("<iId", data, offset)
             if mode not in (0x000c0000, 0x000d0000) or (values and frame <= values[-1][0]):
                 raise ValueError("unsupported motion keys")
+            if mode == 0x000d0000:
+                curved.add(frame)
             offset += 64 if mode == 0x000d0000 else 16
             if offset > len(data):
                 raise ValueError("truncated motion keys")
             values.append((frame, value))
-    if any(not math.isfinite(value) or abs(value) > 100 for _, value in values):
+    if any(not math.isfinite(value) or abs(value) > limit for _, value in values):
         raise ValueError("invalid motion value")
-    keys = tuple(Keyframe(Time.at_rate(frame - origin, rate), value)
+    keys = tuple(Keyframe(Time.at_rate(frame - origin, rate), value,
+                          'resolve:curved' if frame in curved else 'linear')
                  for frame, value in values) if len(values) > 1 else ()
     return EffectParameter("", values[0][1], keys)
 
@@ -684,11 +747,66 @@ def _effect_blocks(text: str):
         yield _fields(block)
 
 
+def _dissolve_progress(text, duration, rate, kind, slot):
+    block, = _effect_blocks(text)
+    slots = [raw for number, wire, raw in block if (number, wire) == (9, 2)]
+    if (block[:2] != [(1, 0, kind), (7, 0, 2)] or len(slots) != 5
+            or [index for index, raw in enumerate(slots) if raw] != [slot]):
+        raise ValueError('custom dissolve controls')
+    identifier, curve = _fields(slots[slot])
+    if identifier != (1, 0, 139) or curve[:2] != (10, 2) or len(curve[2]) != 36:
+        raise ValueError('unsupported progress curve')
+    keys = _motion_values(curve[2], 0, rate, limit=1).keyframes
+    if tuple(key.time.in_rate(rate) for key in keys) != (0, duration):
+        raise ValueError('progress keys do not match transition span')
+    return tuple(key.value for key in keys)
+
+
+def _track_transitions(track, kind, origin, rate, lanes, warnings, location):
+    items = track.findall('Items/Element/*')
+    result = []
+    audio = {'Cross Fade 0DB': 'Constant Gain', 'Cross Fade +3DB': 'Constant Power',
+             'Cross Fade -3DB': 'Exponential Fade'}
+    video = {'Cross Dissolve': ('Cross Dissolve', 18, 4), 'Dip To Color Dissolve': ('Dip to Black', 22, 3)}
+    for index, item in enumerate(items):
+        if item.tag != 'Sm2TiTransition':
+            continue
+        preset = item.findtext('PrettyType')
+        try:
+            if (item.findtext('Position') != '2' or not 0 < index < len(items) - 1
+                    or set(lanes) != {0} or _parse_int(item.findtext('Flags'), 0) & 2):
+                raise ValueError('requires two active sides on one lane')
+            start = _parse_frame_position(item.findtext('Start')) - origin
+            duration = _parse_frame_position(item.findtext('Duration'))
+            previous, following = items[index - 1], items[index + 1]
+            cut = _parse_frame_position(following.findtext('Start')) - origin
+            if (not start <= cut <= start + duration or start < 0
+                    or _parse_frame_position(previous.findtext('Start')) +
+                    _parse_frame_position(previous.findtext('Duration')) != origin + cut
+                    or sum(clip.record_end.in_rate(rate) == cut for clip in lanes[0]) != 1
+                    or sum(clip.record_start.in_rate(rate) == cut for clip in lanes[0]) != 1):
+                raise ValueError('no unique adjacent clip pair')
+            if kind == 'video' and preset in video:
+                name, effect, slot = video[preset]
+                progress = _dissolve_progress(item.findtext('EffectFiltersBA') or '', duration, rate, effect, slot)
+            elif kind == 'audio' and preset in audio and not item.findtext('EffectFiltersBA'):
+                name, progress = audio[preset], (0.0, 1.0)
+            else:
+                raise ValueError('unsupported preset or controls')
+            result.append(Transition(name, Time.at_rate(start, rate), Time.at_rate(start + duration, rate),
+                                     native_identifier=preset, alignment=Time.at_rate(cut - start, rate),
+                                     progress=progress))
+        except (ValueError, struct.error) as exc:
+            warnings.append(SourceOmission(f'{location}: {preset} transition omitted: {exc}.'))
+    return tuple(result)
+
+
 def _with_audio_levels(clip: Clip, item: ET.Element, rate: Fraction, warnings: list[str]) -> Clip:
     text = item.findtext("EffectFiltersBA")
     if not text:
         return clip
     values = {}
+    keys = ()
     try:
         for fields in _effect_blocks(text):
             if (1, 0, 124) not in fields:
@@ -701,6 +819,20 @@ def _with_audio_levels(clip: Clip, item: ET.Element, rate: Fraction, warnings: l
                 if not parts or parts[0][:2] != (1, 0):
                     raise ValueError("invalid audio parameter")
                 identifier = parts[0][2]
+                if identifier == 95 and len(parts) == 2 and parts[1][:2] == (10, 2):
+                    data = parts[1][2]
+                    if (95 in values or not 36 <= len(data) <= 1600004 or (len(data) - 4) % 16
+                            or int.from_bytes(data[:4], 'big', signed=True) != 4 - len(data)):
+                        raise ValueError('invalid volume envelope')
+                    points = []
+                    for frame, mode, level in struct.iter_unpack('<iId', data[4:]):
+                        if (mode != 0xc0000 or not -150 <= level <= 60
+                                or (points and frame <= points[-1].time.in_rate(rate))):
+                            raise ValueError('unsupported volume key')
+                        points.append(Keyframe(Time.at_rate(frame, rate), level))
+                    keys = tuple(points)
+                    values[95] = 0.0
+                    continue
                 if identifier in (99, 100):
                     warnings.append(SourceOmission("Custom audio fade curves approximated with linear levels."))
                     continue
@@ -721,8 +853,8 @@ def _with_audio_levels(clip: Clip, item: ET.Element, rate: Fraction, warnings: l
         incoming, outgoing = (Fraction(values.get(key, 0)) for key in (97, 98))
         if min(incoming, outgoing) < 0 or incoming + outgoing > duration:
             warnings.append(SourceOmission(f"{clip.id}: invalid or overlapping fades not transferred."))
-            return replace(clip, audio_gain_db=gain)
-        return replace(clip, audio_gain_db=gain,
+            return replace(clip, audio_gain_db=gain, audio_level_keys=keys)
+        return replace(clip, audio_gain_db=gain, audio_level_keys=keys,
                        fade_in=Time.at_rate(incoming, rate) if incoming else None,
                        fade_out=Time.at_rate(outgoing, rate) if outgoing else None)
     except (ValueError, struct.error) as exc:
@@ -738,25 +870,42 @@ def _with_motion(clip: Clip, item: ET.Element, rate: Fraction, warnings: list[st
         origin = _parse_frame_position(item.findtext("In") or "0")
         params = {}
         for fields in _effect_blocks(text):
+            if clip.kind == ClipKind.TITLE and (1, 0, 48) in fields:
+                continue
             if (1, 0, 4) not in fields:
                 warnings.append(SourceOmission(f"{clip.id}: non-motion filter not transferred."))
                 continue
             for field, kind, raw in fields:
                 if (field, kind) != (9, 2) or not raw:
                     continue
-                parts = _fields(raw)
-                if len(parts) != 2 or parts[0][:2] != (1, 0) or parts[0][2] not in (40, 41, 42, 43):
-                    continue
-                if parts[1][:2] not in ((3, 2), (10, 2)):
-                    raise ValueError("unknown motion parameter")
-                params[parts[0][2]] = _motion_values(parts[1][2], origin, rate)
+                identifier = None
+                try:
+                    parts = _fields(raw)
+                    if not parts or parts[0][:2] != (1, 0):
+                        raise ValueError('missing parameter ID')
+                    identifier = parts[0][2]
+                    if identifier not in (40, 41, 42, 43, 47):
+                        continue
+                    if len(parts) != 2 or parts[1][:2] not in ((3, 2), (10, 2)):
+                        raise ValueError('unknown motion parameter')
+                    if identifier in params:
+                        raise ValueError('multiple controls for the same axis')
+                    axis_data = _motion_values(parts[1][2], origin, rate, limit=32767 if identifier == 47 else 100)
+                    if any(key.interpolation != 'linear' for key in axis_data.keyframes):
+                        warnings.append(SourceOmission(f'{clip.id}: Resolve motion {identifier} easing linearized.'))
+                    params[identifier] = axis_data
+                except (ValueError, struct.error) as exc:
+                    warnings.append(SourceOmission(f'{clip.id}: could not map Resolve motion {identifier}: {exc}.'))
         if not params:
             return clip
         def axis(identifier, name, default):
             return replace(params[identifier], name=name) if identifier in params else EffectParameter(name, default)
+        if set(params) == {47}:
+            return replace(clip, transform=Transform(rotation=(axis(47, 'Resolve Rotation', 0),)))
         return replace(clip, transform=Transform(
             position=(axis(40, "Resolve X", 0), axis(41, "Resolve Y", 0)),
             scale=(axis(42, "Resolve Zoom X", 1), axis(43, "Resolve Zoom Y", 1)),
+            rotation=(axis(47, 'Resolve Rotation', 0),) if 47 in params else (),
         ))
     except (ValueError, struct.error) as exc:
         warnings.append(SourceOmission(f"{clip.id}: could not map Resolve motion: {exc}."))
@@ -834,6 +983,7 @@ def _read_generator(item: ET.Element, rate: Fraction, kind: ClipKind) -> Clip | 
         return None
     return Clip(
         id=item.get("DbId") or f"generator:{start}:{duration}",
+        instance_name=item.findtext('Name'),
         media_id=None,
         record_start=Time.at_rate(start, rate),
         record_end=Time.at_rate(start + duration, rate),
@@ -877,6 +1027,19 @@ def _read_audio_routes(
     groups = linked_audio_groups.get(base.media_id or "")
     raw = item.findtext("VirtualAudioTrackBA")
     asset = assets.get(base.media_id or "")
+    if groups is None and raw and asset and asset.audio_channel_count == 2:
+        try:
+            addresses = [decode_selector_address(word) for word in read_audio_selector_words(raw)]
+            if len(addresses) > 2 or any(linked or group != 0 or local > 1
+                                         for linked, group, local in addresses):
+                raise ValueError('not a direct stereo stream selector')
+        except ValueError as exc:
+            warnings.append(SourceOmission(f'{sequence_name!r}, {asset.name!r}: stereo selector not mapped: {exc}.'))
+            return None
+        channels = tuple(local for _, _, local in addresses)
+        if channels == (0, 1):
+            return None
+        return [(0, replace(base, selected_audio_channels=channels))]
     if groups is None and asset and (asset.audio_channel_count or 0) > 2:
         try:
             words = read_audio_selector_words(raw or "")
@@ -907,15 +1070,14 @@ def _read_audio_routes(
         )
         return None
     routes: list[tuple[int, Clip]] = []
+    unresolved = []
     for lane, (_, group, local) in enumerate(addresses):
         reference = groups[group].get(local) if group < len(groups) else None
         recording = assets.get(reference.media_id) if reference and reference.media_id else None
-        if recording is None or recording.audio_sample_rate is None:
-            warnings.append(
-                f"Timeline {sequence_name!r}, clip {label!r}: audio channel {group}:{local} has no "
-                "decodable recording or sample rate; camera audio retained."
-            )
-            return None
+        if (recording is None or not recording.audio_sample_rate or
+                (recording.audio_channel_count and (reference.native_channel_index or 0) >= recording.audio_channel_count)):
+            unresolved.append(f'{group}:{local}')
+            continue
         offset = Fraction(reference.native_sample_offset or 0, recording.audio_sample_rate) * rate
         source_in = base.source_in.in_rate(rate) + offset
         record_start = base.record_start.frames
@@ -930,16 +1092,34 @@ def _read_audio_routes(
                 "starts after its clip ends; route omitted."
             )
             continue
-        routes.append((lane, Clip(
-            id=f"{base.id}:{lane}",
+        routes.append((lane, replace(
+            base, id=f"{base.id}:{lane}",
             media_id=reference.media_id,
+            instance_name=None if asset and base.instance_name == asset.name else base.instance_name,
+            audio_level_keys=tuple(replace(key, time=Time.at_rate(key.time.in_rate(rate) + offset, rate))
+                                   for key in base.audio_level_keys),
             record_start=Time.at_rate(record_start, rate),
             record_end=Time.at_rate(record_start + duration, rate),
             source_in=Time.at_rate(source_in, rate),
             source_out=Time.at_rate(source_in + duration, rate),
             selected_audio_channels=(reference.native_channel_index or 0,),
         )))
+    if unresolved:
+        action = 'unresolved lanes omitted' if routes else 'camera audio retained'
+        warnings.append(SourceOmission(
+            f"Timeline {sequence_name!r}, clip {label!r}: cannot verify recording, channel or sample rate "
+            f"for {', '.join(unresolved)}; {action}."
+        ))
     return routes
+
+
+def _curve_range(item, duration, clock, extent):
+    if _parse_frame_position(item.findtext('In') or '0') != 0:
+        raise ValueError('Nonzero time-map origin')
+    points = decode_time_map(bytes.fromhex(item.findtext('MediaTimemapBA')), duration, clock, extent)
+    positions = [position for _, position in points]
+    shift = 1 / clock if len(points) == 2 and positions[0] > positions[1] else 0
+    return points, (Time(min(positions) + shift), Time(max(positions) + shift))
 
 
 def _read_clip(
@@ -951,6 +1131,7 @@ def _read_clip(
     nested_sequences: dict[str, str],
     source_names: dict[str, str],
     multicam_sequences: dict[str, str],
+    sequence_records=None,
 ) -> Clip | None:
     clip_id = item.get("DbId") or ""
     media_id = item.findtext("MediaRef") or ""
@@ -1015,10 +1196,23 @@ def _read_clip(
             raw_native_data=ET.tostring(item, encoding="utf-8"),
         )
     if media_id in nested_sequences:
-        # A compound clip's trim uses the same one-to-one time map as media clips, with its
-        # length as the extent. Decode it when that is unambiguous; otherwise report it.
         source_range = _identity_source_range(item, rate, duration)
-        if source_range is None:
+        time_map = ()
+        time_map_error = None
+        if (item.findtext('MediaTimemapBA') or '').startswith('00000001'):
+            try:
+                child = (sequence_records or {}).get(nested_sequences[media_id])
+                clock = _decode_rate(item.findtext('MediaFrameRate'))
+                if child is None or _decode_rate(child.findtext('FrameRate')) != clock:
+                    raise ValueError('Missing or inconsistent compound clock')
+                _, extent = struct.unpack('<dd', bytes.fromhex(child.findtext('MediaExtents', '')))
+                if not math.isfinite(extent) or extent <= 0:
+                    raise ValueError('Invalid compound duration')
+                time_map, source_range = _curve_range(item, duration / rate, clock, Fraction(extent))
+            except (ValueError, TypeError, struct.error, OverflowError) as exc:
+                time_map_error = str(exc)
+                warnings.append(SourceOmission(f'{clip_id}: unreadable compound retime: {exc}.'))
+        elif source_range is None:
             if trim_value and trim_value.strip() not in {"", "0"}:
                 warnings.append(
                     f"Timeline {sequence_name!r}, clip {item.findtext('Name') or clip_id!r}: "
@@ -1037,6 +1231,7 @@ def _read_clip(
             source_in=None if source_range is None else source_range[0],
             source_out=None if source_range is None else source_range[1],
             nested_sequence_id=nested_sequences[media_id],
+            time_map=time_map, time_map_error=time_map_error,
             kind=ClipKind.NESTED_SEQUENCE,
         )
     if not media_path and existing is None:
@@ -1074,9 +1269,26 @@ def _read_clip(
             existing,
             path=existing.path or asset.path,
             video_frame_rate=existing.video_frame_rate or video_rate,
-            start_time=existing.start_time or asset.start_time,
+            start_time=existing.start_time if existing.start_time is not None else asset.start_time,
         )
     source_range = _identity_source_range(item, rate, duration)
+    time_map = ()
+    time_map_error = None
+    encoded = item.findtext('MediaTimemapBA') or ''
+    if source_range is None and encoded.startswith('00000001'):
+        try:
+            media = assets[media_id]
+            clock = _decode_rate(rate_field)
+            if media.frame_count and media.video_frame_rate:
+                extent = media.frame_count / media.video_frame_rate
+            elif media.audio_frame_count and media.audio_sample_rate:
+                extent = Fraction(media.audio_frame_count, media.audio_sample_rate)
+            else:
+                raise ValueError('Missing source duration')
+            time_map, source_range = _curve_range(item, duration / rate, clock, extent)
+        except (ValueError, TypeError, struct.error, OverflowError) as exc:
+            time_map_error = str(exc)
+            warnings.append(SourceOmission(f'{clip_id}: unreadable Resolve retime: {exc}.'))
     if source_range is None and item.tag == "Sm2TiAudioClip":
         source_range = _linear_audio_trim(item, rate, duration)
         if source_range:
@@ -1094,6 +1306,7 @@ def _read_clip(
         media_id=media_id,
         record_start=Time.at_rate(start, rate),
         record_end=Time.at_rate(start + duration, rate),
+        time_map=time_map, time_map_error=time_map_error,
         source_in=None if source_range is None else source_range[0],
         source_out=None if source_range is None else source_range[1],
     )
@@ -1129,7 +1342,7 @@ def _decode_rate(value: str | None) -> Fraction:
         number = struct.unpack("<d", raw[:8])[0]
         if not 1 <= number <= 240:
             raise ValueError("frame rate out of range")
-        for nominal in (24, 30, 60, 120):
+        for nominal in (24, 30, 48, 60, 120):
             fractional = Fraction(nominal * 1000, 1001)
             if abs(number - float(fractional)) < 0.0001:
                 return fractional
@@ -1154,9 +1367,17 @@ def _sequence_origin(value: str | None, rate: Fraction) -> int | None:
         return None
 
 
-def _decode_resolution(value: str | None) -> tuple[int, int]:
+def _decode_resolution(value: str | None, fields_blob: str | None = None) -> tuple[int, int]:
     try:
         raw = bytes.fromhex(value or "")
+        if raw == bytes(16) and fields_blob:
+            setup = read_keyed_dictionary(bytes.fromhex(fields_blob)).get('SequenceSetup')
+            if not isinstance(setup, bytes):
+                raise ValueError('missing sequence setup')
+            version, _, _, size, timing = struct.unpack_from('>5Q', setup)
+            if version != 3 or (timing, size) not in ((5, 92), (6, 100)) or len(setup) < 32 + size:
+                raise ValueError('unsupported sequence setup')
+            raw = setup[40:56]
         width, height = struct.unpack(">QQ", raw)
         if not (0 < width <= 65536 and 0 < height <= 65536):
             raise ValueError("resolution out of range")

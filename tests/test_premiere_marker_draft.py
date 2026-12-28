@@ -74,7 +74,8 @@ class PremiereMarkerDraftTests(unittest.TestCase):
             self.assertEqual(restored.time.seconds, marker.time.seconds)
             self.assertEqual(restored.duration.seconds, marker.duration.seconds)
         self.assertNotIn("sequence-marker-color-not-mapped", {issue.code for issue in report.issues})
-        self.assertIn("sequence-marker-custom-data-not-mapped", {issue.code for issue in report.issues})
+        self.assertEqual(restored.custom_data, 'custom')
+        self.assertIn('sequence-marker-metadata', {issue.code for issue in report.issues})
 
 
 if __name__ == "__main__":

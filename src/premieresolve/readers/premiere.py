@@ -521,6 +521,7 @@ def _read_sequences(
                     track_index,
                     sequence_ids,
                     multicam_master_ids,
+                    group_timebase if kind == 'video' else None,
                 )
                 track_list.append(
                     Track(
@@ -637,9 +638,21 @@ def _read_transitions(track: ET.Element, graph: _ObjectGraph, warnings: list[str
                     control = _read_effect_parameter(record, warnings, identifier or 'Transition')
                     if control is not None:
                         parameters.append(control)
+        progress = (0.0, 1.0)
+        if identifier in ('AE.AE_Impact_Dissolve', 'AE.AE_Impact_Dip_To_Black'):
+            controls = {control.parameter_id: control for control in parameters if control.parameter_id in (2, 3)}
+            if controls:
+                if set(controls) == {2, 3} and all(
+                    not control.keyframes and isinstance(control.value, (int, float)) and 0 <= control.value <= 100
+                    for control in controls.values()
+                ):
+                    progress = (controls[2].value / 100, controls[3].value / 100)
+                else:
+                    warnings.append(SourceOmission(f'Transition {reference.get("ObjectRef")}: unsupported dissolve progress; using full range.'))
         transitions.append(Transition(
             core.findtext("DisplayName") or identifier or "Unknown transition", start, end,
             native_identifier=identifier, alignment=_time_from_ticks(core.findtext("Alignment")), parameters=tuple(parameters),
+            progress=progress,
         ))
     return tuple(transitions)
 
@@ -760,6 +773,7 @@ def _read_sync_groups(
         for link_reference in links:
             link = graph.resolve(link_reference)
             if link is None:
+                warnings.append(SourceOmission('Unresolved Premiere linked-selection reference.'))
                 continue
             track_items = link.findall("TrackItemGroup/TrackItems/TrackItem")
             starts: list[tuple[str, int]] = []
@@ -771,27 +785,18 @@ def _read_sync_groups(
                 start = (
                     None
                     if timeline is None
-                    else _integer(timeline.findtext("Start"), 0)
+                    else _integer(timeline.findtext("Start", "0"))
                 )
                 item_id = _stable_object_id(item)
                 if start is None or not item_id:
                     continue
                 starts.append((item_id, start))
-            if len(starts) < 2:
+            if len(starts) < 2 or len(starts) != len(track_items) or len(dict(starts)) != len(starts):
+                warnings.append(SourceOmission(
+                    f'Skipped incomplete or duplicate linked selection {_stable_object_id(link)!r}.'))
                 continue
-            start_by_member: dict[str, int] = {}
-            for item_id, start in starts:
-                previous = start_by_member.get(item_id)
-                if previous is not None and previous != start:
-                    warnings.append(
-                        f"Sequence {sequence.findtext('Name') or 'Sequence'!r} "
-                        "has conflicting offsets for a linked item"
-                    )
-                    continue
-                start_by_member[item_id] = start
+            start_by_member = dict(starts)
             member_ids = tuple(start_by_member)
-            if len(member_ids) < 2:
-                continue
             zero = min(start_by_member.values())
             offsets = tuple(
                 (item_id, Fraction(start - zero, TICKS_PER_SECOND))
@@ -882,9 +887,14 @@ def _read_markers(
                 warnings.append(f"{owner_name}: marker duration is invalid")
         extra = {key: value for key, value in data.items() if key not in
                  ('mName', 'mStartTime', 'mDuration', 'mComment', 'mColor')}
+        cues = data.get('mCuePointList')
+        original = [cue.get('mValue') for cue in cues if isinstance(cue, dict)
+                    and cue.get('mKey') == 'PremiereSolve.Resolve.CustomData'
+                    and isinstance(cue.get('mValue'), str)] if isinstance(cues, list) else []
+        custom = json.dumps({'DVAMarker': extra}, ensure_ascii=False, separators=(',', ':')) if extra else None
         markers.append(
             Marker(
-                custom_data=json.dumps({'DVAMarker': extra}, ensure_ascii=False, separators=(',', ':')) if extra else None,
+                custom_data=original[0] if len(original) == 1 else custom,
                 time=Time(Fraction(start_ticks), Fraction(TICKS_PER_SECOND)),
                 name=str(data.get("mName", "")),
                 color=_marker_color(data),
@@ -1082,11 +1092,74 @@ def _parse_parameter_value(value: str) -> int | float | str:
         return value
 
 
-def _read_time_map(core, graph, source_in, source_out, duration, warnings, location):
+def _sample_speed_changes(points, controls, duration, timebase, location):
+    sampled = []
+    for index, ((left, first), (code, handles)) in enumerate(zip(points, controls, strict=True)):
+        sampled.append((left, first))
+        if code == '8' and (not index or controls[index - 1][0] != '7'):
+            raise ValueError(f'{location}: unpaired speed transition end')
+        if code != '7':
+            continue
+        if not index or index + 2 >= len(points) or controls[index + 1][0] != '8':
+            raise ValueError(f'{location}: incomplete speed transition')
+        right, last = points[index + 1]
+        if right <= 0 or left >= duration:
+            continue
+        if any(handles):
+            raise ValueError(f'{location}: unsupported eased speed transition at {float(left):.6f}s')
+        if not timebase or timebase <= 0:
+            raise ValueError(f'{location}: missing video clock for speed transition')
+        before, previous = points[index - 1]
+        after, following = points[index + 2]
+        entering = (first - previous) / (left - before)
+        exiting = (following - last) / (after - right)
+        span = right - left
+        if abs((entering + exiting) * span / 2 - (last - first)) > Fraction(1, 10**8):
+            raise ValueError(f'{location}: inconsistent speed transition endpoints')
+        period = Fraction(timebase, TICKS_PER_SECOND)
+        start, finish = max(0, left), min(duration, right)
+        low, high = math.ceil(start / period), math.ceil(finish / period)
+        if high - low + len(sampled) >= 99998:
+            raise ValueError(f'{location}: too many speed samples')
+        times = {frame * period for frame in range(low, high)} | {start, finish}
+        for time in sorted(times):
+            if left < time < right:
+                fraction = (time - left) / span
+                position = first + entering * span * fraction * (1 - fraction) + (last - first) * fraction ** 2
+                sampled.append((time, Fraction(round(position * TICKS_PER_SECOND), TICKS_PER_SECOND)))
+    return sampled
+
+
+def _physical_video_map(stream, points, source_in, source_out, duration, location):
+    if stream is None or stream.findtext('IsFrameRateOverridden') not in ('true', '1'):
+        return points
+    native = _integer(stream.findtext('FrameRate'))
+    interpreted = _integer(stream.findtext('OveriddenFrameRate') or stream.findtext('OverriddenFrameRate'))
+    if not native or not interpreted or min(native, interpreted) <= 0:
+        raise ValueError(f'{location}: invalid interpreted frame rate')
+    if native == interpreted:
+        return points
+    if not points:
+        if not source_in or not source_out or source_out.seconds - source_in.seconds != duration:
+            raise ValueError(f'{location}: inconsistent interpreted video trim')
+        points = ((Fraction(0), source_in.seconds), (duration, source_out.seconds))
+    return tuple((time, position * Fraction(native, interpreted)) for time, position in points)
+
+
+def _read_time_map(core, graph, source_in, source_out, duration, warnings, location, timebase):
     if core is None:
         return ()
     remap = graph.resolve(core.find('TimeRemapping'))
+    if core.find('TimeRemapping') is not None and (remap is None or remap.tag != 'TimeRemapping'):
+        raise ValueError(f'{location}: unresolved time remapping control')
     speed = Fraction(core.findtext('PlaybackSpeed', '1'))
+    backwards = core.findtext('PlayBackwards', 'false').strip().casefold()
+    if backwards not in ('true', 'false', '1', '0'):
+        raise ValueError(f'{location}: invalid playback direction')
+    if backwards in ('true', '1'):
+        if remap is not None:
+            raise ValueError(f'{location}: reverse playback combined with time remapping requires clock verification')
+        speed = -abs(speed)
     if remap is None and speed == 1:
         return ()
     if source_in is None or source_out is None or duration <= 0:
@@ -1105,20 +1178,27 @@ def _read_time_map(core, graph, source_in, source_out, duration, warnings, locat
     parameter = graph.resolve(remap.find('Keyframes'))
     if speed != 1 or parameter is None or parameter.tag != 'TimeComponentParam':
         raise ValueError(f'{location}: unsupported combined time controls')
-    points = []
+    points, controls = [], []
     for entry in (parameter.findtext('Keyframes') or '').split(';'):
         if not entry.strip():
             continue
         values = entry.split(',')
-        if len(values) < 3 or values[2] not in ('0', '6') or any(Fraction(value) for value in values[3:] if value):
+        handles = tuple(Fraction(value) for value in values[3:] if value)
+        if (len(values) < 3 or values[2] not in ('0', '6', '7', '8')
+                or (values[2] in ('7', '8') and len(handles) != 5)
+                or (values[2] != '7' and any(handles))):
             raise ValueError(f'{location}: unsupported retime interpolation')
         time = Fraction(int(values[0]), TICKS_PER_SECOND) - start
-        position = Fraction(values[1]).limit_denominator(TICKS_PER_SECOND)
+        position = Fraction(round(Fraction(values[1]) * TICKS_PER_SECOND), TICKS_PER_SECOND)
         if points and time <= points[-1][0]:
             raise ValueError(f'{location}: unordered retime keys')
         points.append((time, position))
+        controls.append((values[2], handles))
     if not points or points[0][0] > 0 or points[-1][0] < 0:
         raise ValueError(f'{location}: missing retime origin')
+    if any(code in ('7', '8') for code, _ in controls):
+        points = _sample_speed_changes(points, controls, duration, timebase, location)
+        warnings.append(f'{location}: speed transitions sampled on the video frame clock; verify interpolation.')
     visible = [(time, value) for time, value in points if 0 <= time <= duration]
     for (left, first), (right, last) in zip(points, points[1:]):
         for boundary in (0, duration):
@@ -1140,6 +1220,7 @@ def _read_track_clips(
     track_index: int,
     sequence_ids: set[str],
     multicam_master_ids: set[str],
+    timebase: int | None,
 ) -> list[Clip]:
     clips: list[Clip] = []
     item_refs = track.findall("ClipTrack/ClipItems/TrackItems/TrackItem")
@@ -1293,8 +1374,11 @@ def _read_track_clips(
         location = f"{sequence_name} clip {name!r}"
         time_map_error = None
         try:
-            time_map = _read_time_map(core, graph, source_in, source_out, record_end.seconds - record_start.seconds,
-                                      warnings, location)
+            duration = record_end.seconds - record_start.seconds
+            time_map = _read_time_map(core, graph, source_in, source_out, duration, warnings, location, timebase)
+            if kind == 'video' and media is not None and clip_kind == ClipKind.MEDIA:
+                time_map = _physical_video_map(graph.resolve(media.find('VideoStream')), time_map,
+                                               source_in, source_out, duration, location)
         except (ValueError, ZeroDivisionError) as exc:
             time_map = ()
             time_map_error = str(exc)
@@ -1567,7 +1651,9 @@ def _stream_count(stream: ET.Element | None) -> int | None:
         return None
     duration = _integer(stream.findtext("Duration"))
     period = _integer(stream.findtext("FrameRate"))
-    if duration is None or duration <= 0 or not period or period < 0 or duration % period:
+    if duration is None or duration <= 0 or not period or period < 0:
+        return None
+    if duration % period and stream.findtext('IsStill') != 'true':
         return None
     return duration // period
 

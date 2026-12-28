@@ -193,7 +193,7 @@ def read_media_pool_path(text: str) -> str:
     return str(folder / filename)
 
 
-def _audio_payload(text: str) -> bytes:
+def _audio_payload(text: str, *, decompress=_decompress) -> bytes:
     if not text or len(text) > _MAX_BLOB * 2:
         raise ValueError("audio metadata is missing or exceeds the size limit")
     try:
@@ -208,7 +208,7 @@ def _audio_payload(text: str) -> bytes:
     if data[8] == 0x80:
         payload = data[9:]
     elif data[8] == 0x81:
-        payload = _decompress(data[9:])
+        payload = decompress(data[9:])
     else:
         raise ValueError("unsupported audio metadata compression")
     return payload

@@ -45,8 +45,120 @@ def _timing(clip):
 
 
 class NativeReferenceTests(unittest.TestCase):
+    @unittest.skipUnless((REFERENCES / 'Swimmer.prproj').is_file(), 'Swimmer speed reference unavailable')
+    def test_swimmer_speed_changes(self):
+        def final(project):
+            sequence, = [item for item in project.sequences if item.name == 'Swimmer - Final']
+            clip, = [item for track in sequence.tracks for item in track.clips]
+            self.assertEqual(clip.record_end.in_rate(sequence.frame_rate), 658)
+            self.assertIsNone(clip.time_map_error)
+            return sequence, clip.time_map
+
+        project = read_premiere_project(REFERENCES / 'Swimmer.prproj').project
+        sequence, original = final(project)
+        self.assertEqual(len(original), 270)
+        for extension in ('drp', 'drt'):
+            with self.subTest(extension=extension), tempfile.TemporaryDirectory() as folder:
+                archive = Path(folder) / f'swimmer.{extension}'
+                selected = project if extension == 'drp' else select_editorial_sequence(project, sequence.id)
+                write_resolve_project(selected, archive, review=True, allow_lossy=True)
+                restored = read_resolve_project(archive).project
+                destination = archive.with_suffix('.prproj')
+                write_premiere_project(restored, destination, allow_lossy=True)
+                _, recovered = final(read_premiere_project(destination).project)
+                for time, position in original[:-1]:
+                    self.assertAlmostEqual(dict(recovered)[time], position, places=9)
+
+    @unittest.skipUnless(any(REFERENCES.glob('Live Class Trending 02-2--*.prproj')), 'Car ramp reference unavailable')
+    def test_interpreted_car_footage_and_trimmed_speed_handles(self):
+        project = read_premiere_project(next(REFERENCES.glob('Live Class Trending 02-2--*.prproj'))).project
+        assets = {asset.id: asset for asset in project.assets}
+        clips = [clip for sequence in project.sequences for track in sequence.tracks for clip in track.clips]
+        self.assertEqual(sum('unsupported eased' in (clip.time_map_error or '') for clip in clips), 9)
+        self.assertEqual(sum('reverse playback combined' in (clip.time_map_error or '') for clip in clips), 3)
+        mapped = [clip for clip in clips if clip.time_map]
+        self.assertEqual(len(mapped), 17)
+        for clip in mapped:
+            asset = assets[clip.media_id]
+            self.assertEqual(asset.video_frame_rate, 50)
+            self.assertTrue(all(0 <= position * 50 <= asset.frame_count for _, position in clip.time_map))
+
+    @unittest.skipUnless(all((REFERENCES / name).is_file() for name in ('25_time_remap.prproj', '37_retime.prproj')),
+                         'Premiere retime references unavailable')
+    def test_nested_speed_references_across_both_archives(self):
+        def cuts(project):
+            timeline, = [sequence for sequence in project.sequences if sequence.name == 'Seq B']
+            child, = [sequence for sequence in project.sequences if sequence.name == 'Seq A']
+            self.assertEqual(timeline.frame_rate, Fraction(30000, 1001))
+            video, = [clip for track in timeline.tracks if track.kind == 'video' for clip in track.clips]
+            audio, = [clip for track in timeline.tracks if track.kind == 'audio' for clip in track.clips]
+            self.assertEqual((video.nested_sequence_id, audio.nested_sequence_id), (child.id, child.id))
+            self.assertFalse(audio.time_map)
+            self.assertEqual(tuple(value * timeline.frame_rate for value in _timing(audio)), (0, 178, 0, 178))
+            self.assertIsNone(video.time_map_error)
+            self.assertEqual(video.record_end.in_rate(timeline.frame_rate), length)
+            return tuple((record * timeline.frame_rate, source * timeline.frame_rate) for record, source in video.time_map)
+
+        for name, length in [('37_retime', 178), ('25_time_remap', 142)]:
+            project = read_premiere_project(REFERENCES / f'{name}.prproj').project
+            original = cuts(project)
+            if length == 178:
+                self.assertEqual(original, ((0, 0), (178, 89)))
+            else:
+                self.assertEqual(original, ((0, 0), (51, 51), (Fraction(175, 2), 124),
+                                            (Fraction(283, 2), 178), (142, 178)))
+            for extension in ('drp', 'drt'):
+                with self.subTest(name=name, extension=extension), tempfile.TemporaryDirectory() as directory:
+                    archive = Path(directory) / f'edit.{extension}'
+                    write_resolve_project(project, archive, allow_lossy=True, review=True)
+                    resolved = read_resolve_project(archive).project
+                    points = cuts(resolved)
+                    for frame in range(length):
+                        expected = (Fraction(frame, 2) if length == 178 else
+                                    min(177, frame + min(73, max(0, 2 * (frame - 51))) / Fraction(2)))
+                        actual = next(first + (last - first) * (frame - left) / (right - left)
+                                      for (left, first), (right, last) in zip(points, points[1:]) if left <= frame < right)
+                        self.assertEqual(actual, expected)
+                    output = archive.with_suffix('.prproj')
+                    write_premiere_project(resolved, output, allow_lossy=True)
+                    self.assertEqual(cuts(read_premiere_project(output).project), points)
+
+    @unittest.skipUnless((REFERENCES / 'evan multicam edit test .drt').is_file(), 'Private EVAN DRT unavailable')
+    def test_standalone_evan_keeps_verified_audio_and_video(self):
+        source = read_resolve_project(REFERENCES / 'evan multicam edit test .drt')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'evan.prproj'
+            report = write_premiere_project(source.project, path, source_warnings=source.warnings, allow_lossy=True)
+            restored = read_premiere_project(path).project
+        edit, = [sequence for sequence in restored.sequences if not sequence.is_multicam]
+        self.assertEqual((len(source.project.sync_groups), len(restored.sync_groups)), (8, 6))
+        self.assertEqual(sum(issue.code == 'linked-selection-omitted' for issue in report.issues), 2)
+        self.assertEqual((edit.width, edit.height), (1920, 1080))
+        video, = [lane for lane in edit.tracks if lane.kind == 'video']
+        self.assertEqual([clip.kind for clip in video.clips], [ClipKind.MULTICAM] * 7)
+        first, second = [lane for lane in edit.tracks if lane.kind == 'audio']
+        names = {asset.id: asset.name for asset in restored.assets}
+        self.assertFalse(first.clips)
+        self.assertEqual([names[clip.media_id] for clip in second.clips],
+                         ['BOOM_004.wav', 'BOOM_004.wav', 'BOOM_006.wav', 'BOOM_005.wav'])
+        self.assertTrue(any('unresolved lanes omitted' in issue.message for issue in report.issues))
+
     @unittest.skipUnless(DISSOLVES.is_file(), 'Private Resolve dissolve reference unavailable')
     def test_native_dissolve_records(self):
+        source = read_resolve_project(DISSOLVES)
+        timeline, = [sequence for sequence in source.project.sequences if sequence.name == 'Timeline 2']
+        self.assertEqual((timeline.width, timeline.height), (1920, 1080))
+        self.assertTrue(any('Fusion Transition' in warning for warning in source.warnings))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'dissolves.prproj'
+            write_premiere_project(source.project, path, allow_lossy=True)
+            restored = read_premiere_project(path).project
+            self.assertEqual((len(source.project.sync_groups), len(restored.sync_groups)), (2, 2))
+            self.assertEqual([(transition.name, transition.record_start.in_rate(24),
+                               transition.record_end.in_rate(24), transition.alignment.in_rate(24))
+                              for sequence in restored.sequences for track in sequence.tracks
+                              for transition in track.transitions],
+                             [('Dip to Black', 68, 92, 12), ('Cross Dissolve', 151, 175, 12)])
         with ZipFile(DISSOLVES) as archive:
             records = {item.findtext('PrettyType'): item for member in archive.namelist()
                        if member.startswith('SeqContainer/') and member.endswith('.xml')
@@ -499,6 +611,7 @@ class NativeReferenceTests(unittest.TestCase):
             self.assertEqual(kind, "export", summary)
             self.assertEqual([item["sequence_name"] for item in summary["timelines"]], ["Timeline 1"])
             source = read_resolve_project(BOOMERS).project
+            self.assertEqual(len(source.sync_groups), 826)
             self.assertEqual(sum(bool(asset.path) for asset in source.assets), 78)
             edit = next(sequence for sequence in source.sequences if sequence.is_editorial)
             self.assertEqual((edit.frame_rate, len(edit.tracks)), (Fraction(24000, 1001), 30))
@@ -538,6 +651,7 @@ class NativeReferenceTests(unittest.TestCase):
                 self.assertIn("clip-kind-not-exported", {issue["code"] for issue in report["issues"]})
                 self.assertIn("compound-content-not-written", {issue["code"] for issue in report["issues"]})
                 actual = read_premiere_project(report["output_path"]).project
+                self.assertEqual(len(actual.sync_groups), len(expected.sync_groups))
                 self.assertCountEqual([asset.name for asset in expected.assets],
                                       [asset.name for asset in actual.assets])
                 self.assertCountEqual([folder.name for folder in expected.bins],
@@ -556,6 +670,7 @@ class NativeReferenceTests(unittest.TestCase):
             return {item.id: item.name for item in (*project.assets, *project.sequences)}
 
         original, exported = names(expected), names(actual)
+        placements = {}
         def markers(sequence, source=False):
             return [(item.name, item.time.seconds, item.duration.in_rate(sequence.frame_rate) if item.duration else 1,
                      (item.comment or item.name or None) if source else item.comment, item.color) for item in sequence.markers]
@@ -570,6 +685,7 @@ class NativeReferenceTests(unittest.TestCase):
                 clips = (clip for clip in track.clips if clip.kind != ClipKind.GENERATOR
                          and (clip.kind != ClipKind.TITLE or clip.title_text))
                 for cut, item in zip(clips, written.clips, strict=True):
+                    placements[cut.id] = item.id
                     self.assertEqual(cut.kind, item.kind)
                     self.assertEqual(cut.enabled, item.enabled)
                     if cut.transform:
@@ -593,6 +709,9 @@ class NativeReferenceTests(unittest.TestCase):
                         if value is not None:
                             self.assertEqual(round(value.seconds * TICKS_PER_SECOND),
                                              getattr(item, field).seconds * TICKS_PER_SECOND)
+        self.assertCountEqual([frozenset(placements[member] for member in group.member_ids)
+                               for group in expected.sync_groups],
+                              [frozenset(group.member_ids) for group in actual.sync_groups])
 
     @unittest.skipUnless((REFERENCES / "GEORGE.drp").exists() and
                          (REFERENCES / "GEORGE_V8_conversion/GEORGE_V8_FULL.prproj").exists(),
@@ -605,6 +724,10 @@ class NativeReferenceTests(unittest.TestCase):
             self.assertTrue(report.succeeded, report.issues)
             actual = read_premiere_project(path).project
         reference = read_premiere_project(REFERENCES / "GEORGE_V8_conversion/GEORGE_V8_FULL.prproj").project
+        self.assertEqual((len(source.sync_groups), len(actual.sync_groups)), (4, 4))
+        for project in (source, actual):
+            pool = {identity for folder in project.bins for identity in folder.sequence_ids}
+            self.assertTrue(all(sequence.id in pool for sequence in project.sequences if sequence.is_multicam))
         angles = [clip for sequence in actual.sequences if sequence.is_multicam
                   for track in sequence.tracks if track.kind == "video" for clip in track.clips if clip.media_id]
         self.assertTrue(angles)
@@ -629,6 +752,7 @@ class NativeReferenceTests(unittest.TestCase):
     )), "Private V7 references unavailable")
     def test_individual_multicam_edit_against_resolve_xml_and_v7_recordings(self):
         source = read_resolve_project(EVAN / "EVAN.drp").project
+        self.assertEqual(len(source.sync_groups), 9)
         edit = next(sequence for sequence in source.sequences if sequence.name.strip() == EDIT)
         selected = select_editorial_sequence(source, edit.id)
         with tempfile.TemporaryDirectory() as directory:

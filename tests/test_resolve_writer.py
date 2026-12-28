@@ -23,7 +23,7 @@ from premieresolve.desktop import PremiereSolveWindow
 from premieresolve.model import (AudioBus, Clip, ClipKind, Effect, EffectParameter, Keyframe, Marker, MulticamAngle,
                                  MulticamSource, ProjectBin, Time, Transform, Transition)
 from premieresolve.readers.premiere import _direct_patch, _video_description, read_premiere_project, TICKS_PER_SECOND
-from premieresolve.readers.resolve import _effect_blocks, read_resolve_project
+from premieresolve.readers.resolve import _decode_resolution, _effect_blocks, _with_motion, read_resolve_project
 from premieresolve.readers.resolve_audio import read_audio_selector_words, read_keyed_dictionary
 from premieresolve.readers.resolve_markers import _fields
 from premieresolve.writers.fcp7 import write_fcp7_xml
@@ -46,7 +46,7 @@ from premieresolve.writers.resolve import _media, _verify_media_descriptors, _ve
 from premieresolve.writers.resolve_codec import locator
 from premieresolve.writers.resolve_transitions import placement
 from premieresolve.writers.lumetri import add_lumetri
-from premieresolve.writers.premiere import _Builder
+from premieresolve.writers.premiere import _Builder, write_premiere_project
 from test_premiere_reader import _audio_bus_project_xml
 
 
@@ -84,6 +84,45 @@ class ResolveWriterTests(unittest.TestCase):
         self.source = self.folder / 'Cut.prproj'
         self.source.write_bytes(gzip.compress(_linked_edit()))
         self.project = read_premiere_project(self.source).project
+
+    def test_offset_link_and_instance_name_across_both_native_formats(self):
+        sequence, = self.project.sequences
+        video, audio = sequence.tracks
+        sound = replace(audio.clips[0], record_start=Time.at_rate(6, 24),
+                        record_end=Time.at_rate(54, 24), instance_name='Mic + dialogue')
+        edit = replace(sequence, tracks=(video, replace(audio, clips=(sound,))))
+        project = replace(self.project, sequences=(edit,))
+        for extension in ('drp', 'drt'):
+            path = self.folder / f'offset.{extension}'
+            write_resolve_project(project, path, allow_lossy=True)
+            resolved = read_resolve_project(path).project
+            destination = self.folder / 'offset.prproj'
+            write_premiere_project(resolved, destination, allow_lossy=True)
+            for restored in (resolved, read_premiere_project(destination).project):
+                group, = restored.sync_groups
+                clips = [clip for track in restored.sequences[0].tracks for clip in track.clips]
+                self.assertCountEqual(group.member_ids, [clip.id for clip in clips])
+                self.assertEqual(dict(group.offsets)[clips[1].id], Fraction(1, 4))
+                self.assertEqual(clips[1].instance_name, 'Mic + dialogue')
+                self.assertEqual(clips[1].selected_audio_channels, (1,))
+                self.assertNotEqual(restored.assets[0].name, 'Mic + dialogue')
+
+    def test_one_sided_resolve_link_does_not_bind_coincident_edits(self):
+        path = self.folder / 'linked.drt'
+        write_resolve_project(self.project, path, allow_lossy=True)
+        damaged = self.folder / 'one-sided.drt'
+        with ZipFile(path) as source, ZipFile(damaged, 'w') as output:
+            for member in source.namelist():
+                data = source.read(member)
+                if member.startswith('SeqContainer/') and member.endswith('.xml'):
+                    root = ET.fromstring(data.replace(b'ListMgt::', b'ListMgt__'))
+                    blob = root.findtext('.//Sm2TiAudioClip/FieldsBlob')
+                    data = data.replace(blob.encode(), envelope(fields({1: fields({4: 1})})).hex().encode())
+                output.writestr(member, data)
+        result = read_resolve_project(damaged)
+        self.assertFalse(result.project.sync_groups)
+        self.assertTrue(any('1 incomplete or unreadable linked-selection' in note for note in result.warnings))
+        self.assertEqual(sum(len(track.clips) for track in result.project.sequences[0].tracks), 2)
 
     def test_mxf_camera_descriptors_require_matching_profile_and_raster(self):
         for codec, profile, native, size in (
@@ -358,6 +397,19 @@ class ResolveWriterTests(unittest.TestCase):
         self.assertEqual(points[4], (32, 0xc0000, -3))
         self.assertAlmostEqual(points[2][2], -9.02059991328)
         self.assertAlmostEqual(points[-1][2], -9.02059991328)
+        resolved = read_resolve_project(path).project
+        recovered = resolved.sequences[0].tracks[1].clips[0]
+        self.assertEqual([(key.time.in_rate(24), key.value) for key in recovered.audio_level_keys],
+                         [(frame, level) for frame, _, level in points])
+        destination = self.folder / 'automated.prproj'
+        report = write_premiere_project(resolved, destination, allow_lossy=True)
+        self.assertIn('audio-automation', [issue.code for issue in report.issues])
+        restored = read_premiere_project(destination).project.sequences[0].tracks[1].clips[0]
+        remapped = map_clip_levels(restored, automation_rate=24)
+        self.assertEqual(len(remapped.audio_level_keys), len(points))
+        for key, (frame, _, level) in zip(remapped.audio_level_keys, points, strict=True):
+            self.assertEqual(key.time.in_rate(24), frame)
+            self.assertAlmostEqual(key.value, level)
         collision = replace(keys[1], time=Time.at_rate(28, 24))
         control = EffectParameter('Level', keyframes=(collision, keys[0]))
         with self.assertRaisesRegex(ValueError, 'automation'):
@@ -576,11 +628,99 @@ class ResolveWriterTests(unittest.TestCase):
                 self.assertEqual(_timecode_frame(frame_label(frame, rate, drop=True), rate), (frame, True))
             self.assertEqual(frame_label(hour * 24, rate, drop=True), '00:00:00;00')
 
+    def test_normal_double_and_quarter_speed_sections(self):
+        sequence, = self.project.sequences
+        video, audio = sequence.tracks
+        for name, positions in [('normal', ()), ('double', ((0, 24), (24, 72))),
+                                ('quarter', ((0, 24), (12, 36), (36, 42), (48, 54)))]:
+            with self.subTest(name=name):
+                points = tuple((Fraction(record, 24), Fraction(source, 24)) for record, source in positions)
+                cut = replace(video.clips[0], record_end=Time(1 if name == 'double' else 2),
+                              source_out=Time(points[-1][1]) if points else Time(3), time_map=points)
+                edit = replace(sequence, tracks=(replace(video, clips=(cut,)), audio))
+                archive = self.folder / f'{name}.drp'
+                write_resolve_project(replace(self.project, sequences=(edit,)), archive, allow_lossy=True)
+                decoded = read_resolve_project(archive).project
+                self.assertEqual(decoded.sequences[0].tracks[0].clips[0].time_map, points)
+                output = archive.with_suffix('.prproj')
+                write_premiere_project(decoded, output, allow_lossy=True)
+                restored = read_premiere_project(output).project.sequences[0].tracks
+                self.assertEqual(restored[0].clips[0].time_map, points)
+                self.assertFalse(restored[1].clips[0].time_map)
+
+    def test_gradual_speed_change_on_interpreted_video_only(self):
+        second = TICKS_PER_SECOND
+        xml = _linked_edit().decode().replace('</InPoint>', '</InPoint><TimeRemapping ObjectRef="curve"/>', 1)
+        xml = xml.replace('</VideoStream>', f'<IsFrameRateOverridden>true</IsFrameRateOverridden>'
+                          f'<OveriddenFrameRate>{second // 12}</OveriddenFrameRate></VideoStream>')
+        xml = xml.replace('</PremiereData>', f'''<TimeRemapping ObjectID="curve"><Keyframes ObjectRef="points"/>
+            </TimeRemapping><TimeComponentParam ObjectID="points"><Keyframes>0,0,6,0,0,0,0,0;{second},1,7,0,0,0,0,0;
+            {second*3},2.5,8,0,0,0,0,0;{second*4},3,6,0,0,0,0,0;</Keyframes></TimeComponentParam></PremiereData>''')
+        self.source.write_bytes(gzip.compress(xml.encode()))
+        project = read_premiere_project(self.source).project
+        video, audio = project.sequences[0].tracks
+        points = dict(video.clips[0].time_map)
+        self.assertEqual(len(points), 49)
+        self.assertEqual((points[0], points[1], points[2]), (Fraction(1, 2), Fraction(15, 16), Fraction(5, 4)))
+        self.assertFalse(audio.clips[0].time_map)
+        self.assertEqual(project.assets[0].video_frame_rate, 24)
+
+    def test_quarter_speed_ramps_preserve_every_visible_frame(self):
+        second = TICKS_PER_SECOND
+        keys = ''.join(f'{second * half_seconds // 2},{position},{code},0,0,0,0,0;'
+                       for half_seconds, position, code in ((0, 0, 6), (2, 1, 7), (3, 1.3125, 8),
+                                                           (5, 1.5625, 7), (6, 1.875, 8), (8, 2.875, 6)))
+        xml = _linked_edit().decode().replace('</InPoint>', '</InPoint><TimeRemapping ObjectRef="curve"/>', 1)
+        xml = xml.replace('</PremiereData>', f'''<TimeRemapping ObjectID="curve"><Keyframes ObjectRef="points"/>
+            </TimeRemapping><TimeComponentParam ObjectID="points"><Keyframes>{keys}</Keyframes>
+            </TimeComponentParam></PremiereData>''')
+        self.source.write_bytes(gzip.compress(xml.encode()))
+        project = read_premiere_project(self.source).project
+
+        def check_frames(result):
+            video, audio = result.sequences[0].tracks
+            points = video.clips[0].time_map
+            self.assertFalse(audio.clips[0].time_map)
+            position = Fraction(1)
+            for frame in range(48):
+                time = Fraction(frame, 24)
+                (left, first), (right, last) = next((start, end) for start, end in zip(points, points[1:])
+                                                     if start[0] <= time < end[0])
+                self.assertEqual(first + (last - first) * (time - left) / (right - left), position)
+                midpoint = Fraction(2 * frame + 1, 48)
+                speed = max(Fraction(1, 4), 1 - Fraction(3, 2) * min(midpoint, 2 - midpoint))
+                position += speed / 24
+            self.assertEqual(points[-1], (2, position))
+
+        check_frames(project)
+        for extension in ('drp', 'drt'):
+            archive = self.folder / f'ramp.{extension}'
+            write_resolve_project(project, archive, allow_lossy=True)
+            restored = read_resolve_project(archive).project
+            check_frames(restored)
+            destination = self.folder / f'{extension}.prproj'
+            write_premiere_project(restored, destination, allow_lossy=True)
+            check_frames(read_premiere_project(destination).project)
+
+    def test_eased_speed_keys_do_not_silently_become_linear(self):
+        xml = _linked_edit().decode().replace('</InPoint>', '</InPoint><TimeRemapping ObjectRef="curve"/>', 1)
+        xml = xml.replace('</PremiereData>', f'''<TimeRemapping ObjectID="curve"><Keyframes ObjectRef="points"/>
+            </TimeRemapping><TimeComponentParam ObjectID="points"><Keyframes>{TICKS_PER_SECOND},1,6,0,.5,0,0,0;
+            </Keyframes></TimeComponentParam></PremiereData>''')
+        self.source.write_bytes(gzip.compress(xml.encode()))
+        project = read_premiere_project(self.source).project
+        self.assertIn('unsupported retime interpolation', project.sequences[0].tracks[0].clips[0].time_map_error)
+        with self.assertRaisesRegex(ValueError, 'Unreadable Premiere time map'):
+            write_resolve_project(project, self.folder / 'eased.drp', allow_lossy=True, review=True)
+
     def test_playback_speed_reverse_freeze_and_time_remap_archives(self):
         second = TICKS_PER_SECOND
         for case, control, finish, expected in (
             ('slow', '<PlaybackSpeed>0.5</PlaybackSpeed>', 2, ((0, 1), (2, 2))),
             ('reverse', '<PlaybackSpeed>-1</PlaybackSpeed>', 3, ((0, 71/24), (2, 23/24))),
+            ('reverse_flag', '<PlayBackwards>true</PlayBackwards>', 3, ((0, 71/24), (2, 23/24))),
+            ('reverse_slow', '<PlayBackwards>true</PlayBackwards><PlaybackSpeed>0.5</PlaybackSpeed>', 2,
+             ((0, 47/24), (2, 23/24))),
             ('reverse_keys', '<TimeRemapping ObjectRef="curve"/>', 3, ((0, 3), (2, 1))),
             ('freeze', '<PlaybackSpeed>0</PlaybackSpeed>', 1, ((0, 1), (2, 1))),
             ('ramp', '<TimeRemapping ObjectRef="curve"/>', 3, ((0, 1), (1, 1.5), (2, 3))),
@@ -597,6 +737,31 @@ class ResolveWriterTests(unittest.TestCase):
                 project = read_premiere_project(self.source).project
                 path = self.folder / f'{case}.drp'
                 write_resolve_project(project, path, allow_lossy=True, review=True)
+                decoded = read_resolve_project(path).project
+                cut = decoded.sequences[0].tracks[0].clips[0]
+                self.assertEqual(tuple((float(time), float(value)) for time, value in cut.time_map), expected)
+                destination = self.folder / f'{case}.prproj'
+                report = write_premiere_project(decoded, destination, allow_lossy=True)
+                self.assertTrue(report.succeeded, report.issues)
+                restored = read_premiere_project(destination).project.sequences[0].tracks[0].clips[0]
+                native = ET.fromstring(gzip.decompress(destination.read_bytes()))
+                if case.startswith('reverse'):
+                    core = native.find("VideoClip/Clip[PlayBackwards='true']")
+                    self.assertIsNotNone(core)
+                    self.assertEqual(core.findtext('PlaybackSpeed', '1'), '0.5' if case == 'reverse_slow' else '1')
+                if case == 'ramp':
+                    core = native.find('VideoClip/Clip[TimeRemapping]')
+                    tags = [child.tag for child in core]
+                    self.assertEqual(tags.index('TimeRemapping'), tags.index('Source') + 1)
+                    keys = native.findtext('TimeComponentParam/Keyframes').strip(';').split(';')
+                    self.assertEqual([int(key.split(',')[0]) for key in keys], [second * index for index in range(5)])
+                    self.assertIn('video-time-remapping', [issue.code for issue in report.issues])
+                    self.assertEqual(restored.time_map, cut.time_map)
+                else:
+                    self.assertIsNone(restored.time_map_error)
+                    self.assertEqual(len(restored.time_map), 2)
+                    shift = Fraction(1, 24) if restored.reverse_exclusive_trim else 0
+                    self.assertEqual(tuple((time, value - shift) for time, value in restored.time_map), cut.time_map)
                 with ZipFile(path) as archive:
                     container = next(name for name in archive.namelist() if name.startswith('SeqContainer/'))
                     video = ET.fromstring(archive.read(container).replace(b'::', b'__')).find('.//Sm2TiVideoClip')
@@ -612,6 +777,45 @@ class ResolveWriterTests(unittest.TestCase):
         adjusted = _title_geometry(title, 1920, 1080)
         self.assertEqual(adjusted.title_size, 50)
         self.assertEqual(adjusted.title_center, (.25 + 60/1920, .5 - 17.5/1080))
+
+    def test_rotation_source_clock_round_trip(self):
+        edit = self.project.sequences[0]
+        track = edit.tracks[0]
+        anchor = EffectParameter('Anchor', '0.5:0.5', parameter_id=6)
+        for index, keys in enumerate(((), (Keyframe(Time(1), 135), Keyframe(Time(3), -270)))):
+            angle = EffectParameter('Rotation', 135, keys, parameter_id=5)
+            effect = Effect('Motion', 'AE.ADBE Motion', parameters=(angle, anchor))
+            clip = replace(track.clips[0], effects=(effect,))
+            video = replace(track, name='Cutaways', muted=True, clips=(clip,))
+            project = replace(self.project, sequences=(replace(edit, tracks=(video,)),), sync_groups=())
+            path = self.folder / f'rotation{index}.drt'
+            write_resolve_project(project, path, allow_lossy=True)
+            resolved = read_resolve_project(path).project
+            native = resolved.sequences[0].tracks[0].clips[0].transform.rotation[0]
+            self.assertEqual(native.value, -135)
+            self.assertEqual([(key.time.seconds, key.value) for key in native.keyframes],
+                             [(0, -135), (2, 270)] if keys else [])
+            output = path.with_suffix('.prproj')
+            write_premiere_project(resolved, output, allow_lossy=True)
+            restored = read_premiere_project(output).project.sequences[0].tracks[0]
+            self.assertEqual((restored.name, restored.muted), ('Cutaways', True))
+            rotation, = restored.clips[0].transform.rotation
+            self.assertEqual(rotation.value, 135)
+            self.assertEqual([(key.time.seconds, key.value) for key in rotation.keyframes],
+                             [(key.time.seconds, key.value) for key in keys])
+
+    def test_damaged_position_does_not_discard_zoom_and_rotation(self):
+        block = fields({1: 4, 7: 2})
+        for identifier, value in ((42, 1.25), (40, float('nan')), (47, 37.5)):
+            block += fields({9: fields({1: identifier, 3: b'\x0a\x09\x11' + struct.pack('<d', value)})})
+        item = ET.Element('Sm2TiVideoClip')
+        ET.SubElement(item, 'EffectFiltersBA').text = envelope(fields({1: block})).hex()
+        warnings = []
+        clip = self.project.sequences[0].tracks[0].clips[0]
+        result = _with_motion(clip, item, Fraction(24), warnings)
+        self.assertEqual(result.transform.scale[0].value, 1.25)
+        self.assertEqual(result.transform.rotation[0].value, 37.5)
+        self.assertTrue(any(isinstance(note, SourceOmission) and 'motion 40' in note for note in warnings))
 
     def test_native_motion_layout_and_centered_rotation(self):
         angle = EffectParameter('Rotation', -17, parameter_id=5)
@@ -668,6 +872,35 @@ class ResolveWriterTests(unittest.TestCase):
         self.assertEqual(result.position[0].value, 0.125)
         for axis in result.scale:
             self.assertEqual([key.value for key in axis.keyframes], [1.5, 1.95])
+
+    def test_stacked_adjustment_rotates_offset_in_timeline_pixels(self):
+        def effect(name, controls):
+            return Effect(name, name, parameters=tuple(EffectParameter(str(code), value, parameter_id=code)
+                                                        for code, value in controls.items()))
+
+        outer = effect('AE.ADBE Motion', {1: '.5:.5', 2: 100, 3: 100, 4: 'true', 6: '.5:.5'})
+        keys = (Keyframe(Time(1), 0), Keyframe(Time(3), 90))
+        outer = replace(outer, parameters=(*outer.parameters, EffectParameter('Rotation', 0, keys, parameter_id=5)))
+        inner = effect('AE.ADBE Geometry2', {1: '.25:.5', 2: '.5:.5', 3: 50, 4: 100, 11: 'true'})
+        edit, = self.project.sequences
+        video, audio = edit.tracks
+        layer = Clip('layer', None, Time(0), Time(2), Time(1), Time(3), kind=ClipKind.ADJUSTMENT,
+                     effects=(outer, inner))
+        edit = replace(edit, tracks=(video, replace(video, id='overlay', index=1, clips=(layer,)), audio))
+        path = self.folder / 'animated-layer.drt'
+        write_resolve_project(replace(self.project, sequences=(edit,)), path, allow_lossy=True)
+        project = read_resolve_project(path).project
+        motion = project.sequences[0].tracks[1].clips[0].transform
+        self.assertAlmostEqual(motion.position[0].value, .125)
+        self.assertAlmostEqual(motion.position[0].keyframes[-1].value, 0)
+        self.assertAlmostEqual(motion.position[1].keyframes[-1].value, -.125 * edit.width / edit.height)
+        self.assertEqual(motion.rotation[0].keyframes[-1].value, -90)
+        destination = self.folder / 'animated-layer.prproj'
+        write_premiere_project(project, destination, allow_lossy=True)
+        restored = read_premiere_project(destination).project.sequences[0].tracks[1].clips[0].transform
+        self.assertEqual(restored.scale[0].value, 50)
+        self.assertEqual([(key.time.in_rate(24), key.value) for key in restored.rotation[0].keyframes],
+                         [(frame, frame * 90 / 48) for frame in range(49)])
 
     def test_shared_lumetri_values_and_local_grade_ownership(self):
         builder = _Builder()
@@ -786,6 +1019,18 @@ class ResolveWriterTests(unittest.TestCase):
         self.assertEqual((motion.scale[0].value, motion.scale[0].keyframes), (1.4, ()))
         self.assertEqual([(key.time.frames, key.value) for key in motion.position[0].keyframes],
                          [(0, -.125), (47, 0)])
+
+    def test_marker_native_metadata_survives_both_writers(self):
+        marker = Marker(Time(1), 'Review', 'Cyan', native_type='WebLink', location='Cut + A', target='frame')
+        edit = replace(self.project.sequences[0], markers=(marker,))
+        path = self.folder / 'metadata.drp'
+        write_resolve_project(replace(self.project, sequences=(edit,)), path, allow_lossy=True)
+        decoded = read_resolve_project(path).project
+        destination = self.folder / 'metadata.prproj'
+        write_premiere_project(decoded, destination, allow_lossy=True)
+        result, = read_premiere_project(destination).project.sequences[0].markers
+        self.assertEqual((result.native_type, result.location, result.target, result.comment, result.color),
+                         ('WebLink', 'Cut + A', 'frame', None, 'Cyan'))
 
     def test_marker_text_and_duration(self):
         try:
@@ -1101,6 +1346,103 @@ class ResolveWriterTests(unittest.TestCase):
             spec = placement(entry, track, 24)
             self.assertEqual(spec.position, 1)
             self.assertIsNone(spec.dissolve)
+
+    def test_sequence_setup_resolution_fallback_requires_valid_timing(self):
+        setup = sequence_setup(2048, 858, 24)
+        zero = bytes(16).hex()
+        self.assertEqual(_decode_resolution(zero, dictionary(SequenceSetup=setup).hex()), (2048, 858))
+        for invalid in (setup[:56], bytes(128), setup[:32] + bytes(8) + setup[40:]):
+            with self.assertRaisesRegex(ValueError, 'resolution'):
+                _decode_resolution(zero, dictionary(SequenceSetup=invalid).hex())
+
+    def test_missing_transition_side_does_not_create_orphan_references(self):
+        edit = self.project.sequences[0]
+        track = edit.tracks[0]
+        first = replace(track.clips[0], record_end=Time(1), source_out=Time(2))
+        transition = Transition('Cross Dissolve', Time.at_rate(21, 24), Time.at_rate(29, 24),
+                                alignment=Time.at_rate(3, 24))
+        cut = replace(track, clips=(first,), transitions=(transition,))
+        project = replace(self.project, sequences=(replace(edit, tracks=(cut,)),), sync_groups=())
+        path = self.folder / 'missing.prproj'
+        report = write_premiere_project(project, path, allow_lossy=True)
+        self.assertIn('transition-not-written', {issue.code for issue in report.issues})
+        root = ET.fromstring(gzip.decompress(path.read_bytes()))
+        for tag in ('HeadTransition', 'TailTransition', 'VideoTransitionTrackItem', 'TransitionItems/TrackItems'):
+            self.assertIsNone(root.find(f'.//{tag}'))
+
+    def test_bidirectional_transition_bindings_and_partial_progress(self):
+        edit = self.project.sequences[0]
+        for index, name in enumerate(('Cross Dissolve', 'Dip to Black', 'Constant Gain', 'Constant Power')):
+            track = edit.tracks[int(index >= 2)]
+            first = replace(track.clips[0], record_end=Time(1), source_out=Time(2))
+            second = replace(track.clips[0], id='two', record_start=Time(1), source_in=Time(2))
+            progress = ((0.2, 0.9), (0.95, 0.1), (0., 1.), (0., 1.))[index]
+            transition = Transition(name, Time.at_rate(21, 24), Time.at_rate(29, 24),
+                                    alignment=Time.at_rate(3, 24), progress=progress)
+            cut = replace(track, clips=(first, second), transitions=(transition,))
+            project = replace(self.project, sequences=(replace(edit, tracks=(cut,)),), sync_groups=())
+            path = self.folder / f'cut{index}.prproj'
+            write_premiere_project(project, path, allow_lossy=True)
+            root = ET.fromstring(gzip.decompress(path.read_bytes()))
+            reference, = root.findall('.//TransitionItems/TrackItems/TrackItem')
+            for tag in ('HeadTransition', 'TailTransition'):
+                binding, = root.findall(f'.//ClipTrackItem/{tag}')
+                self.assertEqual(binding.get('ObjectRef'), reference.get('ObjectRef'))
+            premiere = read_premiere_project(path).project
+            restored, = [item for lane in premiere.sequences[0].tracks for item in lane.transitions]
+            self.assertEqual(restored.progress, progress)
+            output = path.with_suffix('.drt')
+            write_resolve_project(premiere, output, allow_lossy=True)
+            resolved = read_resolve_project(output).project
+            result, = [item for lane in resolved.sequences[0].tracks for item in lane.transitions]
+            self.assertEqual((result.name, result.progress, result.alignment.in_rate(24)), (name, progress, 3))
+            self.assertEqual((result.record_start.in_rate(24), result.record_end.in_rate(24)), (21, 29))
+
+    def test_retime_transition_handles_and_interpolation(self):
+        edit, = self.project.sequences
+        track = edit.tracks[0]
+        first = replace(track.clips[0], record_end=Time(1), source_out=Time(Fraction(3, 2)),
+                        time_map=((Fraction(0), Fraction(1)), (Fraction(1), Fraction(3, 2))))
+        second = replace(first, id='two', record_start=Time(1), record_end=Time(2), time_interpolation=2)
+        transition = Transition('Cross Dissolve', Time.at_rate(21, 24), Time.at_rate(29, 24),
+                                alignment=Time.at_rate(3, 24))
+        for index, (item, counts) in enumerate((
+                (transition, {first.id: 5, second.id: 3}),
+                (replace(transition, record_end=Time(1)), {second.id: 3}),
+                (replace(transition, parameters=(EffectParameter('HasIncomingClip', False),)), {}),
+                (replace(transition, name='Fade In'), {}))):
+            lane = replace(track, clips=(first, second), transitions=(item,))
+            project = replace(self.project, sequences=(replace(edit, tracks=(lane,)),), sync_groups=())
+            report = write_resolve_project(project, self.folder / f'handles{index}.drt', allow_lossy=True)
+            handles = [issue for issue in report.issues if issue.code == 'retime-handle']
+            self.assertCountEqual([issue.location for issue in handles], list(counts))
+            for issue in handles:
+                self.assertIn(f'{counts[issue.location]} timeline frames', issue.message)
+            interpolation, = [issue for issue in report.issues if issue.code == 'time-interpolation']
+            self.assertEqual(interpolation.location, second.id)
+            self.assertIn('TimeInterpolationType=2', interpolation.message)
+
+    def test_retime_reader_drift_rejects_staged_archive(self):
+        edit, = self.project.sequences
+        video, audio = edit.tracks
+        points = ((Fraction(0), Fraction(1)), (Fraction(1), Fraction(3, 2)), (Fraction(2), Fraction(2)))
+        cut = replace(video.clips[0], source_out=Time(2), time_map=points)
+        edit = replace(edit, tracks=(replace(video, clips=(cut,)), audio))
+        project = replace(self.project, sequences=(edit,))
+
+        def shifted_read(path):
+            result = read_resolve_project(path)
+            sequence, = result.project.sequences
+            picture, sound = sequence.tracks
+            changed = replace(picture.clips[0], time_map=(points[0], (Fraction(1), Fraction(37, 24)), points[2]))
+            sequence = replace(sequence, tracks=(replace(picture, clips=(changed,)), sound))
+            return replace(result, project=replace(result.project, sequences=(sequence,)))
+
+        output = self.folder / 'drift.drp'
+        with patch('premieresolve.writers.resolve.read_resolve_project', side_effect=shifted_read):
+            with self.assertRaisesRegex(ValueError, 'source positions'):
+                write_resolve_project(project, output, allow_lossy=True)
+        self.assertFalse(output.exists())
 
     def test_native_transition_items_and_unknown_preset(self):
         edit = self.project.sequences[0]

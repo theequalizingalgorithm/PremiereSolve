@@ -33,8 +33,10 @@ def select_editorial_sequence(project: Project, sequence_id: str) -> Project:
                     needed_multicams.add(source.id)
                     if source.sequence_id:
                         pending.append(source.sequence_id)
+    retained = {clip.id for identity in required for track in sequences[identity].tracks for clip in track.clips}
     return replace(
         project,
+        sync_groups=tuple(group for group in project.sync_groups if not retained.isdisjoint(group.member_ids)),
         sequences=tuple(s for s in project.sequences if s.id in required),
         multicam_sources=tuple(m for m in project.multicam_sources if m.id in needed_multicams),
         bins=tuple(

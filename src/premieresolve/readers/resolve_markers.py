@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import json
 from fractions import Fraction
 from pathlib import Path
 import struct
@@ -82,7 +83,6 @@ def read_timeline_markers(
                     custom_data = value.decode("utf-8")
                 except UnicodeDecodeError as exc:
                     raise ValueError("marker custom data is not UTF-8") from exc
-                warnings.append("Resolve marker custom data is not mapped to destination formats.")
             else:
                 warnings.append(f"Resolve marker field {field} is not preserved.")
         if len(strings) != 3:
@@ -93,6 +93,16 @@ def read_timeline_markers(
         duration = int(duration_text)
         if duration < 1:
             raise ValueError("marker duration must be positive")
+        metadata = {}
+        if custom_data:
+            try:
+                decoded = json.loads(custom_data)
+                if isinstance(decoded, dict) and isinstance(decoded.get('DVAMarker'), dict):
+                    metadata = decoded['DVAMarker']
+            except (ValueError, RecursionError):
+                pass
+            if not metadata:
+                warnings.append('Resolve marker custom data retained; other applications may not interpret it.')
         markers.append(Marker(
             time=Time.at_rate(frame, rate),
             name=name,
@@ -100,6 +110,9 @@ def read_timeline_markers(
             color=color,
             duration=Time.at_rate(duration, rate),
             custom_data=custom_data,
+            native_type=metadata.get('mType') if isinstance(metadata.get('mType'), str) else None,
+            location=metadata.get('mLocation') if isinstance(metadata.get('mLocation'), str) else None,
+            target=metadata.get('mTarget') if isinstance(metadata.get('mTarget'), str) else None,
         ))
     return tuple(markers), tuple(dict.fromkeys(warnings))
 

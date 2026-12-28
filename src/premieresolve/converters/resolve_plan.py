@@ -161,6 +161,7 @@ def _sequence_inventory(sequence: Sequence) -> dict[str, object]:
             'audio_effects': [_effect_inventory(effect, index) for index, effect in enumerate(track.audio_effects)],
             'audio_blockers': list(insert_blockers(track.audio_effects, 'track')),
             "transitions": [{"name": transition.name, "identifier": transition.native_identifier,
+                             "progress": list(transition.progress),
                              "controls": [{"name": param.name, "value": param.value} for param in transition.parameters],
                              "record_frames": [str(time.in_rate(sequence.frame_rate)) for time in
                                                (transition.record_start, transition.record_end)],

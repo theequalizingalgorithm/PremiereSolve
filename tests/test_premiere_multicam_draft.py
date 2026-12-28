@@ -145,18 +145,20 @@ class PremiereMulticamDraftTests(unittest.TestCase):
             self.assertIn("media-path-not-located", {issue.code for issue in report.issues})
             self.assertTrue(any("absolute path" in issue.message for issue in report.issues))
 
-    def test_disabled_track_loss_is_reported(self) -> None:
+    def test_disabled_track_and_name_survive_export(self) -> None:
         project = _project()
         sequence = project.sequences[1]
-        disabled = replace(sequence.tracks[0], enabled=False)
+        disabled = replace(sequence.tracks[0], enabled=False, name='Alternate + wide')
         project = replace(project, sequences=(project.sequences[0], replace(
             sequence, tracks=(disabled,)
         )))
         with tempfile.TemporaryDirectory() as directory:
             report = write_premiere_project(project, Path(directory) / "draft.prproj",
                                             allow_lossy=True)
+            restored = read_premiere_project(Path(directory) / 'draft.prproj').project
         self.assertTrue(report.succeeded)
-        self.assertIn("disabled-tracks-not-mapped", {issue.code for issue in report.issues})
+        lane, = [track for edit in restored.sequences for track in edit.tracks if track.name == disabled.name]
+        self.assertTrue(lane.muted)
 
     def test_omission_details_are_bounded(self) -> None:
         project = _project(trim=False)

@@ -1,4 +1,73 @@
-# Resolve → Premiere conversion audit — 2026-12-15
+# Resolve → Premiere conversion audit — 2026-12-20
+
+## Current native read-back coverage
+
+The editor confirmed Premiere playback and editability on earlier builds, including
+GEORGE multicam switching and later Boomers markers, titles and adjustment keyframes.
+The changes below have file-level regression coverage, not a new Premiere host test.
+
+### Motion, markers and timing
+
+- Resolve position, independent X/Y zoom and rotation are decoded separately.
+  A bad axis produces a loss entry without discarding the other controls. Rich
+  titles can carry their own motion block. Curved keys keep their sampled values
+  and times, not their handles. Confirm interpolation in Premiere.
+- Timeline markers can recover Premiere type, location, target and text cues from
+  the Resolve custom field. Other Resolve custom text is carried as a named cue
+  rather than appended to the editor's note. A Premiere save/reopen is needed to
+  verify cue retention. Clip markers and arbitrary project metadata are separate.
+- The reader accepts bounded `Sm2TimeMap` linear curves and holds with a known
+  source clock, duration and zero map origin. It retains the points independently
+  of clip trims. Two-point speeds use `PlaybackSpeed`; reverse trims add one
+  source frame for Premiere's exclusive edge. Tests compare the actual source
+  positions, not only the record duration. `37_retime.prproj` confirms the 50%
+  control on a nested video placement, independent of normal-speed linked audio.
+- Multi-segment video maps use the `TimeRemapping` → `TimeComponentParam`
+  object graph from `25_time_remap.prproj`. Record ticks place each speed key;
+  the values are absolute source seconds bounded by the child or media duration.
+  The trim span follows record duration, not the difference in source positions.
+  No extra cuts are introduced. See the [paired fixture checks](premiere_to_resolve_audit.md#paired-premiere-retime-references).
+  Multi-segment audio, easing, host playback and frame interpolation equivalence
+  remain unverified. Reverse, hold and quarter-speed tests use synthetic inputs.
+  `TimeRemapping` follows the clip's `Source` reference. For forward ramps the
+  writer adds 1× continuation to the source limit after the visible cut and a
+  zero-origin key when the leading trim is identity. It does not extend a final
+  reverse or hold segment this way. Constant reverse uses `PlayBackwards` plus
+  an unsigned speed magnitude, not a negative `PlaybackSpeed` value.
+
+- When a timeline declares 0 × 0, read its own versioned `SequenceSetup` timing
+  geometry. Do not substitute another timeline's dimensions or source raster.
+- `Timeline 2.drt` now reads at 1920 × 1080. Premiere read-back retains Dip to
+  Black at frames 68–92 and Cross Dissolve at 151–175, with cuts at 80 and 163.
+  Each transition references a filter and both neighboring clips reference the
+  same transition. Only the default color profile maps to black. Custom curves,
+  one-sided transitions and Fusion Camera Shake are not reconstructed.
+- Unsplit two-sided 0 dB and +3 dB crossfades map to Constant Gain and Constant
+  Power presets. Compare the mix and handles in Premiere; matching edit points
+  do not prove equal loudness. Missing or ambiguous sides are reported, not rebound.
+- Named and disabled tracks retain their names and mute state. Resolve rotation
+  maps to Motion or adjustment Transform, with opposite sign and source-relative
+  timing. Linearized keys still need a visual check.
+- Complete reciprocal linked selections become Premiere links to timeline items,
+  not master clips. Full-project read-back retains 826 groups for Boomers, nine
+  for EVAN, four for GEORGE and two for Timeline 2. Offsets come from the edit,
+  not media start time. Missing or conflicting members are reported rather than
+  inferred from coincident cuts. Check linked trim and selection in Premiere.
+- Multicam sources retain their media-pool folder. Timeline aliases are kept
+  separate from master names and paths. A direct right-only selection from a
+  stereo stream stays right-only after either DRP or DRT import and PRPROJ export.
+- Fairlight filter 124, slot 95, linear source-frame volume keys become editable
+  mono/stereo Premiere Level keys. The round-trip fixture compares all 13 levels
+  and source positions, including silence and baked gain. Values between keys
+  may interpolate differently. Stacked fades, unsupported key modes and levels
+  outside the destination range are reported, not silently clamped.
+- The standalone EVAN DRT now exports seven multicam video cuts and four verified
+  boom edits. The other four audio selections refer to missing audio-info IDs.
+  The WAVs have overlapping recording extents; neither duration nor filename
+  proves the selected microphone. Six of eight linked groups survive in this
+  standalone file; two incomplete groups are reported. This is not the EVAN DRP.
+
+## Historical 0.2.3 investigation
 
 **Status: Premiere rejected the installed desktop conversion of 92 Boomers**
 with a damaged or outdated elements error. The exact Premiere build and whether
@@ -94,9 +163,8 @@ source duration was found. Declared durations are not independent media probes.
   Multi-channel recordings, mixing, markers, title content, transitions, effects,
   disabled tracks, bins and unused media still need review. Do not treat V45's
   higher item count as a target independent of the actual routing.
-- Standalone EVAN DRT: the editorial sequence declares 0 × 0. The reader refuses it
-  rather than borrowing the multicam's geometry. Use the matching DRP and select
-  the edit. This does not demonstrate general standalone DRT support.
+- Standalone EVAN DRT: the earlier reader rejected its 0 × 0 resolution. See the
+  current sequence-setup and microphone checks above.
 
 ## Boomers desktop regression — primary acceptance case
 

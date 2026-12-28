@@ -9,7 +9,9 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from premieresolve.converters.relink import relink_missing_media
-from premieresolve.model import Clip, ClipKind, Time
+from premieresolve.model import Clip, ClipKind, MediaAsset, Time
+from premieresolve.readers.resolve import _read_audio_routes
+from premieresolve.readers.resolve_audio import read_custom_audio_groups
 from premieresolve.readers.resolve import _linear_audio_trim, _read_rich_title, _with_audio_levels, read_resolve_project
 from premieresolve.readers.resolve_markers import read_timeline_markers
 from premieresolve.validation import validate_project
@@ -366,6 +368,22 @@ class ResolveReaderTests(unittest.TestCase):
         self.assertIsNone(read())
         item.find("In").text = "1000000"
         self.assertIsNone(read())
+
+    def test_unresolved_first_microphone_does_not_shift_or_discard_second_lane(self):
+        groups = read_custom_audio_groups(_custom_audio_fixture(), {'audio-info': 'sound'})
+        recording = MediaAsset('sound', 'boom.wav', audio_sample_rate=48000, audio_channel_count=1)
+        base = Clip('edit', 'media', Time(0), Time.at_rate(24, 24), source_in=Time(0),
+                    enabled=False, audio_gain_db=-6, fade_out=Time.at_rate(3, 24))
+        item = ET.Element('Sm2TiAudioClip')
+        vector = struct.pack('>4I', 2, 2, 0x20008001, 0x20004001)
+        ET.SubElement(item, 'VirtualAudioTrackBA').text = _dictionary_fixture({'ChannelsBA': vector}).hex()
+        warnings = []
+        (lane, routed), = _read_audio_routes(item, base, Fraction(24), {'sound': recording},
+                                             {'media': groups}, warnings, 'Interview')
+        self.assertEqual((lane, routed.media_id, routed.selected_audio_channels), (1, 'sound', (0,)))
+        self.assertEqual(routed.record_start.seconds, Fraction(125, 48000))
+        self.assertEqual((routed.enabled, routed.audio_gain_db, routed.fade_out), (False, -6, base.fade_out))
+        self.assertIn('unresolved lanes omitted', warnings[0])
 
     def test_retains_custom_audio_references_without_guessing_sync(self) -> None:
         blob = _custom_audio_fixture()

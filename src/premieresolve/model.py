@@ -231,10 +231,13 @@ class Transition:
     native_identifier: str | None = None
     parameters: tuple[EffectParameter, ...] = ()
     alignment: Time | None = None
+    progress: tuple[float, float] = (0.0, 1.0)
 
     def __post_init__(self) -> None:
         if self.record_end.seconds <= self.record_start.seconds:
             raise ValueError("Transition end must be after transition start")
+        if len(self.progress) != 2 or not all(0 <= value <= 1 for value in self.progress):
+            raise ValueError("Transition progress must have two normalized endpoints")
 
 
 @dataclass(frozen=True, slots=True)

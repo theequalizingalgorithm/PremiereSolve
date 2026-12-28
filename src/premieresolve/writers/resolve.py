@@ -3,6 +3,7 @@ from collections import Counter
 from dataclasses import replace
 from datetime import datetime
 from fractions import Fraction
+import json
 import math
 from pathlib import Path, PureWindowsPath
 import re
@@ -21,7 +22,7 @@ from premieresolve.converters.resolve_audio import independent_levels, insert_bl
 from premieresolve.model import ClipKind, MediaAsset, Project, Sequence, SyncGroup, Time, Track
 from premieresolve.readers.premiere import TICKS_PER_SECOND
 from premieresolve.timecode import frame_label
-from premieresolve.readers.resolve import _effect_blocks, _parse_frame_position, _with_motion, read_resolve_project
+from premieresolve.readers.resolve import _effect_blocks, _link_peers, _parse_frame_position, _with_motion, read_resolve_project
 from premieresolve.writers.resolve_retime import curve_points, read_curve, write_curve
 from premieresolve.readers.resolve_markers import _COLORS, _decompress, _fields
 from premieresolve.readers.resolve_audio import _audio_payload, _field_bytes
@@ -315,7 +316,8 @@ def _timing(clip, asset, rate, audio):
             raise ValueError(f'{clip.id}: missing video duration')
         extent = asset.frame_count / asset.video_frame_rate
     if clip.time_map:
-        if clip.kind != ClipKind.MEDIA or any(not 0 <= source <= extent for _, source in clip.time_map):
+        if clip.kind not in (ClipKind.MEDIA, ClipKind.NESTED_SEQUENCE) or any(
+                not 0 <= source <= extent for _, source in clip.time_map):
             raise ValueError(f'{clip.id}: invalid retime source or range')
     elif clip.source_out.seconds > extent:
         raise ValueError(f'{clip.id}: trim exceeds the source duration')
@@ -455,7 +457,7 @@ def _transition(spec, origin):
         metadata = {2: struct.pack('>I', len(settings)) + zlib.compress(settings)}
         if spec.dissolve:
             metadata[1] = fields({21: origin + spec.start})
-            effect = dissolve_filter(*spec.dissolve, spec.duration)
+            effect = dissolve_filter(*spec.dissolve, spec.duration, spec.progress)
         blob = envelope(fields(metadata))
     return _record('Sm2TiTransition', FieldsBlob=blob, PrettyType=spec.preset,
                    Name=spec.preset.replace('DB', ' dB'), Start=origin + spec.start, Duration=spec.duration,
@@ -667,6 +669,11 @@ def _frame_markers(sequence, report):
     markers = []
     palette = {name.casefold(): name for name in _COLORS.values()}
     for marker in sequence.markers:
+        if marker.custom_data is None:
+            metadata = {key: value for key, value in (('mType', marker.native_type),
+                        ('mLocation', marker.location), ('mTarget', marker.target)) if value is not None}
+            if metadata:
+                marker = replace(marker, custom_data=json.dumps({'DVAMarker': metadata}, ensure_ascii=False))
         color = palette.get((marker.color or 'Blue').casefold())
         if color is None:
             report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'marker-color-default',
@@ -924,6 +931,20 @@ def _prepare_sources(project, root_ids, report, *, review=False, mix_links=None)
                     f'{transition.name} → {spec.preset}, frames {spec.start}–{spec.start + spec.duration}, '
                     f'cut {spec.cut}. Verify preset, alignment, direction, color and curve in Resolve. '
                     'Custom controls are retained in the private inventory, not applied.', location))
+                if track.kind == 'video' and spec.two_sided:
+                    for clip in track.clips:
+                        if not clip.time_map:
+                            continue
+                        if clip.record_end.in_rate(sequence.frame_rate) == spec.cut:
+                            side, frames = 'outgoing', spec.start + spec.duration - spec.cut
+                        elif clip.record_start.in_rate(sequence.frame_rate) == spec.cut:
+                            side, frames = 'incoming', spec.cut - spec.start
+                        else:
+                            continue
+                        if frames > 0:
+                            report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'retime-handle',
+                                f'{spec.preset} at frame {spec.cut} needs {frames} timeline frames beyond the '
+                                f'{side} time map. Verify source frames through the transition in Resolve.', clip.id))
                 if track.kind == 'audio' and any((name or '').strip().casefold() == 'custom fade'
                                                  for name in (transition.name, transition.native_identifier)):
                     shape = next((param.value for param in transition.parameters if param.name == 'FadeShapeValue'), None)
@@ -941,9 +962,14 @@ def _prepare_sources(project, root_ids, report, *, review=False, mix_links=None)
                     continue
                 if clip.time_map_error:
                     errors.append(('Unreadable Premiere time map', clip.id))
+                if track.kind == 'video' and clip.time_interpolation is not None:
+                    report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'time-interpolation',
+                        f'Premiere TimeInterpolationType={clip.time_interpolation} not applied. '
+                        'Check Retime Process in Resolve against the original frame interpolation.', clip.id))
                 if clip.time_map:
-                    if clip.kind != ClipKind.MEDIA or any(param.keyframes for effect in clip.effects
-                                                         if effect.enabled for param in effect.parameters):
+                    if (clip.kind not in (ClipKind.MEDIA, ClipKind.NESTED_SEQUENCE)
+                            or (clip.kind == ClipKind.NESTED_SEQUENCE and track.kind != 'video')
+                            or any(param.keyframes for effect in clip.effects if effect.enabled for param in effect.parameters)):
                         errors.append(('Retimed sequence or animated processing requires composition', clip.id))
                     report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'retime',
                         'Native time map written. Check cadence, interpolation and audio pitch in Resolve.', clip.id))
@@ -989,19 +1015,23 @@ def _prepare_sources(project, root_ids, report, *, review=False, mix_links=None)
                                 report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'unmapped-video-effect',
                                     f'Video effect not applied: {effect.native_identifier or effect.name}', clip.id))
                         motion = [effect for effect in active if effect.native_identifier in ('AE.ADBE Motion', 'AE.ADBE Geometry2')]
+                        source = sequence if clip.kind == ClipKind.ADJUSTMENT else media.get(_reference(clip))
                         if len(motion) == 1:
-                            adjusted = compensate_anchor(clip, media.get(_reference(clip)), sequence)
+                            adjusted = compensate_anchor(clip, source, sequence)
                             if adjusted is not clip:
                                 report.issues.append(ConversionIssue(IssueSeverity.WARNING, 'mapped-anchor',
                                     'Off-center pivot converted to position; check framing and animation.', clip.id))
                                 clip = adjusted
                         if len(motion) > 1:
-                            source = sequence if clip.scale_to_frame_policy == 1 else media.get(_reference(clip))
-                            clip = replace(clip, transform=compose_motion(motion, source, sequence, clip,
-                                                                         review_rotation=review))
+                            source = sequence if clip.scale_to_frame_policy == 1 else source
+                            clip = replace(clip, transform=compose_motion(motion, source, sequence, clip))
                             report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'composed-motion',
                                 'Motion and Transform combined into one editable position/zoom track.', clip.id))
                         for effect in motion:
+                            if any(key.interpolation not in ('linear', 'premiere:0')
+                                   for param in effect.parameters for key in param.keyframes):
+                                report.issues.append(ConversionIssue(IssueSeverity.LOSS, 'motion-interpolation',
+                                    'Motion uses linear interpolation in Resolve; check easing and held keys.', clip.id))
                             for param in effect.parameters:
                                 if param.parameter_id == (5 if effect.native_identifier == 'AE.ADBE Motion' else 7) and (param.value or param.keyframes):
                                     angle = resolve_rotation(clip)
@@ -1556,16 +1586,10 @@ def _verify_links(container, original=None, groups=()):
     for item in container.findall('./*/Element/Sm2TiTrack/Items/Element/*'):
         if item.tag not in ('Sm2TiVideoClip', 'Sm2TiAudioClip', 'Sm2TiGenerator'):
             continue
-        payload = _field_bytes(_audio_payload(item.findtext('FieldsBlob')), 1)
-        if item.tag != 'Sm2TiGenerator':
-            payload = _field_bytes(payload, 1)
-        records = [value for number, wire, value in _fields(payload) if number == 1 and wire == 2]
-        peers = read_keyed_dictionary(records[0]) if records else {}
         identity = item.get('DbId')
-        if (not identity or identity in links or len(records) > 1 or len(set(peers.values())) != len(peers)
-                or identity in peers.values() or set(peers) != {str(index) for index in range(len(peers))}):
+        if not identity or identity in links:
             raise ValueError('Invalid Resolve linked selection')
-        links[identity] = frozenset(peers.values()) | {identity}
+        links[identity] = _link_peers(item) | {identity}
     for members in links.values():
         if any(links.get(peer) != members for peer in members):
             raise ValueError('Incomplete or nonreciprocal Resolve linked selection')
@@ -1619,7 +1643,7 @@ def _verify_transition_cuts(sequence, lane, items, clips):
         key = spec.preset, origin + spec.start, spec.duration, ticks(origin + spec.cut)
         expected[key] += 1
         if spec.dissolve:
-            dissolves[key] = spec.dissolve
+            dissolves[key] = dissolve_filter(*spec.dissolve, spec.duration, spec.progress).hex()
     slot = 0
     for item in items:
         if item.tag != 'Sm2TiTransition':
@@ -1641,7 +1665,7 @@ def _verify_transition_cuts(sequence, lane, items, clips):
             metadata = _field_bytes(_audio_payload(item.findtext('FieldsBlob')), 1)
             if (len(boundaries) != 1 or not 0 < slot < len(clips) or item.findtext('Position') != '2'
                     or _fields(metadata) != [(21, 0, key[1])]
-                    or item.findtext('EffectFiltersBA') != dissolve_filter(*dissolves[identity], key[2]).hex()):
+                    or item.findtext('EffectFiltersBA') != dissolves[identity]):
                 raise ValueError('Resolve read-back changed two-sided dissolve or progress curve')
         expected[identity] -= 1
     if any(expected.values()):
@@ -2102,7 +2126,7 @@ def _read_volume_keys(text):
     return tuple(struct.iter_unpack('<IId', data[4:]))
 
 
-def _verify_track_records(path, originals, assets):
+def _verify_track_records(path, originals, assets, children):
     expected = Counter()
     actual = Counter()
     expected_channels = {}
@@ -2119,10 +2143,16 @@ def _verify_track_records(path, originals, assets):
         for track in sequence.tracks:
             for slot, clip in enumerate(track.clips):
                 if clip.time_map:
-                    asset = assets[clip.media_id]
-                    extent = (asset.frame_count / asset.video_frame_rate if asset.video_frame_rate and asset.frame_count
-                              else Fraction(asset.audio_frame_count, asset.audio_sample_rate))
-                    points = curve_points(clip, asset.video_frame_rate or rate, extent)
+                    if clip.nested_sequence_id:
+                        child = children[clip.nested_sequence_id]
+                        clock = child.frame_rate
+                        extent = max(item.record_end.seconds for lane in child.tracks for item in lane.clips)
+                    else:
+                        asset = assets[clip.media_id]
+                        clock = asset.video_frame_rate or rate
+                        extent = (asset.frame_count / asset.video_frame_rate if asset.video_frame_rate and asset.frame_count
+                                  else Fraction(asset.audio_frame_count, asset.audio_sample_rate))
+                    points = curve_points(clip, clock, extent)
                     if all(value == points[0][1] for _, value in points):
                         points = (points[0], points[-1])
                     expected_curves[identity, track.kind, track.index, slot] = tuple(
@@ -2193,6 +2223,7 @@ def _verify_track_records(path, originals, assets):
         raise ValueError('Resolve read-back changed rotation or video placement order')
     if actual_levels != expected_levels:
         raise ValueError('Resolve read-back changed Fairlight volume automation')
+    return expected_curves
 
 
 def _axes(transform):
@@ -2203,7 +2234,8 @@ def _axes(transform):
 
 
 def _verify(path, originals, assets, ids, nested_ids):
-    _verify_track_records(path, originals, assets)
+    expected_curves = _verify_track_records(path, originals, assets,
+                                            {key: originals[identity] for key, identity in nested_ids.items()})
     restored = read_resolve_project(path).project
     expected = {ids[key]: asset.path for key, asset in assets.items()}
     if {asset.id: asset.path for asset in restored.assets} != expected:
@@ -2218,6 +2250,17 @@ def _verify(path, originals, assets, ids, nested_ids):
         result = recovered[identity]
         retimed = {(track.kind, track.index, slot) for track in original.tracks
                    for slot, clip in enumerate(track.clips) if clip.time_map}
+        decoded_retimes = {(track.kind, track.index, slot): clip.time_map for track in result.tracks
+                           for slot, clip in enumerate(track.clips) if clip.time_map and not clip.time_map_error}
+        if decoded_retimes.keys() != retimed:
+            raise ValueError('Resolve reader could not recover the expected retimed placements')
+        for placement_key, decoded in decoded_retimes.items():
+            points = expected_curves[(identity, *placement_key)]
+            if len(decoded) != len(points) or any(
+                    not math.isclose(value, target, rel_tol=0, abs_tol=1e-9)
+                    for point, expected_point in zip(decoded, points)
+                    for value, target in zip(point, expected_point, strict=True)):
+                raise ValueError('Resolve reader changed retime timing or source positions')
         if result.is_editorial != (identity not in actual_nested):
             raise ValueError('Resolve read-back changed timeline role')
         if (not result or (result.name, result.frame_rate, result.width, result.height, result.is_multicam) !=

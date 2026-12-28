@@ -549,6 +549,21 @@ class PremiereReaderTests(unittest.TestCase):
         )
         self.assertTrue(any("other sync mechanisms" in warning for warning in result.warnings))
 
+    def test_missing_or_duplicate_link_member_does_not_create_a_partial_pair(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'broken-link.prproj'
+            for member in ('missing', 'timeline-item'):
+                xml = _linked_project_xml().replace(b'</TrackItems></TrackItemGroup>',
+                    f'<TrackItem ObjectRef="{member}"/></TrackItems></TrackItemGroup>'.encode())
+                path.write_bytes(gzip.compress(xml))
+                if member == 'missing':
+                    with self.assertRaisesRegex(ValueError, 'dangling ObjectRef'):
+                        read_premiere_project(path)
+                    continue
+                result = read_premiere_project(path)
+                self.assertFalse(result.project.sync_groups)
+                self.assertTrue(any('incomplete or duplicate linked selection' in note for note in result.warnings))
+
     def test_reads_audio_master_bus_layout_and_sample_rate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "audio-bus.prproj"
